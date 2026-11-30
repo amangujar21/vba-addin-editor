@@ -135,3 +135,64 @@ def test_host_of():
     assert office_live.host_of(Path("a.ppam")) == office_live.POWERPOINT
     assert office_live.host_of(Path("a.pptm")) == office_live.POWERPOINT
     assert office_live.host_of(Path("a.xlsm")) is None
+
+
+# -- "unsaved changes" that nobody made (Excel recompiling a reloaded add-in) --
+
+
+class _Raises:
+    def __getattr__(self, name):
+        raise RuntimeError("Programmatic access to Visual Basic Project is not trusted")
+
+
+class _Book:
+    def __init__(self, saved, project=None):
+        self.Saved = saved
+        self.VBProject = project if project is not None else _Raises()
+        self.calls = []
+
+    def RunAutoMacros(self, which):
+        self.calls.append(("auto", which))
+        self.Saved = False  # Auto_Open / recompiling marks it changed
+
+
+class _Project:
+    def __init__(self, saved):
+        self.Saved = saved
+
+
+def test_unsaved_follows_the_vba_project_when_it_can_be_read():
+    from vba_addin_editor.platform import office_live as ol
+
+    assert ol._holds_unsaved(_Book(True)) is False
+    assert ol._holds_unsaved(_Book(False)) is True  # cannot tell: ask
+    assert ol._holds_unsaved(_Book(False, _Project(True))) is False  # code untouched
+    assert ol._holds_unsaved(_Book(False, _Project(False))) is True
+    assert ol._holds_unsaved(_Book(0, _Project(-1))) is False  # PowerPoint tri-state
+
+
+def test_excel_reload_leaves_the_add_in_marked_saved(monkeypatch, tmp_path: Path):
+    import sys
+    import types
+
+    from vba_addin_editor.platform import office_live as ol
+
+    fake = types.ModuleType("pywintypes")
+    fake.com_error = type("com_error", (Exception,), {})  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "pywintypes", fake)
+
+    book = _Book(True)
+
+    class _App:
+        class Workbooks:
+            @staticmethod
+            def Open(path, **_kw):
+                return book
+
+    swap = ol.HostSwap(tmp_path / "Custom.xlam")
+    swap._app = _App()
+    swap.unloaded = True
+    swap.reload()
+    assert book.calls == [("auto", ol._XL_AUTO_OPEN)]
+    assert book.Saved is True
+    assert ol._holds_unsaved(book) is False

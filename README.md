@@ -441,7 +441,11 @@ so new tabs, groups and buttons appear then. Quick Access Toolbar entries for
 the add-in's buttons come back as long as their control ids are unchanged.
 
 - If Office holds unsaved changes to the add-in (edits in its VBA editor),
-  Save asks first: reloading discards them.
+  Save asks first: reloading discards them. After a reload the editor marks
+  the add-in saved in Office (loading it recompiles its VBA, which Office
+  counts as a change), and when Office lets it inspect the VBA project
+  (Trust access to the VBA project object model) it asks only when the code
+  itself was edited there.
 - If Office is busy (a cell being edited, a dialog open), Save says so and
   writes nothing; finish in Office and save again.
 - If Office cannot load the saved file again, the save still stands and the

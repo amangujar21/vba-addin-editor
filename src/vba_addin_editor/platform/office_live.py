@@ -159,6 +159,33 @@ def _excel_workbook(path: Path) -> Any | None:
     return None
 
 
+def _holds_unsaved(book: Any) -> bool:
+    """Does Office hold changes to ``book`` (a workbook or presentation) that a reload would lose?
+
+    ``Saved`` goes False for much more than VBA edits: Excel
+    recompiling a project whose compiled cache the editor invalidated, an
+    ``Auto_Open`` or ribbon ``onLoad`` that writes to the add-in's sheets,
+    volatile recalculation. When the VBA project can be inspected (Trust
+    access to the VBA project object model), its own ``Saved`` flag says
+    whether code was edited; otherwise the workbook's flag is all there is.
+    """
+    if bool(book.Saved):
+        return False
+    try:
+        project_saved = bool(book.VBProject.Saved)
+    except Exception:  # noqa: BLE001 - access to the VBA project not trusted
+        return True
+    return not project_saved
+
+
+def _mark_clean(item: Any, value: Any) -> None:
+    """Office now shows exactly the file on disk: clear the changed flag that loading it set."""
+    try:
+        item.Saved = value
+    except Exception:  # noqa: BLE001, S110 - only spares a needless question at the next save
+        pass
+
+
 def _powerpoint_app() -> Any | None:
     import pythoncom
 
@@ -212,15 +239,15 @@ def locate(path: Path) -> LiveState:
             book = _excel_workbook(path)
             if book is None:
                 return LiveState(host, loaded=False)
-            saved = _retry(lambda: bool(book.Saved), what="report on the add-in", label="Excel")
-            return LiveState(host, loaded=True, unsaved=not saved)
+            unsaved = _retry(lambda: _holds_unsaved(book), what="report on the add-in", label="Excel")
+            return LiveState(host, loaded=True, unsaved=unsaved)
         app = _powerpoint_app()
         if app is None:
             return LiveState(host, loaded=False)
         item = _retry(lambda: _powerpoint_item(app, path), what="list its add-ins", label="PowerPoint")
         if item is None:
             return LiveState(host, loaded=False)
-        unsaved = path.suffix.lower() == ".pptm" and not int(item.Saved)
+        unsaved = path.suffix.lower() == ".pptm" and _holds_unsaved(item)
         return LiveState(host, loaded=True, unsaved=unsaved)
 
     return _with_com(work, host)
@@ -299,8 +326,8 @@ class HostSwap:
         if book is None:
             return False
         label = self.label
-        saved = _retry(lambda: bool(book.Saved), what="report on the add-in", label=label)
-        if not saved and not self.discard_unsaved:
+        unsaved = _retry(lambda: _holds_unsaved(book), what="report on the add-in", label=label)
+        if unsaved and not self.discard_unsaved:
             raise LiveHostError(
                 f"Excel holds unsaved changes to {self.path.name} (edits in the VBA "
                 "editor?). Save or discard them in Excel first."
@@ -324,6 +351,10 @@ class HostSwap:
             label=label,
         )
         _retry(lambda: book.RunAutoMacros(_XL_AUTO_OPEN), what="run Auto_Open", label=label)
+        # Opening it recompiled the VBA (the save invalidated the compiled cache)
+        # and Auto_Open may have written to it: Excel now calls it changed, and
+        # the next save would ask to discard "unsaved changes" nobody made.
+        _mark_clean(book, True)
 
     # PowerPoint
 
@@ -350,7 +381,7 @@ class HostSwap:
                     pass
                 raise
             return True
-        if not int(item.Saved) and not self.discard_unsaved:
+        if _holds_unsaved(item) and not self.discard_unsaved:
             raise LiveHostError(
                 f"PowerPoint holds unsaved changes to {self.path.name}. Save or discard them first."
             )
@@ -373,8 +404,9 @@ class HostSwap:
                 except Exception:  # noqa: BLE001, S110 - loaded; the flags are a nicety
                     pass
             return
-        _retry(
+        presentation = _retry(
             lambda: app.Presentations.Open(str(self.path), ReadOnly=0, Untitled=0, WithWindow=-1),
             what=f"reopen {self.path.name}",
             label=label,
         )
+        _mark_clean(presentation, -1)
