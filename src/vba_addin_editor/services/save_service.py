@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import zipfile
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Protocol
 
@@ -31,7 +31,7 @@ from vba_addin_editor.adapters.pyopenvba_adapter import (
 )
 from vba_addin_editor.adapters.source_codec import CodePageError, validate_code_page
 from vba_addin_editor.domain.changes import ChangeSet, compute_changes
-from vba_addin_editor.domain.document import DocumentDraft, draft_from_snapshot
+from vba_addin_editor.domain.document import DocumentDraft, DocumentSnapshot, draft_from_snapshot
 from vba_addin_editor.domain.results import SaveResult
 from vba_addin_editor.platform import paths
 from vba_addin_editor.platform import windows_file_ops as wfo
@@ -126,8 +126,6 @@ class SaveService:
 
     def _snapshot_of_written(self, path: Path, data: bytes):
         """VBA + XML state of bytes this save just committed to ``path`` (XML plan 12.13)."""
-        from dataclasses import replace
-
         fp = paths.written_fingerprint(data, path)
         snapshot = self.adapter.open_snapshot(path, fp, host_process_running=False, data=data)
         if path.suffix.lower() in XML_EDITABLE_EXTENSIONS:
@@ -550,7 +548,7 @@ class SaveService:
         return tuple(problems)
 
     def _refresh_baseline(self, draft: DocumentDraft, original: Path, written: bytes) -> None:
-        new_snapshot = self._snapshot_of_written(original, written)
+        new_snapshot = _keep_module_ids(self._snapshot_of_written(original, written), draft)
         refreshed = draft_from_snapshot(new_snapshot)
         draft.baseline = new_snapshot
         draft.modules[:] = refreshed.modules
@@ -761,6 +759,26 @@ def _holds(path: Path, data: bytes, identity: tuple[int, int, int, int] | None) 
     if identity is not None and paths.file_identity(path) == identity:
         return True
     return path.read_bytes() == data
+
+
+def _keep_module_ids(snapshot: DocumentSnapshot, draft: DocumentDraft) -> DocumentSnapshot:
+    """``snapshot`` (just written) with each surviving module keeping its draft id.
+
+    A fresh snapshot ids modules by stream name and position, so a module this
+    save added, renamed, or that moved up after a delete would get a new id.
+    The window, other tabs and the history still name the old one: an editor
+    showing that module would stop flushing into the draft, and every later
+    edit to it would be silently dropped.
+    """
+    by_name = {m.current_name.casefold(): m.id for m in draft.final_module_state()}
+    kept = [by_name.get(m.original_name.casefold(), m.id) for m in snapshot.modules]
+    if len(set(kept)) != len(kept):
+        return snapshot  # never hand out a duplicate id
+    modules = tuple(
+        m if m.id == new_id else replace(m, id=new_id)
+        for m, new_id in zip(snapshot.modules, kept, strict=True)
+    )
+    return replace(snapshot, modules=modules)
 
 
 def _keep_failed(candidate: Path, data: bytes) -> Path | None:
