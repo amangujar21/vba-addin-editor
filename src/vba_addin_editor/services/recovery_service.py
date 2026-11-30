@@ -387,10 +387,17 @@ class RecoveryService:
             (module.stream_name or module.original_name).casefold(): module
             for module in draft.baseline.modules
         }
+        ids = {module.id for module in draft.modules}
         for module in draft.modules:
             snap = trusted.get(module.id)
             if snap is None and module.stream_name:
                 snap = trusted_stream.get(module.stream_name.casefold())
+                if snap is not None and not module.is_new and snap.id not in ids:
+                    # A save keeps a module's draft id (a module added before
+                    # it keeps its first id); the reopened file ids it by stream.
+                    ids.discard(module.id)
+                    module.id = snap.id
+                    ids.add(snap.id)
             if snap is None:
                 if module.is_new:
                     module.can_delete = True

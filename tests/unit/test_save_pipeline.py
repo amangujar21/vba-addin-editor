@@ -143,6 +143,42 @@ def test_add_rename_delete_replay(work_xlam):
     assert "V2" in m.body
 
 
+def test_save_keeps_module_ids_so_later_edits_reach_the_draft(work_xlam):
+    """The editor holds the shown module by id: a save must not re-id it.
+
+    A fresh snapshot ids modules by stream and position, so an added or renamed
+    module used to come back under a new id; the editor still showing it then
+    flushed nowhere and every later edit to it was lost.
+    """
+    draft = DocumentService().open(work_xlam)
+    m1 = next(m for m in draft.modules if m.current_name == "Module1")
+    m1.current_name = "Renamed1"
+    new = ModuleDraft(
+        id=new_module_id(),
+        origin_name=None,
+        current_name="AddedModule",
+        body="Public Sub FromNew()\r\nEnd Sub\r\n",
+        kind=ModuleDisplayKind.STANDARD,
+        pyopenvba_kind="standard",
+        is_new=True,
+        is_deleted=False,
+        destructive_ops_safe=True,
+    )
+    draft.modules.append(new)
+    shown = {m.current_name: m.id for m in draft.modules}
+    assert make_service().save_addin(draft).kind == "success"
+    assert {m.current_name: m.id for m in draft.modules} == shown
+    assert {m.original_name: m.id for m in draft.baseline.modules} == shown
+
+    # A second edit to the module that stayed open is saved too.
+    draft.module_by_id(new.id).body = "Public Sub FromNew()\r\n    Beep\r\nEnd Sub\r\n"
+    result = make_service().save_addin(draft)
+    assert result.kind == "success", result
+    reopened = DocumentService().open(work_xlam)
+    added = next(m for m in reopened.modules if m.current_name == "AddedModule")
+    assert "Beep" in added.body
+
+
 def test_rename_chain_a_b_c(work_xlam):
     draft = DocumentService().open(work_xlam)
     m1 = next(m for m in draft.modules if m.current_name == "Module1")
