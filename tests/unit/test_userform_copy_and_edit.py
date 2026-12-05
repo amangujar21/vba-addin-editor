@@ -185,6 +185,58 @@ def test_new_blank_form_saves_as_a_form(tmp_path: Path):
     assert [c.name for c in design.controls] == ["CommandButton1"]
 
 
+def _excel_style_msforms_reference(path: Path) -> None:
+    """Rewrite the project's MSForms reference as the VBA editor writes it.
+
+    Its libid names the per-user MSForms.exd cache under the cache's own GUID;
+    Microsoft Forms' GUID {0D452EE1-...} appears in no libid field.
+    """
+    import struct
+    from uuid import UUID
+
+    from pyopenvba._references import is_msforms, record, reference_spans
+
+    exd_guid = "{E8447B76-3D67-4845-8882-F50FE0C2E639}"
+    with ExcelFile(path) as host:
+        raw, _code_page = host._reference_data()
+        span = next(s for s in reference_spans(raw) if is_msforms(s.reference))
+        name = record(0x16, b"MSForms") + record(0x3E, "MSForms".encode("utf-16-le"))
+        twiddled = b"*\\G{00000000-0000-0000-0000-000000000000}#0.0#0##"
+        extended = (
+            f"*\\G{exd_guid}#2.0#0#C:\\Users\\u\\AppData\\Local\\Temp\\VBE\\MSForms.exd"
+            "#Microsoft Forms 2.0 Object Library"
+        ).encode("latin-1")
+        block = (
+            name
+            + record(0x33, b"*\\G{0D452EE1-E08F-101A-852E-02608C4D0BB4}#2.0#0#C:\\WINDOWS\\system32\\FM20.DLL"
+                     b"#Microsoft Forms 2.0 Object Library")
+            + record(0x2F, struct.pack("<I", len(twiddled)) + twiddled + bytes(6))
+            + name
+            + record(0x30, struct.pack("<I", len(extended)) + extended + bytes(6)
+                     + UUID(exd_guid).bytes_le + struct.pack("<I", 1))
+        )
+        host._write_reference_data(raw[: span.start] + block + raw[span.end :])
+        host.save()
+    with ExcelFile(path) as host:
+        (msforms,) = [r for r in host.vba_project().references if r.name == "MSForms"]
+        assert msforms.kind == "control"
+        assert "0D452EE1" not in (msforms.libid + msforms.libid_secondary).upper()
+
+
+def test_new_form_saves_when_msforms_is_an_excel_control_reference(tmp_path: Path):
+    # An add-in Excel already gave a form: adding another must not fail
+    # verification with "no Microsoft Forms 2.0 reference".
+    path = build_xlam_with_form(tmp_path / "work" / "Form.xlam")
+    _excel_style_msforms_reference(path)
+    draft = _open(path)
+    fs.add_blank_form(draft, fs.default_form_name(draft))
+    adapter = PyOpenVBAAdapter()
+    data = path.read_bytes()
+    built = adapter.build_candidate_bytes(data, draft, allow_signature_removal=False)
+    result = adapter.verify_candidate(data, built, draft)
+    assert result.ok, result.problems
+
+
 def test_layout_edits_save_exactly_and_verify(tmp_path: Path):
     path = build_xlam_with_form(tmp_path / "work" / "Form.xlam")
     draft = _open(path)

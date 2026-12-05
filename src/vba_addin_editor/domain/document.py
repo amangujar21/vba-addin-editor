@@ -144,6 +144,9 @@ class FormControlSnapshot:
     tip: str | None = None
     # (face, points, bold) when the control keeps a font of its own.
     font: tuple[str, float, bool] | None = None
+    # True when a font can be set on it (its record keeps a TextProps); a Frame,
+    # an Image, a SpinButton... keep none, and pyOpenVBA refuses set_font.
+    can_set_font: bool = False
     # False for parts a designer edit must leave alone (a MultiPage's TabStrip, its pages).
     editable: bool = True
 

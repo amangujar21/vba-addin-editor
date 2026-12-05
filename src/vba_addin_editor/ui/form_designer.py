@@ -32,7 +32,6 @@ TITLE = 24  # the drawn title bar, in pixels
 HANDLE = 7
 FRAME_INSET = (1.0, 7.0)  # where a Frame's inside starts, in points (its caption line)
 CAPTION_KINDS = frozenset({"Label", "CommandButton", "CheckBox", "OptionButton", "ToggleButton", "Frame"})
-FONTLESS_KINDS = frozenset({"Image", "SpinButton", "ScrollBar", "MultiPage", "Form"})
 
 
 def _num(value: float | None) -> str:
@@ -420,7 +419,7 @@ class FormDesigner(ttk.Frame):
             rows["width"].show(_num(control.width), enabled=sized)
             rows["height"].show(_num(control.height), enabled=sized)
             rows["tip"].show(control.tip or "", enabled=can)
-            if kind in FONTLESS_KINDS:
+            if not control.can_set_font:
                 rows["font"].hide()
                 rows["size"].hide()
                 self.bold.grid_remove()

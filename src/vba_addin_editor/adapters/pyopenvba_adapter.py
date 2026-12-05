@@ -48,6 +48,7 @@ from pyopenvba import ExcelFile, PowerPointFile
 from pyopenvba._host import VBAHostFile
 from pyopenvba._oforms_records import Size, StoredString
 from pyopenvba._package_signature import without_signature
+from pyopenvba._references import is_msforms
 from pyopenvba.cfb import CFB
 from pyopenvba.exceptions import FormParseError, UnsupportedFormatError, VBAProjectError
 from pyopenvba.forms import create_form, form_names, read_form
@@ -1144,10 +1145,11 @@ def _verify_new_forms_declared(host: Any, expected: DocumentDraft) -> list[str]:
     for module in new_forms:
         if module.current_name.casefold() not in base_classes:
             problems.append(f"New UserForm {module.current_name!r} is not declared as a form.")
-    libraries = " ".join(
-        f"{ref.libid or ''} {ref.guid or ''}".casefold() for ref in host.vba_project().references
-    )
-    if _MSFORMS_GUID not in libraries:
+    # The same test pyOpenVBA uses to decide the reference is already there
+    # (name or GUID). A GUID-only check misses the control reference the VBA
+    # editor writes: its libid names the per-user MSForms.exd cache under the
+    # cache's own GUID, not Microsoft Forms' {0D452EE1-...}.
+    if not any(is_msforms(ref) for ref in host.vba_project().references):
         problems.append("The project has UserForms but no Microsoft Forms 2.0 reference.")
     return problems
 
@@ -1168,7 +1170,6 @@ _NO_CLSID = bytes(16)
 _VBFRAME = "\x03VBFrame"
 _TWIPS_PER_POINT = 20
 _HIMETRIC_PER_POINT = 2540 / 72
-_MSFORMS_GUID = "{0d452ee1-e08f-101a-852e-02608c4d0bb4}"
 _TYPEINFO_RE = re.compile(r"^[ \t]*TypeInfoVer[ \t]*=[^\r\n]*\r?\n", re.MULTILINE)
 _BEGIN_RE = re.compile(r"^(Begin\s+\{[0-9A-Fa-f-]+\}\s+)(\S+)", re.MULTILINE)
 
@@ -1316,6 +1317,8 @@ def _designed_control(control: Any, sites: dict[int, Any], in_multipage: bool = 
         caption=caption if isinstance(caption, str) else None,
         tip=tip.text if tip is not None else None,
         font=_font_of(control),
+        # pyOpenVBA's set_font needs a TextProps on the record.
+        can_set_font=control.record is not None and getattr(control.record, "text_props", None) is not None,
         # A MultiPage's TabStrip and its pages are laid out by the MultiPage.
         editable=not in_multipage and bool(control.name) and control.record is not None,
     )

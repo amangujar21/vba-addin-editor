@@ -153,3 +153,23 @@ def test_new_and_imported_forms(window: MainWindow, tmp_path: Path, monkeypatch)
     reopened = DocumentService().open(target)
     assert {f.name for f in reopened.baseline.forms} == {"frmNew", "EntryForm"}
     assert [c.name for c in reopened.baseline.form("frmNew").controls] == ["CommandButton1"]
+
+
+def test_font_fields_only_for_controls_that_keep_a_font(window: MainWindow, work_xlam_with_form: Path, monkeypatch):
+    # A Frame keeps no TextProps, so pyOpenVBA refuses a font on it: the
+    # inspector must not offer Font / Font size / Bold there.
+    errors: list[str] = []
+    monkeypatch.setattr(window, "show_error", errors.append)
+    window.load_path(work_xlam_with_form)
+    window._show_view(2)
+    designer = window.form_designer
+
+    designer.select("EntryForm", "fraMain")
+    assert not designer.rows["font"].shown and not designer.rows["size"].shown
+    assert not designer.bold.grid_info()
+
+    designer.select("EntryForm", "cmdOK")
+    assert designer.rows["font"].shown and designer.rows["size"].shown
+    _commit(designer, "size", "12")
+    assert designer.control().font[1] == 12
+    assert errors == []
