@@ -73,7 +73,13 @@ $target = Wait-For { Find-Named $window $Button ([System.Windows.Automation.Cont
 if (-not $target) { Write-Output "MISSING: button $Button"; Describe-Windows; exit 1 }
 Write-Output "FOUND"
 if ($Click) {
-    $target.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+    # A toggleButton is pressed through its Toggle pattern; Invoke does not change it.
+    $toggle = $null
+    if ($target.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$toggle)) {
+        $toggle.Toggle()
+    } else {
+        $target.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+    }
     Write-Output "CLICKED"
 }
 exit 0

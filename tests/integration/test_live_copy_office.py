@@ -112,9 +112,9 @@ Public Function CopyWords() As Long
     CopyWords = seen.Count
 End Function
 """
-SHEET_MODULE_CODE = """Public Function CopyWhere() As String
-    CopyWhere = Me.Name
-End Function
+SHEET_MODULE_CODE = """Public Sub CopyWhere()
+    Me.Range("C1").Value = Me.Name
+End Sub
 """
 SHEET_DATA = (
     '<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Rate</t></is></c><c r="B1"><v>0.2</v></c></row>'
@@ -213,11 +213,11 @@ def _add_sheet_data(window: mw.MainWindow) -> tuple[str, str]:
                                 count=1, flags=re.DOTALL)
     assert found == 1
     name = f'<definedName name="CopyRate">{sc.sheet_reference((sheet.name,))}$B$1</definedName>'
-    book_text = workbook.text or ""
-    if "</definedNames>" in book_text:
-        book_text = book_text.replace("</definedNames>", name + "</definedNames>", 1)
-    else:
-        book_text = book_text.replace("</sheets>", f"</sheets><definedNames>{name}</definedNames>", 1)
+    # Schema order: Office-authored add-ins carry <functionGroups> after <sheets>, and Excel
+    # refuses a workbook whose <definedNames> comes before it.
+    book_text = sc._insert_children(
+        workbook.text or "", "definedNames", name, ("sheets", "functionGroups", "externalReferences")
+    )
     macros = _module(SHEETS, _sheet_code(sheet.name, sheet.code_name), standard=True)
 
     def edit() -> None:
@@ -346,7 +346,7 @@ def _workflow(root, ui, monkeypatch, tmp_path: Path, fixture: Path, extension: s
         code = draft.find_current(SHEETS).body
         assert f'ThisWorkbook.Worksheets("{copied.sheet}")' in code
         assert f"total = total + {copied.code_name}.Range" in code
-        assert "CopyWhere = Me.Name" in draft.find_current(copied.code_name).body
+        assert 'Me.Range("C1").Value = Me.Name' in draft.find_current(copied.code_name).body
     _save(window, root, ui)
     _check_package(target_path)
     body = target_tab.draft.find_current(MODULE).body
@@ -389,9 +389,11 @@ def _assert_sheets_in_excel(app, copied: Copied) -> None:
     # not the target's own sheet of the source's name (empty).
     assert abs(app.Run(f"{tgt}!CopySheetValue{suffix}") - 0.6) < 1e-9
     assert abs(app.Run(f"{src}!{SHEETS}.CopySheetValue") - 0.6) < 1e-9
-    # The copied code module is the sheet's own: Me is that worksheet.
-    assert app.Run(f"{tgt}!{copied.code_name}.CopyWhere") == copied.sheet
+    # The copied code module is the sheet's own: Me is that worksheet. (Application.Run does
+    # not hand back a sheet-module function's value, so the macro writes it into a cell.)
+    app.Run(f"{tgt}!{copied.code_name}.CopyWhere")
     book = app.Workbooks(copied.target.name)
+    assert book.Worksheets(copied.sheet).Range("C1").Value == copied.sheet
     assert book.Worksheets.Count == copied.sheet_count
     cell = book.Worksheets(copied.sheet).Range("B2")
     assert cell.Formula == f"=CopyDouble{suffix}(B1)"

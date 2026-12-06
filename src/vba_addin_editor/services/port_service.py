@@ -87,6 +87,10 @@ _POSITION_ATTRS = frozenset({"insertAfterMso", "insertBeforeMso", "insertAfterQ"
 _MACRO_RUNNERS = frozenset(
     {"run", "ontime", "onkey", "onaction", "macrooptions", "onundo", "onrepeat"}
 )
+# A ribbon callback named in XML a procedure builds (dynamicMenu getContent): onAction="Proc".
+_XML_CALLBACK_RE = re.compile(
+    r"""(?<![\w:])(?P<attr>on[A-Z]\w*|get[A-Z]\w*|loadImage)\s*=\s*(?P<q>["'])(?P<value>[A-Za-z][\w.]*)(?P=q)"""
+)
 _MACRO_STRING_RE = re.compile(
     r"^(?:(?P<book>'[^']*'|[^'!\s\[\]]+)?!)?"
     r"(?:(?P<mod>[A-Za-z][A-Za-z0-9_]*)\.)?(?P<proc>[A-Za-z][A-Za-z0-9_]*)$"
@@ -1202,6 +1206,7 @@ class _Namer:
         force: bool = False,
         avoid: frozenset[str] | set[str] = frozenset(),
         limit: int = MAX_IDENTIFIER,
+        suffix: str | None = None,
     ) -> str:
         """``name`` itself when free (and not ``force``), else ``name<suffix>[n]``."""
 
@@ -1212,7 +1217,7 @@ class _Namer:
         if not force and free(name):
             self.take(name)
             return name
-        base = (name + self.suffix)[:limit]
+        base = (name + (self.suffix if suffix is None else suffix))[:limit]
         candidate, n = base, 2
         while not free(candidate) or candidate.casefold() == name.casefold():
             tail = str(n)
@@ -1548,11 +1553,14 @@ class _Porter:
         self.whole: set[str] = set()  # class modules copied whole
         self.reused: dict[tuple[str, int], str] = {}  # (module, item) -> target module
         self.reused_classes: set[str] = set()
+        self._stateful_items: dict[tuple[str, int], bool] = {}
+        self._implements_cache: dict[str, dict[str, str]] = {}
         self.forms: set[str] = set()  # UserForms copied whole, layout included
         self.reused_forms: set[str] = set()
         self._form_queue: list[tuple[_Module, _Item | None]] = []
         self.forced: set[tuple[str, str]] = set()  # (module, name) that must get a new name
         self.macro_strings: dict[tuple[str, int], tuple[_Module, str, str | None, str | None]] = {}
+        self.xml_strings: dict[tuple[str, int], dict[str, tuple[_Module, str]]] = {}
         self.id_strings: set[tuple[str, int]] = set()
         self.loose_strings: set[tuple[str, str]] = set()
         self.notes: list[str] = []
@@ -1842,7 +1850,7 @@ class _Porter:
             chosen = self.selected.setdefault(key[0], set())
             if item.index in chosen or key in self.reused:
                 return
-            if key not in root_keys:
+            if key not in root_keys and not self._stateful(mod, item):
                 reuse = self._reusable(mod, item)
                 if reuse is not None:
                     self.reused[key] = reuse
@@ -1859,6 +1867,7 @@ class _Porter:
                 existing is not None
                 and existing.kind == "class"
                 and _normalized(existing.body) == _normalized(mod.body)
+                and not self._uses_state(mod, range(len(mod.toks)))
             ):
                 self.reused_classes.add(key)
                 return
@@ -2241,6 +2250,8 @@ class _Porter:
         if value.casefold() in self.src_ids:
             self.id_strings.add((mod.name, tok.start))
             return
+        if "<" in value and self._xml_callbacks(mod, tok, add_item):
+            return
         match = _MACRO_STRING_RE.match(value)
         book = match.group("book") if match else None
         runs = match is not None and (
@@ -2255,6 +2266,34 @@ class _Porter:
             candidates = mod.by_name.get(key, []) + [it for _m, it in self.src.public.get(key, [])]
             if any(it.names[key].what == "proc" for it in candidates):
                 self.loose_strings.add((mod.name, value))
+
+    def _xml_callbacks(self, mod: _Module, tok: _Tok, add_item) -> bool:
+        """Ribbon XML in a string (what a getContent callback returns): its callbacks come
+        along and get new names like every callback; True when it names one."""
+        found: dict[str, tuple[_Module, str]] = {}
+        for match in _XML_CALLBACK_RE.finditer(tok.text):
+            value = match.group("value")
+            mod_name, _dot, proc = value.rpartition(".")
+            proc_key = proc.casefold()
+            if mod_name:
+                owner = self.src.modules.get(mod_name.casefold())
+                items = owner.by_name.get(proc_key, []) if owner is not None else []
+            else:
+                owner, items = mod, mod.by_name.get(proc_key, [])
+                if not items:
+                    public = self.src.public.get(proc_key, [])
+                    owner = public[0][0] if public else None
+                    items = [it for m, it in public if m is owner]
+            items = [it for it in items if it.names[proc_key].what == "proc"]
+            if owner is None or owner.kind != "standard" or not items:
+                continue
+            for item in items:
+                add_item(owner, item)
+            self.forced.add((owner.name.casefold(), proc_key))
+            found[value.casefold()] = (owner, proc_key)
+        if found:
+            self.xml_strings[(mod.name, tok.start)] = found
+        return bool(found)
 
     def _macro_string(self, mod: _Module, tok: _Tok, match: re.Match, add_item) -> bool:
         """A string that runs a source macro by name; True when it was recognised."""
@@ -2278,6 +2317,38 @@ class _Porter:
         self.forced.add((owner.name.casefold(), proc_key))
         self.macro_strings[(mod.name, tok.start)] = (owner, proc_key, match.group("book"), mod_name)
         return True
+
+    def _stateful(self, mod: _Module, item: _Item) -> bool:
+        """True when ``item`` holds or reaches module-level state: a variable, a ``Static``
+        local, or a procedure (followed transitively) that uses one.
+
+        Such code is never swapped for an identical copy the target already has: the copy
+        would read and write the target's state (or an earlier copy's), not its own.
+        """
+        key = (mod.name.casefold(), item.index)
+        known = self._stateful_items.get(key)
+        if known is not None:
+            return known
+        self._stateful_items[key] = False  # a cycle adds nothing
+        if item.kind == "decl":
+            found = any(n.what == "var" for n in item.names.values())
+        else:
+            span = mod.token_range(item.start, item.end)
+            found = any(_word(mod.toks[k]) == "static" for k in span) or self._uses_state(mod, span)
+        self._stateful_items[key] = found
+        return found
+
+    def _uses_state(self, mod: _Module, span: range) -> bool:
+        """True when the code in ``span`` uses a standard module's state (see ``_stateful``)."""
+        for k in span:
+            if mod.toks[k].kind != "id":
+                continue
+            for ref in self.src.resolve(mod, k):
+                if ref.item is None or ref.module.kind != "standard" or ref.item.kind == "option":
+                    continue
+                if self._stateful(ref.module, ref.item):
+                    return True
+        return False
 
     def _reusable(self, mod: _Module, item: _Item) -> str | None:
         """Target module holding an identical public copy of ``item``, if any."""
@@ -2375,13 +2446,16 @@ class _Porter:
         }
         tgt_codes = {s.code_name.casefold() for s in self.tgt_book.sheets if s.code_name} if self.tgt_book else set()
         modules = _Namer(tgt_modules | tgt_public | tgt_callbacks | tgt_codes, self.suffix)
+        interfaces = self._interfaces()
         for key in [*self.selected, *sorted(self.whole), *sorted(self.forms), *sorted(self.sheet_modules)]:
             mod = self.src.modules[key]
-            new = modules.fresh(mod.name, limit=MAX_MODULE_NAME)
+            # VBA splits Interface_Member at the first underscore: an interface's new name has none.
+            suffix = self.suffix.replace("_", "") if key in interfaces else None
+            new = modules.fresh(mod.name, limit=MAX_MODULE_NAME, suffix=suffix)
             for _attempt in range(5):
                 if validate_module_name(new, self.target) is None:
                     break
-                new = modules.fresh(mod.name, force=True, limit=MAX_MODULE_NAME)
+                new = modules.fresh(mod.name, force=True, limit=MAX_MODULE_NAME, suffix=suffix)
             self.module_names[key] = new
             if new != mod.name:
                 self.plan.renames.append(("module", mod.name, new))
@@ -2523,6 +2597,9 @@ class _Porter:
                 new = self._new_identifier(mod, k)
                 if new is not None and new != tok.text:
                     edits.append((tok.start, tok.end, new))
+                    lib = _declare_without_alias(mod.toks, k)
+                    if lib is not None:  # the DLL still exports the old name
+                        edits.append((lib.end, lib.end, f' Alias "{tok.text}"'))
             elif tok.kind == "str":
                 new = self._new_string(mod, tok)
                 if new is not None:
@@ -2532,9 +2609,40 @@ class _Porter:
             text = text[: s - start] + new + text[e - start :]
         return text
 
+    def _interfaces(self) -> set[str]:
+        """Class modules the source's code names in ``Implements`` (casefolded)."""
+        found: set[str] = set()
+        for mod in self.src.modules.values():
+            for k, tok in enumerate(mod.toks[:-1]):
+                if _word(tok) == "implements" and mod.toks[k + 1].kind == "id":
+                    found.add(mod.toks[k + 1].text.casefold())
+        return found
+
+    def _implemented_renames(self, mod: _Module) -> dict[str, str]:
+        """``old_`` prefix -> new interface name, for each renamed interface ``mod`` implements."""
+        cached = self._implements_cache.get(mod.name.casefold())
+        if cached is not None:
+            return cached
+        found: dict[str, str] = {}
+        for k, tok in enumerate(mod.toks[:-1]):
+            if _word(tok) != "implements" or mod.toks[k + 1].kind != "id":
+                continue
+            old = mod.toks[k + 1].text
+            new = self.module_names.get(old.casefold())
+            if new is not None and new.casefold() != old.casefold():
+                found[old.casefold() + "_"] = new
+        self._implements_cache[mod.name.casefold()] = found
+        return found
+
     def _new_identifier(self, mod: _Module, k: int) -> str | None:
         toks = mod.toks
         nxt = toks[k + 1] if k + 1 < len(toks) else None
+        if mod.kind in ("class", "form", "document") and toks[k].text.casefold() in mod.by_name:
+            # Interface_Member procedures follow their interface's new name.
+            word = toks[k].text
+            for prefix, new in self._implemented_renames(mod).items():
+                if word.casefold().startswith(prefix):
+                    return new + word[len(prefix) - 1 :]
         if (
             _word(toks[k]) == self.src.word
             and _is_op(nxt, ".")
@@ -2576,6 +2684,22 @@ class _Porter:
             names = self.sheet_names if kind == "sheet" else self.name_names
             new = names.get(value.casefold())
             return new if new is not None and new != tok.text else None
+        callbacks = self.xml_strings.get((mod.name, tok.start))
+        if callbacks is not None:
+
+            def renamed(match: re.Match) -> str:
+                hit = callbacks.get(match.group("value").casefold())
+                if hit is None:
+                    return match.group(0)
+                owner, proc_key = hit
+                new = self.symbol_names.get((owner.name.casefold(), proc_key), match.group("value"))
+                if "." in match.group("value"):
+                    new = f"{self.module_names.get(owner.name.casefold(), owner.name)}.{new}"
+                q = match.group("q")
+                return f"{match.group('attr')}={q}{new}{q}"
+
+            text = _XML_CALLBACK_RE.sub(renamed, tok.text)
+            return text if text != tok.text else None
         macro = self.macro_strings.get((mod.name, tok.start))
         if macro is not None:
             owner, proc_key, book, mod_name = macro
@@ -2814,7 +2938,7 @@ class _Porter:
                 tag = rs.remove_tag_attrs(tag, drop_top)
                 label = top.attr("label")
                 if relabel and label is not None:
-                    tag = rs.set_tag_attr(tag, "label", self._suffixed(rs.unescape(label)))
+                    tag = rs.set_tag_attr(tag, "label", self._suffixed(rs.unescape(label), part.text))
             idq = e.attr("idQ")
             if idq is not None:
                 tag = rs.set_tag_attr(rs.remove_tag_attrs(tag, {"idQ"}), "id", self.id_names[idq])
@@ -2862,7 +2986,7 @@ class _Porter:
         if group_id is not None:
             label = self.group_label.strip() or self._source_group_label(elements, top)
             if on_builtin_tab:
-                label = self._suffixed(label)
+                label = self._suffixed(label, part.text)
             outer = container.child_indent + (unit if new_tab else "")
             element_xml = (
                 f'<{p}group id="{rs.xml_attr(group_id)}" label="{rs.xml_attr(label)}">\n'
@@ -2885,9 +3009,22 @@ class _Porter:
                 "both loaded, Office runs only one of them for it."
             )
 
-    def _suffixed(self, label: str) -> str:
+    def _suffixed(self, label: str, text: str = "") -> str:
+        """``label`` with the label suffix; numbered when the ribbon ``text`` already shows that
+        label (a second copy of the same tab must be told apart from the first)."""
         suffix = self.label_suffix
-        return label if not suffix or label.endswith(suffix) else label + suffix
+        if not suffix or label.endswith(suffix):
+            return label
+        taken = {
+            rs.unescape(e.attr("label") or "").casefold()
+            for e in rs.element_tree(text)
+            if _local(e.name) in ("tab", "group")
+        } if text else set()
+        new, n = label + suffix, 2
+        while new.casefold() in taken:
+            numbered = f"{suffix[:-1]} {n})" if suffix.endswith(")") else f"{suffix} {n}"
+            new, n = label + numbered, n + 1
+        return new
 
     @staticmethod
     def _has_builtin(text: str, container: rs.RibbonContainer, control: PortableControl) -> bool:
@@ -3090,6 +3227,39 @@ class _Porter:
         module.body = _call_from(model, item, calls)
         self.plan.changed_module_ids.append(module.id)
         self.plan.summary.append(f"{location.name} (the onLoad, in {module.current_name}) now calls {names}")
+        if location.name.casefold() in self._source_callbacks():
+            # Excel finds a ribbon callback by name in every open workbook: with the source
+            # loaded first, this ribbon's onLoad would run the source's procedure of that name,
+            # and the copied code's ribbon start-up would never run.
+            new = namer.fresh(location.name, force=True)
+            renamed = _model(module)
+            edits = [
+                (t.start, t.end)
+                for t in renamed.toks
+                if t.kind == "id" and t.text.casefold() == location.name.casefold()
+            ]
+            for start, end in sorted(edits, reverse=True):
+                module.body = module.body[:start] + new + module.body[end:]
+            for ribbon in rs.ribbon_parts(draft):
+                top = rs.root_element(ribbon.text or "") if ribbon.editable else None
+                if top is None or ribbon.text is None:
+                    continue
+                if rs.unescape(top.attr("onLoad") or "").strip() != on_load:
+                    continue
+                tag = rs.set_tag_attr(ribbon.text[top.start : top.open_end], "onLoad", new)
+                ribbon.text = ribbon.text[: top.start] + tag + ribbon.text[top.open_end :]
+            self.plan.renames.append(("ribbon onLoad", location.name, new))
+            self.plan.summary.append(
+                f"{location.name} is now {new}: {self.src_file} has a ribbon callback of that name, and "
+                "with both loaded Office could run that one instead"
+            )
+
+    def _source_callbacks(self) -> set[str]:
+        """Names (casefolded) of the procedures the source's ribbon calls."""
+        return {
+            rs.split_callback_name(entry.callback.name)[1].casefold()
+            for entry in rs.ribbon_entries(self.source)
+        }
 
     def _startup_roots(self) -> list[tuple[_Module, _Item]]:
         """Auto_Open & co. of the source; its workbook module is copied whole (as a class)."""
@@ -3258,6 +3428,23 @@ class _Porter:
     # -- 7. checks --------------------------------------------------------------------------------
 
     def _final_checks(self, draft: DocumentDraft) -> None:
+        renamed = {old.casefold() for what, old, _new in self.plan.renames if what == "ribbon onLoad"}
+        theirs = self._source_callbacks()
+        shared = sorted(
+            {
+                name
+                for entry in rs.ribbon_entries(self.target)
+                for name in [rs.split_callback_name(entry.callback.name)[1]]
+                if name.casefold() in theirs and name.casefold() not in renamed
+            },
+            key=str.casefold,
+        )
+        if shared:
+            self.note(
+                f"This add-in's ribbon and {self.src_file}'s both call {', '.join(shared)}. Office finds a "
+                "ribbon callback by name in every open file, so with both loaded one ribbon can run the "
+                "other add-in's procedure: give this add-in's its own name."
+            )
         src_host, tgt_host = self.source.baseline.host_kind, self.target.baseline.host_kind
         if src_host != tgt_host:
             self.note(
@@ -3331,6 +3518,22 @@ class _Porter:
             added.append(library.display())
         if added:
             self.plan.summary.append(f"Library references: {', '.join(added)}")
+
+
+def _declare_without_alias(toks: list[_Tok], k: int) -> _Tok | None:
+    """The ``Lib "..."`` string of the Declare statement naming token ``k``, when it has no Alias."""
+    if k < 2 or _word(toks[k - 1]) not in ("sub", "function"):
+        return None
+    before = _word(toks[k - 2])
+    if before == "ptrsafe":
+        before = _word(toks[k - 3]) if k >= 3 else ""
+    if before != "declare" or k + 2 >= len(toks):
+        return None
+    if _word(toks[k + 1]) != "lib" or toks[k + 2].kind != "str":
+        return None
+    if k + 3 < len(toks) and _word(toks[k + 3]) == "alias":
+        return None
+    return toks[k + 2]
 
 
 def _group_key(where: PortTarget) -> tuple[str, int] | None:
