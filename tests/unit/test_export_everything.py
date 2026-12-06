@@ -662,3 +662,116 @@ def test_a_query_and_a_menu_in_one_module_each_keep_doing_what_they_did(tmp_path
     assert "Public Sub GetJobsMenu_T(control As IRibbonControl, ByRef content)" in body
     assert 'getContent="GetJobsMenu_T"' in reopened.xml_part_by_path(PART).text
     assert rs.new_issues(reopened) == []
+
+
+# -- XML data, and menus built from arrays -------------------------------------------------------
+
+DATA_JOBS = """Option Explicit
+
+Public Function CountInvoiceJobs() As Long
+    Dim doc As Object
+    Set doc = CreateObject("MSXML2.DOMDocument.6.0")
+{load}
+    CountInvoiceJobs = doc.SelectNodes("//job[@onAction='ProcessInvoice']").Length
+End Function
+"""
+DATA_LOADS = {
+    "literal": '    doc.LoadXML "<batch><job onAction=""ProcessInvoice""/></batch>"',
+    "built": (
+        '    Dim xml As String\n'
+        '    xml = "<batch>"\n'
+        '    xml = xml & "<job"\n'
+        '    xml = xml & " onAction=""ProcessInvoice"""\n'
+        '    doc.LoadXML xml & "/></batch>"'
+    ),
+    "array": '    doc.LoadXML Join(Array("<batch><job", " onAction=""ProcessInvoice""", "/></batch>"), "")',
+}
+
+
+@pytest.mark.parametrize("ribbon", [False, True], ids=["no-ribbon", "dynamic-menu"])
+@pytest.mark.parametrize("load", sorted(DATA_LOADS))
+@pytest.mark.parametrize("suffix", [".xlam", ".ppam"])
+def test_xml_data_naming_a_macro_keeps_its_value(tmp_path: Path, suffix: str, load: str, ribbon: bool):
+    """v0.15.5 read <job onAction="ProcessInvoice"> loaded with LoadXML as ribbon XML and renamed
+    the value, while the query kept the old name: it matched one job before and none after.
+    Only ribbon elements in a menu a getContent callback builds name callbacks."""
+    code = DATA_JOBS.format(load=DATA_LOADS[load]) + INVOICE.format(params="")
+    if ribbon:
+        code += '''
+Public Sub GetJobsMenu(control As IRibbonControl, ByRef content)
+    content = "<menu xmlns=""{ns}""><button id=""jobPick"" label=""Pick"" onAction=""OnPick""/></menu>"
+End Sub
+
+Public Sub OnPick(control As IRibbonControl)
+End Sub
+'''.replace("{ns}", NS)
+    powerpoint = suffix == ".ppam"
+    source = _open(
+        _addin(
+            tmp_path / "src" / f"Source{suffix}",
+            {"Jobs": code},
+            ribbon=MIXED_RIBBON if ribbon else None,
+            powerpoint=powerpoint,
+        )
+    )
+    target = _open(_addin(tmp_path / "work" / f"Target{suffix}", {"Mine": "Public Sub X()\nEnd Sub\n"}, powerpoint=powerpoint))
+    plan = ps.plan_everything(source, target, suffix="_T", check_references=False)
+    reopened = _apply_save_reopen(target, plan)
+    body = _body(reopened, "Jobs")
+    assert "Public Sub ProcessInvoice_T()" in body
+    assert DATA_LOADS[load].strip() in body
+    assert "ProcessInvoice_T\"" not in body
+    assert "SelectNodes(\"//job[@onAction='ProcessInvoice']\")" in body
+    assert any("ProcessInvoice" in n for n in plan.warnings), plan.warnings
+    if ribbon:
+        assert 'onAction=""OnPick_T""' in body
+        assert rs.new_issues(reopened) == []
+
+
+ARRAY_MENUS = {
+    "join-array": '''
+Public Sub GetMenuContent(control As IRibbonControl, ByRef content)
+    content = Join(Array("<menu xmlns=""{ns}"">", "<button id=""dynPick"" label=""Pick""", _
+        " onAction=""OnMenuPick""", "/></menu>"), "")
+End Sub
+''',
+    "array-variable": '''
+Public Sub GetMenuContent(control As IRibbonControl, ByRef content)
+    Dim parts(3) As String
+    parts(0) = "<menu xmlns=""{ns}"">"
+    parts(1) = "<button id=""dynPick"" label=""Pick"""
+    parts(2) = " onAction=""OnMenuPick"""
+    parts(3) = "/></menu>"
+    content = Join(parts, "")
+End Sub
+''',
+}
+
+
+@pytest.mark.parametrize("style", sorted(ARRAY_MENUS))
+@pytest.mark.parametrize("suffix", [".xlam", ".ppam"])
+def test_a_menu_joined_from_an_array_keeps_its_callback(tmp_path: Path, suffix: str, style: str):
+    """v0.15.5 lost the callback of ' onAction="OnMenuPick"' when it was an element of
+    Join(Array(...), ""): the menu still asked for OnMenuPick, the copy had only OnMenuPick_T."""
+    dynamic = f"""<customUI xmlns="{NS}">
+  <ribbon><tabs><tab id="tabDyn" label="Dyn"><group id="grpDyn" label="Dyn">
+    <dynamicMenu id="dynMenu" label="Menu" getContent="GetMenuContent"/>
+  </group></tab></tabs></ribbon>
+</customUI>
+"""
+    code = (
+        "Option Explicit\n"
+        + ARRAY_MENUS[style].replace("{ns}", NS)
+        + "\nPublic Sub OnMenuPick(control As IRibbonControl)\nEnd Sub\n"
+    )
+    powerpoint = suffix == ".ppam"
+    source = _open(_addin(tmp_path / "src" / f"Source{suffix}", {"Rib": code}, ribbon=dynamic, powerpoint=powerpoint))
+    target = _open(_addin(tmp_path / "work" / f"Target{suffix}", {"Mine": "Public Sub X()\nEnd Sub\n"}, powerpoint=powerpoint))
+    plan = ps.plan_everything(source, target, suffix="_T", check_references=False)
+    reopened = _apply_save_reopen(target, plan)
+    body = _body(reopened, "Rib")
+    assert "Public Sub OnMenuPick_T(control As IRibbonControl)" in body
+    assert '" onAction=""OnMenuPick_T"""' in body
+    assert 'onAction=""OnMenuPick""' not in body
+    assert not any("OnMenuPick" in n for n in plan.warnings), plan.warnings
+    assert rs.new_issues(reopened) == []

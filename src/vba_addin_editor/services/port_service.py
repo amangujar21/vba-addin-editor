@@ -94,8 +94,16 @@ _XML_CALLBACK_RE = re.compile(
 )
 # The end of a string that the name of a callback is joined to: '<button onAction="' & name.
 _CALLBACK_ATTR_END_RE = re.compile(r"""(?<![\w:@])(?:on[A-Z]\w*|get[A-Z]\w*|loadImage)\s*=\s*["']?$""")
-# An element tag in a string: the string is XML markup (what a getContent callback builds).
-_MARKUP_RE = re.compile(r"<[A-Za-z_/]")
+# The elements of the menu a dynamicMenu's getContent callback returns. Other markup
+# (<batch><job onAction="Proc"/>, loaded with LoadXML) is data, not ribbon XML.
+_MENU_ELEMENTS = frozenset({"menu", "item", *rs.MENU_CHILD_ELEMENTS})
+# A ribbon element tag in a string: the string is menu markup (what a getContent callback builds).
+_MARKUP_RE = re.compile(
+    r"</?(?:[A-Za-z_][\w.-]*:)?(?:" + "|".join(sorted(_MENU_ELEMENTS)) + r")(?![\w.:-])"
+)
+# Any element tag: the attributes after it until the next tag are that element's.
+_TAG_START_RE = re.compile(r"</?(?:[A-Za-z_][\w.-]*:)?(?P<name>[A-Za-z_][\w.-]*)")
+_GET_CONTENT_RE = re.compile(r"(?<![\w:])getContent\s*=")
 _MACRO_STRING_RE = re.compile(
     r"^(?:(?P<book>'[^']*'|[^'!\s\[\]]+)?!)?"
     r"(?:(?P<mod>[A-Za-z][A-Za-z0-9_]*)\.)?(?P<proc>[A-Za-z][A-Za-z0-9_]*)$"
@@ -246,6 +254,39 @@ def _is_op(tok: _Tok | None, text: str) -> bool:
 
 def _word(tok: _Tok | None) -> str:
     return tok.text.casefold() if tok is not None and tok.kind == "id" else ""
+
+
+def _menu_attribute(text: str, match: re.Match) -> bool:
+    """False when the attribute ``match`` found in ``text`` belongs to an element that is not
+    in a menu (<job onAction="Proc">); an attribute with no tag before it in ``text`` may be
+    one, depending on the markup the string is joined into."""
+    owner = None
+    for owner in _TAG_START_RE.finditer(text, 0, match.start()):
+        pass
+    return owner is None or owner.group("name").rpartition(":")[2] in _MENU_ELEMENTS
+
+
+def _assignment(words: list[_Tok]) -> tuple[str, int] | None:
+    """``name = ...`` or ``name(i) = ...`` (an array element): the name (casefolded) and the
+    index of the first token after "="."""
+    if len(words) < 2 or words[0].kind != "id":
+        return None
+    j = 1
+    if _is_op(words[1], "("):
+        depth = 0
+        for j in range(1, len(words)):
+            if _is_op(words[j], "("):
+                depth += 1
+            elif _is_op(words[j], ")"):
+                depth -= 1
+                if depth == 0:
+                    break
+        else:
+            return None
+        j += 1
+    if j < len(words) and _is_op(words[j], "="):
+        return words[0].text.casefold(), j + 1
+    return None
 
 
 # -- module structure ---------------------------------------------------------------
@@ -1568,6 +1609,10 @@ class _Porter:
         self.xml_strings: dict[tuple[str, int], dict[str, tuple[_Module, str]]] = {}
         self.id_strings: set[tuple[str, int]] = set()
         self.loose_strings: set[tuple[str, str]] = set()
+        # Only a dynamicMenu (getContent) runs callbacks named in XML the code builds.
+        self.builds_menus = any(
+            _GET_CONTENT_RE.search(rs._COMMENT_RE.sub("", part.text or "")) for part in rs.ribbon_parts(source)
+        )
         # (module, string, procedure key): a callback attribute in a string not seen joined into markup.
         self.attr_strings: set[tuple[str, str, str]] = set()
         self._markup_vars: dict[tuple[str, int], set[str]] = {}
@@ -2262,12 +2307,14 @@ class _Porter:
         if value.casefold() in self.src_ids:
             self.id_strings.add((mod.name, tok.start))
             return
-        if _MARKUP_RE.search(value) or self._joined_into_markup(mod, k):
-            if self._xml_callbacks(mod, tok, add_item):
-                return  # ribbon XML, or just an attribute of it (' onAction="Pick"'), naming a callback
-        else:
-            for _owner, proc_key, _items in self._xml_callback_targets(mod, value).values():
-                self.attr_strings.add((mod.name, value, proc_key))  # e.g. an XPath query: kept as is
+        markup = self.builds_menus and (bool(_MARKUP_RE.search(value)) or self._joined_into_markup(mod, k))
+        kept = self._xml_callback_targets(mod, value, data=True)  # XML data: <job onAction="Proc">
+        if not markup:
+            kept |= self._xml_callback_targets(mod, value)  # an XPath query, or no menu to run it
+        for _owner, proc_key, _items in kept.values():
+            self.attr_strings.add((mod.name, value, proc_key))
+        if markup and self._xml_callbacks(mod, tok, add_item):
+            return  # menu XML, or just an attribute of it (' onAction="Pick"'), naming a callback
         match = _MACRO_STRING_RE.match(value)
         if match is not None and self._after_callback_attr(mod, k) and self._macro_string(mod, tok, match, add_item):
             return  # a callback name joined into built ribbon XML after onAction="
@@ -2298,11 +2345,16 @@ class _Porter:
             self.xml_strings[(mod.name, tok.start)] = found
         return bool(found)
 
-    def _xml_callback_targets(self, mod: _Module, text: str) -> dict[str, tuple[_Module, str, list[_Item]]]:
+    def _xml_callback_targets(
+        self, mod: _Module, text: str, *, data: bool = False
+    ) -> dict[str, tuple[_Module, str, list[_Item]]]:
         """The source procedures that callback attributes in ``text`` name (onAction="Proc"),
-        by the attribute's value (casefolded)."""
+        by the attribute's value (casefolded): those of menu markup, or with ``data`` the
+        others (an XPath query, an attribute of a <job> element)."""
         found: dict[str, tuple[_Module, str, list[_Item]]] = {}
         for match in _XML_CALLBACK_RE.finditer(text):
+            if _menu_attribute(text, match) == data:
+                continue
             value = match.group("value")
             mod_name, _dot, proc = value.rpartition(".")
             proc_key = proc.casefold()
@@ -2361,10 +2413,24 @@ class _Porter:
             elif depth == 0 and (_is_op(tok, ",") or _is_op(tok, "=")):
                 break
             b += 1
-        # ``[Set|Let] target = <the operands>``
-        head = [t for t in toks[lo:a] if _word(t) not in ("let", "set")]
-        target = head[0].text.casefold() if len(head) == 2 and head[0].kind == "id" and _is_op(head[1], "=") else ""
         joined = any(_is_op(toks[j], "&") for j in range(a, b))
+        # An element of ``Array(...)``: the elements are joined (``Join(Array(...), "")``).
+        opened, depth = k, 0
+        while opened > lo and depth >= 0:
+            opened -= 1
+            depth += _is_op(toks[opened], ")") - _is_op(toks[opened], "(")
+        if depth < 0 and opened > lo and _word(toks[opened - 1]) == "array":
+            a, b, depth = opened + 1, opened + 1, 0
+            while b < hi and depth >= 0:
+                depth += _is_op(toks[b], "(") - _is_op(toks[b], ")")
+                b += 1
+            if depth < 0:
+                b -= 1  # stop before the closing bracket
+            joined = True
+        # ``[Set|Let] target = <the operands>``, ``target(i) = ...``
+        head = [t for t in toks[lo:a] if _word(t) not in ("let", "set")]
+        assigned = _assignment(head)
+        target = assigned[0] if assigned is not None and assigned[1] == len(head) else ""
         if not joined and not target:
             return False  # a string by itself: an argument, a comparison
         if any(toks[j].kind == "str" and _MARKUP_RE.search(toks[j].text) for j in range(a, b)):
@@ -2395,8 +2461,9 @@ class _Porter:
                 statement.append(tok)
                 continue
             words = [t for t in statement if _word(t) not in ("let", "set")] if statement[:1] else []
-            if len(words) > 2 and words[0].kind == "id" and _is_op(words[1], "="):
-                assignments.append((words[0].text.casefold(), words[2:]))
+            assigned = _assignment(words)
+            if assigned is not None and assigned[1] < len(words):
+                assignments.append((assigned[0], words[assigned[1]:]))  # xml = ..., parts(0) = ...
             statement = []
         found: set[str] = set()
         changed = True
@@ -2425,7 +2492,10 @@ class _Porter:
             j -= 1
             tok = toks[j]
             if tok.kind == "str":
-                if _CALLBACK_ATTR_END_RE.search(tok.text):
+                attr = _CALLBACK_ATTR_END_RE.search(tok.text)
+                if attr is not None:
+                    if not self.builds_menus or not _menu_attribute(tok.text, attr):
+                        return False
                     return bool(_MARKUP_RE.search(tok.text)) or self._joined_into_markup(mod, j)
                 if tok.text not in ('"', "'"):
                     return False
@@ -2995,7 +3065,7 @@ class _Porter:
                 q = match.group("q")
                 return f"{match.group('attr')}={q}{new}{q}"
 
-            text = _XML_CALLBACK_RE.sub(renamed, tok.text)
+            text = _XML_CALLBACK_RE.sub(lambda m: renamed(m) if _menu_attribute(tok.text, m) else m.group(0), tok.text)
             return text if text != tok.text else None
         macro = self.macro_strings.get((mod.name, tok.start))
         if macro is not None:
