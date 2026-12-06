@@ -101,11 +101,13 @@ that off); files that no longer exist are skipped.
 **File → Copy to Another Add-in…** copies from the add-in you are in into
 another open tab, or into a file it then opens in a new tab. **File → Copy
 from Another Add-in…** does the reverse, from an open tab or from a file that
-is only read. The same dialog opens from **Copy Macro to Another Add-in…**
-(right-click a procedure), **Module → Copy Module to Another Add-in…**,
-**Ribbon → Copy Controls to Another Add-in…** and the Ribbon view's
-right-click menu, with what you clicked already ticked; dragging a procedure,
-a module or a ribbon control onto another add-in's tab opens it too.
+is only read. The same dialog opens from **Export Macro to Another Add-in…**
+(right-click a procedure in the outline, or a button or menu in the Ribbon
+view), **Module → Copy Module to Another Add-in…** and the **Ribbon** menu,
+with what you clicked already ticked; dragging a procedure, a module or a
+ribbon control onto another add-in's tab opens it too. **Export Everything to
+Another Add-in…** (File menu, Ribbon menu, or right-click empty space in the
+Ribbon view) opens it with the whole add-in ticked.
 
 Tick any mix of: whole custom tabs, groups, menus, buttons and other
 controls (a ticked tab or group brings everything in it), single macros,
@@ -124,9 +126,38 @@ macros you ticked, the argument-less public Subs of a ticked module, and
 anything run with `Application.Run`, `OnTime`, `OnKey`, `OnAction`) gets the
 name suffix; modules, other public names and control ids only when the other
 add-in already uses them (custom control ids belong to each add-in, so equal
-ids in two loaded add-ins do not clash). Controls in a file without a ribbon
-need one first (**Ribbon → Create Ribbon**); macros, modules and UserForms do
-not.
+ids in two loaded add-ins do not clash). A copied tab's label gets the other
+add-in's name, `My Tools (Reports)`, so both tabs can be told apart. Controls
+in a file without a ribbon need one first (**Ribbon → Create Ribbon**);
+macros, modules and UserForms do not.
+
+What else comes along, so the copy works on its own and the two add-ins stay
+independent:
+
+- **Worksheet functions** used in a sheet's formulas are copied and renamed
+  like macros; the formulas follow the new names.
+- **Startup and shutdown code** (`Workbook_Open`/`BeforeClose` and
+  `Auto_Open`/`Auto_Close`): the source's `ThisWorkbook` code becomes a class
+  module that the other add-in's `ThisWorkbook` runs from its own events.
+- **Shared state**: registry settings (`SaveSetting`/`GetSetting` app names),
+  toolbars and control tags get names of their own. A keyboard shortcut
+  (`OnKey`) both add-ins set is reported: with both loaded, the one loaded
+  last gets it.
+- **Library references** (Tools → References) the source has and the other
+  add-in lacks are added, declared as the source declares them. A reference
+  to another VBA project or a control library cannot be added that way; it is
+  reported.
+- **Worksheets and defined names** (Excel): code that reads its own add-in's
+  sheets (`Sheet1.Range(...)`, `ThisWorkbook.Worksheets("Rates")`,
+  `ThisWorkbook.Names("TaxRate")`) brings those sheets, with their cell
+  values, formulas, formats and sheet code, and the sheets and names their
+  formulas use. A sheet whose name the other add-in already has is copied as
+  `Rates (Source)` with a code name of its own, and the code follows. Formulas
+  that read other workbooks keep their values only; pictures, charts, tables
+  and controls on a sheet are not copied (the preview says so). The dialog
+  lists every worksheet and the defined names; **Export Everything** ticks
+  the ones in use. A copied sheet's code module goes with its sheet: it cannot
+  be renamed or deleted on its own before the save.
 
 ## UserForms
 
