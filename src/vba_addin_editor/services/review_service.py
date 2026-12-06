@@ -130,6 +130,21 @@ class ReviewService:
                     unified_diff=_diff(old_text, new_text, label),
                 )
             )
+        for ref in draft.added_references:
+            label = f"Reference: {ref.display()}"
+            new_text = f"Tools → References: {ref.display()}\n{ref.libid}\n"
+            review_items.append(
+                ReviewItem(
+                    target_id=f"ref:{ref.guid}",
+                    category="VBA",
+                    operations=("add",),
+                    old_name=None,
+                    new_name=label,
+                    old_text=None,
+                    new_text=new_text,
+                    unified_diff=_diff(None, new_text, label),
+                )
+            )
         for xml in changes.xml_modified:
             part = draft.xml_part_by_path(xml.path)
             old_text = part.original_text if part is not None else None

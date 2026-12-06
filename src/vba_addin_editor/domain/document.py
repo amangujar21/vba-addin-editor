@@ -281,6 +281,30 @@ class BinaryPartDraft:
     content_type: str
 
 
+@dataclass(frozen=True)
+class LibraryReference:
+    """A registered type library the next save adds to the VBA project (Tools → References).
+
+    Only additions are modelled, and only of registered libraries: the
+    project's existing references are never edited.
+    """
+
+    name: str
+    guid: str  # "{...}", as the libid has it
+    major: int = 1
+    minor: int = 0
+    lcid: int = 0
+    path: str = ""
+    description: str = ""
+
+    @property
+    def libid(self) -> str:
+        return f"*\\G{self.guid}#{self.major:x}.{self.minor:x}#{self.lcid}#{self.path}#{self.description}"
+
+    def display(self) -> str:
+        return self.description or self.name
+
+
 @dataclass
 class DocumentDraft:
     baseline: DocumentSnapshot
@@ -291,6 +315,8 @@ class DocumentDraft:
     # Existing package members the next save drops: today only ribbon images
     # nothing links to any more (icon_service decides; it never lists others).
     removed_parts: list[str] = field(default_factory=list)
+    # Library references the next save adds (an export brings the ones its code needs).
+    added_references: list[LibraryReference] = field(default_factory=list)
 
     # -- queries -------------------------------------------------------
 
@@ -396,6 +422,7 @@ class DocumentDraft:
             or self.changed_xml_parts()
             or self.binary_parts
             or self.removed_parts
+            or self.added_references
         )
 
 

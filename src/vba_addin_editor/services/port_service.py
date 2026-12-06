@@ -35,6 +35,7 @@ import re
 from dataclasses import dataclass, field
 from itertools import pairwise
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from vba_addin_editor.adapters.ooxml_package_adapter import open_package
 from vba_addin_editor.adapters.source_codec import fresh_designer_header, replace_vb_name
@@ -49,6 +50,9 @@ from vba_addin_editor.services import icon_service
 from vba_addin_editor.services import ribbon_service as rs
 from vba_addin_editor.services import starter_service as ss
 from vba_addin_editor.services.validation_service import VBA_RESERVED, validate_module_name
+
+if TYPE_CHECKING:
+    from vba_addin_editor.adapters.pyopenvba_adapter import DeclaredReference
 
 MAX_MODULE_NAME = 31
 MAX_IDENTIFIER = 255
@@ -1185,16 +1189,17 @@ class _Namer:
         return candidate
 
 
-_reference_cache: dict[tuple[str, int], list[tuple[str, str]]] = {}
+_reference_cache: dict[tuple[str, int], list[DeclaredReference]] = {}
 
 
-def _references(draft: DocumentDraft) -> list[tuple[str, str]]:
+def _references(draft: DocumentDraft) -> list[DeclaredReference]:
+    """The references ``draft``'s file declares (Tools → References), in priority order."""
     from vba_addin_editor.adapters.pyopenvba_adapter import PyOpenVBAAdapter
 
     fp = draft.baseline.file_fingerprint
     key = (fp.sha256, fp.size)
     if key not in _reference_cache:
-        _reference_cache[key] = PyOpenVBAAdapter().project_references(
+        _reference_cache[key] = PyOpenVBAAdapter().declared_references(
             draft.baseline.path, draft.baseline.package_bytes
         )
     return _reference_cache[key]
@@ -2739,23 +2744,53 @@ class _Porter:
             if problem:
                 self.plan.problems.append(f"{mod.current_name}: {problem}")
         if self.check_references and self.new_modules:
-            target_refs = _references(self.target)
-            have = {g.casefold() for _n, g in target_refs} | {n.casefold() for n, _g in target_refs}
-            missing = [
-                name
-                for name, guid in _references(self.source)
-                if guid.casefold() not in _STANDARD_REFERENCES
-                and guid.casefold() not in have
-                and name.casefold() not in have
-                # Saving a copied UserForm adds Microsoft Forms itself.
-                and not (self.forms and _MSFORMS_GUID in guid.casefold())
-            ]
-            if missing:
-                self.note(
-                    f"{self.src_file} references {', '.join(missing)} and this add-in does not. If "
-                    "the imported code uses it, add it in the VBA editor (Tools → References)."
-                )
+            self._bring_references(draft)
         self.plan.warnings.extend(self.notes)
+
+    def _bring_references(self, draft: DocumentDraft) -> None:
+        """Add the libraries the source declares and this add-in does not (Tools → References).
+
+        The copied code compiles against the source's references, so each
+        registered library the target lacks goes on the plan's draft and the
+        save declares it. References to another VBA project or to a control
+        library cannot be added that way: they are reported.
+        """
+        guids = {r.guid.casefold() for r in _references(self.target) if r.guid}
+        guids |= {r.guid.casefold() for r in draft.added_references}
+        names = {r.name.casefold(): r for r in _references(self.target)}
+        added: list[str] = []
+        for ref in _references(self.source):
+            guid = ref.guid.casefold()
+            if guid in _STANDARD_REFERENCES or (guid and guid in guids):
+                continue
+            if guid == _MSFORMS_GUID:
+                if not self.forms:  # a copied UserForm brings it
+                    self.note(
+                        f"{self.src_file} references Microsoft Forms 2.0 and this add-in does not. If the "
+                        "copied code uses it, add it in the VBA editor (Tools → References)."
+                    )
+                continue
+            same_name = names.get(ref.name.casefold())
+            if same_name is not None:
+                self.note(
+                    f"{self.src_file} references {ref.name} ({ref.description or ref.libid}) and this add-in "
+                    f"has a different library of that name ({same_name.description or same_name.libid}): "
+                    "check the copied code compiles (Debug → Compile)."
+                )
+                continue
+            library = ref.library()
+            if library is None:
+                what = "the VBA project" if ref.kind == "project" else "the control library"
+                self.note(
+                    f"{self.src_file} references {what} {ref.name} and this add-in does not. If the copied "
+                    "code uses it, add it in the VBA editor (Tools → References)."
+                )
+                continue
+            draft.added_references.append(library)
+            guids.add(guid)
+            added.append(library.display())
+        if added:
+            self.plan.summary.append(f"Library references: {', '.join(added)}")
 
 
 def _group_key(where: PortTarget) -> tuple[str, int] | None:
@@ -3069,3 +3104,5 @@ def apply_port(target: DocumentDraft, plan: PortPlan) -> None:
     for binary in result.binary_parts:
         if target.binary_part_by_path(binary.path) is None:
             target.binary_parts.append(binary)
+    have = {r.guid.casefold() for r in target.added_references}
+    target.added_references.extend(r for r in result.added_references if r.guid.casefold() not in have)

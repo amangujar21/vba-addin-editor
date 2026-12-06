@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
+
 from vba_addin_editor.domain.document import (
     BinaryPartDraft,
     DocumentDraft,
+    LibraryReference,
     ModuleDraft,
     XmlPartDraft,
 )
@@ -154,6 +157,7 @@ def snapshot_package(draft: DocumentDraft) -> dict:
             for b in draft.binary_parts
         ],
         "removed": list(draft.removed_parts),
+        "references": [asdict(r) for r in draft.added_references],
     }
 
 
@@ -177,6 +181,7 @@ def restore_package(draft: DocumentDraft, package: dict) -> None:
         for item in package.get("binary", [])
     ]
     draft.removed_parts[:] = list(package.get("removed", []))
+    draft.added_references[:] = [LibraryReference(**item) for item in package.get("references", [])]
 
 
 def snapshot_modules(draft: DocumentDraft) -> list[dict]:

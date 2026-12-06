@@ -41,6 +41,7 @@ import warnings
 import zipfile
 import zlib
 from collections import OrderedDict
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -48,13 +49,15 @@ from pyopenvba import ExcelFile, PowerPointFile
 from pyopenvba._host import VBAHostFile
 from pyopenvba._oforms_records import Size, StoredString
 from pyopenvba._package_signature import without_signature
-from pyopenvba._references import is_msforms
+from pyopenvba._references import is_msforms, reference_spans
 from pyopenvba.cfb import CFB
 from pyopenvba.exceptions import FormParseError, UnsupportedFormatError, VBAProjectError
 from pyopenvba.forms import create_form, form_names, read_form
 from pyopenvba.vba import (
     VBAModuleKind,
+    VBAReference,
     _encoding_for_codepage,
+    decompress,
     parse_project_stream,
     parse_projectwm,
     serialize_project_stream,
@@ -88,6 +91,7 @@ from vba_addin_editor.domain.document import (
     FormDesignSnapshot,
     FormStorage,
     HostKind,
+    LibraryReference,
     ModuleDisplayKind,
     ModuleDraft,
     ModuleSnapshot,
@@ -662,6 +666,7 @@ class PyOpenVBAAdapter:
                     # Code naming MSForms types needs the library, as the VBE
                     # adds it with a project's first form.
                     host._ensure_forms_reference()
+                _add_references(host, draft.added_references)
 
                 # 3b. Edited layouts of existing forms: the storage is replaced
                 # whole. The compiled cache must go too, as for any edit.
@@ -842,6 +847,7 @@ class PyOpenVBAAdapter:
             problems.extend(_verify_project_cleanup(cand_host, expected))
             problems.extend(_verify_new_forms_declared(cand_host, expected))
             if ref_vba is not None:
+                problems.extend(_verify_references(ref_vba, cand_host, expected))
                 problems.extend(
                     _verify_form_storages(
                         CFB.from_bytes(ref_vba),
@@ -877,17 +883,23 @@ class PyOpenVBAAdapter:
 
         Read-only; returns [] when the project cannot be read.
         """
+        out: list[tuple[str, str]] = []
+        for ref in self.declared_references(path, data):
+            out.append((ref.name, ref.guid or ref.libid or ref.name))
+        return out
+
+    def declared_references(self, path: Path, data: bytes | None = None) -> list[DeclaredReference]:
+        """Every reference the VBA project declares, in priority order.
+
+        Read-only; returns [] when the project cannot be read.
+        """
         try:
             host = _open_host(Path(path), data)
             with host:
                 references = list(host.vba_project().references)
         except Exception:  # noqa: BLE001 - advisory only
             return []
-        out: list[tuple[str, str]] = []
-        for ref in references:
-            name = ref.name_unicode or ref.name
-            out.append((name, ref.guid or ref.libid or name))
-        return out
+        return [DeclaredReference.of(ref) for ref in references]
 
     # -- import/export -----------------------------------------------------
 
@@ -910,6 +922,117 @@ class PyOpenVBAAdapter:
         is_class = "VERSION 1.0 CLASS" in header
         name = path.stem
         return name, text, is_class
+
+
+@dataclass(frozen=True)
+class DeclaredReference:
+    """One reference a VBA project declares (Tools → References), as an export sees it."""
+
+    name: str
+    kind: str  # "registered" | "project" | "control"
+    libid: str
+
+    @classmethod
+    def of(cls, ref: VBAReference) -> DeclaredReference:
+        return cls(ref.name_unicode or ref.name, ref.kind, ref.libid)
+
+    def _parts(self) -> list[str]:
+        return self.libid.split("#")
+
+    @property
+    def guid(self) -> str:
+        head = self._parts()[0]
+        return head[3:] if head.startswith("*\\G") else ""
+
+    @property
+    def description(self) -> str:
+        parts = self._parts()
+        return parts[4] if len(parts) > 4 else ""
+
+    def library(self) -> LibraryReference | None:
+        """The same library as one a save can add; None for a project or control reference."""
+        if self.kind != "registered" or not self.guid:
+            return None
+        parts = self._parts()
+        try:
+            major, minor = (int(v, 16) for v in parts[1].split(".", 1))
+            # pyOpenVBA writes the locale back as decimal digits: only a locale
+            # spelt that way comes out as it went in (nearly always "0").
+            lcid = int(parts[2] or "0", 10) if len(parts) > 2 else 0
+        except (IndexError, ValueError):
+            return None
+        return LibraryReference(
+            name=self.name,
+            guid=self.guid.upper(),
+            major=major,
+            minor=minor,
+            lcid=lcid,
+            path=parts[3] if len(parts) > 3 else "",
+            description=parts[4] if len(parts) > 4 else "",
+        )
+
+
+def _add_references(host: VBAHostFile, references: list[LibraryReference]) -> None:
+    """Declare each library ``references`` names that the project does not declare yet."""
+    for ref in references:
+        declared = host.references()
+        if any(d.guid.casefold() == ref.guid.casefold() for d in declared):
+            continue
+        clash = next(
+            (d for d in declared if (d.name_unicode or d.name).casefold() == ref.name.casefold()), None
+        )
+        if clash is not None:
+            raise AdapterError(
+                f"The VBA project already references a library named {ref.name} "
+                f"({clash.description or clash.libid}), so {ref.display()} cannot be added."
+            )
+        try:
+            host.add_reference(
+                ref.name, ref.guid, ref.major, ref.minor,
+                path=ref.path, description=ref.description, lcid=ref.lcid,
+            )
+        except VBAProjectError as exc:
+            raise AdapterError(f"The reference to {ref.display()} cannot be added: {exc}") from exc
+
+
+def _declared_in(vba_bin: bytes) -> list[VBAReference]:
+    raw = decompress(CFB.from_bytes(vba_bin).get_stream_in_storage("VBA", "dir"))
+    return [span.reference for span in reference_spans(raw)]
+
+
+def _verify_references(ref_vba: bytes, cand_host: VBAHostFile, expected: DocumentDraft) -> list[str]:
+    """The candidate declares the original's references, plus exactly the ones the save adds."""
+    def key(ref: VBAReference) -> tuple[str, str]:
+        return (ref.kind, ref.libid.casefold())
+
+    try:
+        before = _declared_in(ref_vba)
+    except (KeyError, VBAProjectError, ValueError) as exc:
+        return [f"The original's library references could not be read: {exc}"]
+    after = list(cand_host.references())
+    have = {key(r) for r in after}
+    problems = [
+        f"Library reference {r.name_unicode or r.name} is missing from the candidate."
+        for r in before
+        if key(r) not in have
+    ]
+    known = {key(r) for r in before}
+    added = {r.guid.casefold() for r in expected.added_references}
+    for ref in after:
+        if key(ref) in known:
+            continue
+        if ref.kind == "registered" and ref.guid.casefold() in added:
+            continue
+        if is_msforms(ref) and expected.new_forms():
+            continue
+        problems.append(f"Unexpected library reference in the candidate: {ref.name_unicode or ref.name}.")
+    declared = {r.guid.casefold() for r in after}
+    problems.extend(
+        f"Library reference {ref.display()} was not added."
+        for ref in expected.added_references
+        if ref.guid.casefold() not in declared
+    )
+    return problems
 
 
 def _new_module_source(item: ModuleDraft) -> str:

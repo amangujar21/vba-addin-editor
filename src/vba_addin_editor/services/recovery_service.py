@@ -6,7 +6,7 @@ import base64
 import json
 import os
 import shutil
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import NoReturn
@@ -20,6 +20,7 @@ from vba_addin_editor.domain.document import (
     BinaryPartDraft,
     DocumentDraft,
     FormStorage,
+    LibraryReference,
     ModuleDraft,
     XmlPartDraft,
 )
@@ -247,6 +248,9 @@ class RecoveryService:
         draft.xml_parts[:] = restored_xml
         draft.binary_parts[:] = restored_binary
         draft.removed_parts[:] = list(data["draft"].get("removed_parts") or [])
+        draft.added_references[:] = [
+            LibraryReference(**item) for item in data["draft"].get("added_references") or []
+        ]
         draft.signed_save_confirmed = False
         session.revision = int(data["revision"])
         session.history.clear()
@@ -296,6 +300,7 @@ class RecoveryService:
                 "xml_parts": [self._xml_to_json(part) for part in draft.xml_parts],
                 "added_parts": [self._binary_to_json(part) for part in draft.binary_parts],
                 "removed_parts": draft.removed_member_paths(),
+                "added_references": [asdict(r) for r in draft.added_references],
                 "cursor": cursor or {},
             },
         }
@@ -526,6 +531,12 @@ class RecoveryService:
         for path in removed_parts:
             if not isinstance(path, str) or not is_removable_member(path):
                 _invalid("path traversal")
+        references = data["draft"].get("added_references") or []
+        if not isinstance(references, list):
+            _invalid("missing draft")
+        for item in references:
+            if not _valid_reference(item):
+                _invalid("invalid reference")
         sha = data.get("baseline_sha256")
         if not isinstance(sha, str) or len(sha) != 64:
             _invalid("wrong hashes")
@@ -694,3 +705,20 @@ class RecoveryOpenService:
                 reason=str(exc) if str(exc) else type(exc).__name__,
                 problems=(str(exc) or type(exc).__name__,),
             )
+
+
+_REFERENCE_TEXT = ("name", "guid", "path", "description")
+_REFERENCE_NUMBERS = ("major", "minor", "lcid")
+
+
+def _valid_reference(item: object) -> bool:
+    """A recovered library reference: exactly LibraryReference's fields, of sane values."""
+    if not isinstance(item, dict) or set(item) != set(_REFERENCE_TEXT + _REFERENCE_NUMBERS):
+        return False
+    if not all(isinstance(item[k], str) and not any(c in item[k] for c in "\x00\r\n#") for k in _REFERENCE_TEXT):
+        return False
+    limits = {"major": 0xFFFF, "minor": 0xFFFF, "lcid": 0xFFFFFFFF}
+    if not all(isinstance(item[k], int) and not isinstance(item[k], bool) and 0 <= item[k] <= limits[k]
+               for k in _REFERENCE_NUMBERS):
+        return False
+    return bool(item["name"].strip()) and len(item["guid"]) == 38

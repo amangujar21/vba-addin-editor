@@ -555,6 +555,7 @@ class SaveService:
         draft.xml_parts[:] = refreshed.xml_parts
         draft.binary_parts[:] = []  # now in the baseline package
         draft.removed_parts[:] = []  # gone from it
+        draft.added_references[:] = []  # declared in the project now
         draft.signed_save_confirmed = False
 
     # -- Save a Copy (original plan 47; XML plan 12.14) -------------------

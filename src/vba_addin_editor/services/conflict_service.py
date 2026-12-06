@@ -435,6 +435,9 @@ class ConflictService:
                 p for p in old.removed_member_paths() if p in present and p not in still_used
             ]
 
+        # Library references the draft adds: the save skips any the external file already has.
+        new_draft.added_references[:] = list(old.added_references)
+
         new_draft.signed_save_confirmed = False
         problems = validate_draft(new_draft)
         if problems:

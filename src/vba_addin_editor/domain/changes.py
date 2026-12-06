@@ -38,6 +38,8 @@ class ChangeSet:
     parts_removed: tuple[XmlPartChange, ...] = ()
     # Existing UserForms whose layout (designer storage) the draft edits.
     layouts_modified: tuple[ModuleChange, ...] = ()
+    # Library references the save adds to the VBA project (by display name).
+    references_added: tuple[str, ...] = ()
 
     @property
     def is_empty(self) -> bool:
@@ -50,13 +52,19 @@ class ChangeSet:
             or self.parts_added
             or self.parts_removed
             or self.layouts_modified
+            or self.references_added
         )
 
     @property
     def has_vba_changes(self) -> bool:
         """Anything that rewrites vbaProject.bin (a form's layout lives there too)."""
         return bool(
-            self.modified or self.added or self.renamed or self.deleted or self.layouts_modified
+            self.modified
+            or self.added
+            or self.renamed
+            or self.deleted
+            or self.layouts_modified
+            or self.references_added
         )
 
     @property
@@ -81,6 +89,9 @@ class ChangeSet:
         if self.layouts_modified:
             lines.append("UserForm layout — Modified")
             lines.extend(f"  • {c.name}" for c in self.layouts_modified)
+        if self.references_added:
+            lines.append("VBA — Reference added")
+            lines.extend(f"  • {name}" for name in self.references_added)
         if self.xml_modified:
             lines.append("XML — Modified")
             lines.extend(f"  • {c.path}" for c in self.xml_modified)
@@ -121,6 +132,7 @@ def compute_changes(draft: DocumentDraft) -> ChangeSet:
         modified=modified, added=added, renamed=renamed, deleted=deleted,
         xml_modified=xml_modified, parts_added=parts_added, parts_removed=parts_removed,
         layouts_modified=layouts,
+        references_added=tuple(r.display() for r in draft.added_references),
     )
 
 
@@ -135,6 +147,7 @@ def dirty_count(draft: DocumentDraft) -> int:
         + len(cs.parts_added)
         + len(cs.parts_removed)
         + len(cs.layouts_modified)
+        + len(cs.references_added)
     )
 
 
