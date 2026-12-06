@@ -339,6 +339,9 @@ class MainWindow(TabsMixin):
         file_menu.add_command(label="Open File Location", command=self.open_location)
         file_menu.add_separator()
         file_menu.add_command(label="Copy to Another Add-in…", command=lambda: self.export_to())
+        file_menu.add_command(
+            label="Export Everything to Another Add-in…", command=lambda: self.export_everything()
+        )
         file_menu.add_command(label="Copy from Another Add-in…", command=lambda: self.import_from())
         file_menu.add_separator()
         file_menu.add_command(label="Export Source Folder…", command=self.export_source_folder)
@@ -392,7 +395,10 @@ class MainWindow(TabsMixin):
             label="Import Button from Another Add-in…", command=self.import_ribbon_control
         )
         ribbon_menu.add_command(
-            label="Copy Controls to Another Add-in…", command=self.export_ribbon_selection
+            label="Export Macro to Another Add-in…", command=self.export_ribbon_selection
+        )
+        ribbon_menu.add_command(
+            label="Export Everything to Another Add-in…", command=lambda: self.export_everything()
         )
         ribbon_menu.add_separator()
         ribbon_menu.add_command(
@@ -961,7 +967,7 @@ class MainWindow(TabsMixin):
         self.outline_menu.add_command(label="Show Its Ribbon Button", command=self.show_buttons_for_macro)
         self.outline_menu.add_separator()
         self.outline_menu.add_command(
-            label="Copy Macro to Another Add-in…", command=self.export_current_macro
+            label="Export Macro to Another Add-in…", command=self.export_current_macro
         )
         # A macro or module dragged onto another add-in's tab is copied there.
         self._bind_drag_to_tab(self.outline, self._outline_drag_keys)
@@ -4036,14 +4042,21 @@ class MainWindow(TabsMixin):
 
     # -- copying between add-ins (open tabs or files) ---------------------------------
 
-    def export_to(self, target_key: str | None = None, preselect=()) -> bool:
-        """Copy from the add-in shown into another: an open tab, or a file opened in a new tab."""
+    def export_to(self, target_key: str | None = None, preselect=(), *, everything: bool = False) -> bool:
+        """Copy from the add-in shown into another: an open tab, or a file opened in a new tab.
+
+        ``preselect`` (rows of the copy dialog) are ticked, each with what it needs;
+        ``everything`` ticks all of the add-in.
+        """
         source = self._tab
         if source is None or self._saving:
             return False
         self._flush_all_editors()
+        what = "everything in " if everything else ""
         target = self.tab_by_key(target_key) if target_key else self._choose_other_addin(
-            "Copy to Another Add-in", f"Copy from {source.path.name} into which add-in?", open_file=True
+            "Export to Another Add-in",
+            f"Copy {what}{source.path.name} into which add-in?",
+            open_file=True,
         )
         if target is None:
             return False
@@ -4051,9 +4064,17 @@ class MainWindow(TabsMixin):
             messagebox.showinfo(APP_NAME, "Choose a different add-in: this is the file that is open.")
             return False
         plan = self.ask_export(
-            source.draft, target.draft, preselect=list(preselect), title=f"Copy to {target.path.name}"
+            source.draft,
+            target.draft,
+            preselect=list(preselect),
+            title=f"Copy to {target.path.name}",
+            everything=everything,
         )
         return plan is not None and self.apply_export(target, plan)
+
+    def export_everything(self, target_key: str | None = None) -> bool:
+        """Copy all of the add-in shown (ribbon, modules, forms, startup code) into another."""
+        return self.export_to(target_key, everything=True)
 
     def import_from(self, path: Path | None = None, preselect=()) -> bool:
         """Copy into the add-in shown, from an open tab or from a file (read only, not opened)."""
@@ -4111,7 +4132,15 @@ class MainWindow(TabsMixin):
             return None
         return self.tab_for_path(path)
 
-    def ask_export(self, source: DocumentDraft, target: DocumentDraft, *, preselect=(), title: str = ""):
+    def ask_export(
+        self,
+        source: DocumentDraft,
+        target: DocumentDraft,
+        *,
+        preselect=(),
+        title: str = "",
+        everything: bool = False,
+    ):
         """The copy dialog; the confirmed plan (computed on a copy of ``target``) or None."""
         dialog = ExportDialog(
             self.root,
@@ -4125,6 +4154,7 @@ class MainWindow(TabsMixin):
             show_part=len([p for p in rs.ribbon_parts(target) if p.editable]) > 1,
             preselect=preselect,
             title=title or "Copy to Another Add-in",
+            everything=everything,
         )
         return dialog.wait()
 

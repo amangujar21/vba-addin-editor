@@ -1,0 +1,408 @@
+"""Export everything: the whole add-in, its startup code, built-in ribbon places, shared state."""
+
+from __future__ import annotations
+
+import shutil
+import zipfile
+from pathlib import Path
+
+import pytest
+from conftest import build_port_source, build_xlam, build_xlam_with_ribbon
+from helpers import make_service
+from pyopenvba import ExcelFile, PowerPointFile
+from pyopenvba.vba import VBAModuleKind
+
+from vba_addin_editor.services import port_service as ps
+from vba_addin_editor.services import ribbon_service as rs
+from vba_addin_editor.services.document_service import DocumentService
+
+PART = "customUI/customUI14.xml"
+NS = "http://schemas.microsoft.com/office/2009/07/customui"
+
+
+def _crlf(text: str) -> str:
+    return text.replace("\n", "\r\n")
+
+
+def _addin(
+    path: Path,
+    modules: dict[str, str],
+    *,
+    ribbon: str | None = None,
+    book: str | None = None,
+    classes: dict[str, str] | None = None,
+    powerpoint: bool = False,
+) -> Path:
+    """An add-in made by pyOpenVBA from Office's blank template: modules, ThisWorkbook code, a ribbon."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.suffix.lower() == ".ppam":  # pyOpenVBA writes .pptm; the tests use it as an add-in
+        made = _addin(path.with_suffix(".pptm"), modules, ribbon=ribbon, classes=classes, powerpoint=True)
+        shutil.copy2(made, path)
+        return path
+    host_cls = PowerPointFile if powerpoint else ExcelFile
+    with host_cls.create_new(path) as host:
+        if book is not None:
+            host.set_module("ThisWorkbook", _crlf(book))
+        project = host.vba_project()
+        for name, code in modules.items():
+            project.add_module(name, _crlf(code))
+        for name, code in (classes or {}).items():
+            project.add_module(name, _crlf(code), kind=VBAModuleKind.other)
+        host.save()
+    if ribbon is not None:
+        with zipfile.ZipFile(path, "a") as package:
+            package.writestr(PART, ribbon.encode("utf-8"))
+        _link_ribbon(path)
+    return path
+
+
+def _link_ribbon(path: Path) -> None:
+    """Add the root relationship to customUI14.xml (pyOpenVBA's template has none)."""
+    with zipfile.ZipFile(path) as package:
+        members = {name: package.read(name) for name in package.namelist()}
+    rels = members["_rels/.rels"].decode("utf-8")
+    if "customUI14.xml" not in rels:
+        rels = rels.replace(
+            "</Relationships>",
+            '<Relationship Id="rIdUI14" Type="http://schemas.microsoft.com/office/2007/relationships/'
+            'ui/extensibility" Target="customUI/customUI14.xml"/></Relationships>',
+        )
+        members["_rels/.rels"] = rels.encode("utf-8")
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as package:
+        for name, data in members.items():
+            package.writestr(name, data)
+
+
+def _open(path: Path):
+    return DocumentService().open(path)
+
+
+def _body(draft, name: str) -> str:
+    module = draft.find_current(name)
+    assert module is not None, [m.current_name for m in draft.modules]
+    return module.body
+
+
+def _apply_save_reopen(target, plan):
+    assert plan.ok, plan.describe()
+    ps.apply_port(target, plan)
+    result = make_service().save_addin(target)
+    assert result.kind == "success", (result.kind, getattr(result, "message", ""))
+    return _open(target.baseline.path)
+
+
+# -- everything --------------------------------------------------------------------------------
+
+
+def test_everything_lists_and_copies_the_whole_add_in(tmp_path: Path):
+    source = _open(build_port_source(tmp_path / "src" / "Source.xlam"))
+    target = _open(build_xlam_with_ribbon(tmp_path / "work" / "Ribbon.xlam"))
+    items, notes = ps.everything(source, target)
+    kinds = sorted({item.kind for item in items})
+    assert kinds == ["control", "module"] and notes == []
+    tab = next(item for item in items if item.kind == "control")
+    assert tab.control.element == "tab" and tab.where.container.element == "tabs"
+    assert {item.module for item in items if item.kind == "module"} >= {"RibbonCode", "Helpers", "Counter"}
+
+    plan = ps.plan_everything(source, target, suffix="_R", check_references=False)
+    assert plan.ok, plan.describe()
+    ribbon = plan.draft.xml_part_by_path(PART).text
+    # The copied tab is told apart from the source's by its label.
+    assert '<tab id="tabSrc" label="Source (Ribbon)">' in ribbon
+    assert 'onAction="RunReport_R"' in ribbon and 'onAction="Unrelated_R"' in ribbon
+    # Every public procedure has a name of its own: nothing is shared with Source.xlam.
+    code, helpers = _body(plan.draft, "RibbonCode"), _body(plan.draft, "Helpers")
+    for name in ("RunReport_R", "AfterReport_R", "Unrelated_R", "OnLoadRibbon_R"):
+        assert f"Public Sub {name}(" in code
+    assert "Public Function Utility_R()" in helpers and "Public Function NotNeeded_R()" in helpers
+    assert rs.new_issues(plan.draft) == []
+
+    reopened = _apply_save_reopen(target, plan)
+    assert "Public Sub RunReport_R(control As IRibbonControl)" in _body(reopened, "RibbonCode")
+    assert reopened.find_current("Counter") is not None
+    assert rs.new_issues(reopened) == []
+    assert 'label="Source (Ribbon)"' in reopened.xml_part_by_path(PART).text
+
+
+def test_everything_into_an_add_in_without_a_ribbon(tmp_path: Path):
+    source = _open(build_port_source(tmp_path / "src" / "Source.xlam"))
+    target = _open(build_xlam(tmp_path / "work" / "Plain.xlam"))
+    plan = ps.plan_everything(source, target, suffix="_P", check_references=False)
+    assert plan.ok, plan.describe()
+    ribbon = plan.draft.xml_part_by_path(PART)
+    assert ribbon is not None and ribbon.is_new
+    assert '<tab id="tabSrc" label="Source (Plain)">' in ribbon.text
+    reopened = _apply_save_reopen(target, plan)
+    assert rs.new_issues(reopened) == []
+    with zipfile.ZipFile(target.baseline.path) as package:
+        assert "customUI14.xml" in package.read("_rels/.rels").decode("utf-8")
+        assert "customUI/images/btnReport.png" in package.namelist()
+
+
+def test_second_export_reuses_what_the_first_copied(tmp_path: Path):
+    source = _open(build_port_source(tmp_path / "src" / "Source.xlam"))
+    target_path = build_xlam_with_ribbon(tmp_path / "work" / "Ribbon.xlam")
+    target = _open(target_path)
+    macro = [ps.ExportItem.of_macro("Helpers", "BuildReport")]
+    _apply_save_reopen(target, ps.plan_export(source, target, macro, suffix="_R", check_references=False))
+    target = _open(target_path)
+    plan = ps.plan_export(source, target, [ps.ExportItem.of_macro("RibbonCode", "RunReport")], suffix="_Two", check_references=False)
+    assert plan.ok, plan.describe()
+    # RunReport calls BuildReport and Utility: the copies made by the first export are reused.
+    assert any("Reuses identical code" in line and "Utility" in line for line in plan.summary)
+
+
+# -- built-in places in the ribbon --------------------------------------------------------------
+
+BUILTIN_RIBBON = f"""<customUI xmlns="{NS}">
+  <commands>
+    <command idMso="FileSave" onAction="SaveCheck" />
+  </commands>
+  <ribbon>
+    <tabs>
+      <tab idMso="TabHome">
+        <group id="grpQuick" label="Quick" insertAfterMso="GroupClipboard">
+          <button id="btnQuick" label="Quick" onAction="QuickRun" imageMso="HappyFace" />
+          <button idMso="Copy" />
+        </group>
+        <group idMso="GroupFont" visible="false" />
+      </tab>
+    </tabs>
+  </ribbon>
+  <contextMenus>
+    <contextMenu idMso="ContextMenuCell">
+      <button id="btnCellTool" label="Cell Tool" onAction="CellTool" insertBeforeMso="Cut" />
+    </contextMenu>
+  </contextMenus>
+</customUI>
+"""
+
+BUILTIN_CODE = """Option Explicit
+Public Sub QuickRun(control As IRibbonControl)
+    MsgBox "quick"
+End Sub
+Public Sub CellTool(control As IRibbonControl)
+    MsgBox "cell"
+End Sub
+Public Sub SaveCheck(control As IRibbonControl, ByRef cancelDefault)
+    cancelDefault = False
+End Sub
+"""
+
+
+def test_built_in_places_are_matched_or_added(tmp_path: Path):
+    source = _open(_addin(tmp_path / "src" / "Builtin.xlam", {"Quick": BUILTIN_CODE}, ribbon=BUILTIN_RIBBON))
+    target = _open(build_xlam_with_ribbon(tmp_path / "work" / "Ribbon.xlam"))
+    controls = {c.control_id: c for c in ps.portable_controls(source)}
+    assert controls["grpQuick"].home == (("ribbon", ""), ("tabs", ""), ("tab", "TabHome"))
+    assert controls["btnCellTool"].home == (("contextMenus", ""), ("contextMenu", "ContextMenuCell"))
+    assert controls["FileSave"].builtin and controls["GroupFont"].builtin
+    group_targets = ps.port_targets(target, controls["grpQuick"])
+    assert not group_targets[0].exists and "Built-in tab TabHome" in group_targets[0].describe()
+    assert ps.default_target(controls["grpQuick"], group_targets) == 0
+
+    plan = ps.plan_everything(source, target, suffix="_R", check_references=False)
+    assert plan.ok, plan.describe()
+    ribbon = plan.draft.xml_part_by_path(PART).text
+    elements = rs.element_tree(ribbon)
+    names = [rs.local_name(e.name) for e in elements if e.parent == 0]
+    assert names == ["commands", "ribbon", "contextMenus"]  # schema order kept
+    home = next(e for e in elements if e.attr("idMso") == "TabHome")
+    assert rs.local_name(elements[home.parent].name) == "tabs"
+    assert '<group id="grpQuick" label="Quick (Ribbon)">' in ribbon  # on a built-in tab: told apart
+    assert 'insertAfterMso' not in ribbon and 'insertBeforeMso' not in ribbon
+    assert '<group idMso="GroupFont" visible="false" />' in ribbon
+    assert '<command idMso="FileSave" onAction="SaveCheck_R" />' in ribbon
+    assert 'onAction="CellTool_R"' in ribbon and 'onAction="QuickRun_R"' in ribbon
+    assert any("FileSave" in w and "only one" in w for w in plan.warnings)
+    assert rs.new_issues(plan.draft) == []
+    reopened = _apply_save_reopen(target, plan)
+    assert rs.new_issues(reopened) == []
+
+    # Exporting again finds the places it made; the built-in tweaks are not doubled.
+    plan = ps.plan_everything(source, reopened, suffix="_Two", check_references=False)
+    assert plan.ok, plan.describe()
+    ribbon = plan.draft.xml_part_by_path(PART).text
+    assert ribbon.count('idMso="TabHome"') == 1 and ribbon.count("<contextMenus>") == 1
+    assert ribbon.count('idMso="FileSave"') == 1 and ribbon.count('idMso="GroupFont"') == 1
+    assert any("already has command FileSave" in w for w in plan.warnings)
+
+
+def test_group_on_a_built_in_tab_the_target_has(tmp_path: Path):
+    source = _open(_addin(tmp_path / "src" / "Builtin.xlam", {"Quick": BUILTIN_CODE}, ribbon=BUILTIN_RIBBON))
+    target_ribbon = f"""<customUI xmlns="{NS}">
+  <ribbon>
+    <tabs>
+      <tab idMso="TabHome">
+        <group id="grpMine" label="Mine">
+          <button id="btnMine" label="Mine" imageMso="Help" />
+        </group>
+      </tab>
+    </tabs>
+  </ribbon>
+</customUI>
+"""
+    target = _open(build_xlam_with_ribbon(tmp_path / "work" / "Mine.xlam", target_ribbon))
+    group = next(c for c in ps.portable_controls(source) if c.control_id == "grpQuick")
+    targets = ps.port_targets(target, group)
+    assert targets[0].exists and targets[0].path[-1] == ("tab", "TabHome")
+    plan = ps.plan_port(source, target, group, targets[0], suffix="_M", check_references=False)
+    assert plan.ok, plan.describe()
+    ribbon = plan.draft.xml_part_by_path(PART).text
+    assert ribbon.count('idMso="TabHome"') == 1
+    home = ribbon.split('<tab idMso="TabHome">')[1].split("</tab>")[0]
+    assert 'id="grpMine"' in home and '<group id="grpQuick" label="Quick (Mine)">' in home
+
+
+# -- startup and shutdown code ------------------------------------------------------------------
+
+SOURCE_BOOK = """Private WithEvents App As Application
+Public Greeting As String
+
+Private Sub Workbook_Open()
+    Set App = Application
+    Greeting = "hi " & Me.Name & Worksheets.Count
+    Init Me
+End Sub
+
+Private Sub Workbook_BeforeClose(Cancel As Boolean)
+    Cleanup
+End Sub
+
+Private Sub App_NewWorkbook(ByVal Wb As Workbook)
+    Debug.Print Me.Greeting
+End Sub
+"""
+
+SOURCE_TOOLS = """Option Explicit
+Private Const APP_KEY As String = "SrcTools"
+
+Public Sub Init(wb As Workbook)
+    Debug.Print ThisWorkbook.Greeting, ThisWorkbook.Path
+    SaveSetting APP_KEY, "Main", "Opened", "1"
+End Sub
+
+Public Sub Cleanup()
+    DeleteSetting "SrcTools"
+    On Error Resume Next
+    Application.CommandBars("Src Bar").Delete
+    Application.CommandBars("Cell").Controls("Src Item").Delete
+End Sub
+
+Public Sub MakeBar()
+    Dim bar As CommandBar
+    Set bar = Application.CommandBars.Add(Name:="Src Bar", Temporary:=True)
+    With bar.Controls.Add(Type:=msoControlButton)
+        .Caption = "Src Item"
+        .Tag = "SrcTag"
+        .OnAction = "Cleanup"
+    End With
+    Set bar = Nothing
+    Debug.Print Application.CommandBars.FindControl(Tag:="SrcTag") Is Nothing
+End Sub
+
+Sub Auto_Open()
+    Application.OnKey "^+T", "Cleanup"
+    MakeBar
+End Sub
+"""
+
+
+def _startup_pair(tmp_path: Path, *, target_book: str | None, target_main: str | None):
+    source = _open(_addin(tmp_path / "src" / "Source.xlam", {"Tools": SOURCE_TOOLS}, book=SOURCE_BOOK))
+    modules = {"Main": target_main} if target_main else {}
+    target = _open(_addin(tmp_path / "work" / "Target.xlam", modules, book=target_book))
+    return source, target
+
+
+def test_startup_code_runs_from_the_target_workbook(tmp_path: Path):
+    source, target = _startup_pair(
+        tmp_path,
+        target_book='Private Sub Workbook_Open()\n    MsgBox "target"\nEnd Sub\n',
+        target_main="Sub Auto_Open()\n    If Weekday(Now) = 0 Then Exit Sub\n    MsgBox \"t\"\nEnd Sub\n",
+    )
+    assert "ThisWorkbook (Workbook_Open, Workbook_BeforeClose)" in ps.startup_code(source)
+    assert "Tools.Auto_Open" in ps.startup_code(source)
+    plan = ps.plan_export(source, target, [ps.ExportItem.of_startup()], suffix="_Target", check_references=False)
+    assert plan.ok, plan.describe()
+    draft = plan.draft
+
+    klass = draft.find_current("SourceWorkbook")
+    assert klass is not None and klass.project_item_kind == "class"
+    assert "Private WithEvents App As Application" in klass.body
+    assert "Public Sub Workbook_Open()" in klass.body  # called from the target's ThisWorkbook
+    assert 'Greeting = "hi " & ThisWorkbook.Name & ThisWorkbook.Worksheets.Count' in klass.body
+    assert "Init_Target ThisWorkbook" in klass.body
+    assert "Debug.Print Me.Greeting" in klass.body  # its own member stays Me
+    holder = _body(draft, "SourceStartup")
+    assert "Public SourceBook As New SourceWorkbook" in holder
+
+    book = _body(draft, "ThisWorkbook")
+    assert 'MsgBox "target"\n    SourceBook.Workbook_Open\nEnd Sub' in book
+    assert "Private Sub Workbook_BeforeClose(Cancel As Boolean)\n    SourceBook.Workbook_BeforeClose Cancel\nEnd Sub" in book
+
+    tools = _body(draft, "Tools")
+    assert "Debug.Print SourceBook.Greeting, ThisWorkbook.Path" in tools
+    assert "Sub Auto_Open_Target()" in tools  # the target has its own Auto_Open ...
+    main = _body(draft, "Main")
+    # ... which calls the copy first, as it can leave early.
+    assert main.index("Auto_Open_Target") < main.index("Exit Sub")
+
+    reopened = _apply_save_reopen(target, plan)
+    assert "SourceBook.Workbook_Open" in _body(reopened, "ThisWorkbook")
+    assert reopened.find_current("SourceWorkbook").project_item_kind == "class"
+
+
+def test_auto_open_keeps_its_name_when_the_target_has_none(tmp_path: Path):
+    source, target = _startup_pair(tmp_path, target_book=None, target_main=None)
+    plan = ps.plan_export(source, target, [ps.ExportItem.of_startup()], suffix="_Target", check_references=False)
+    assert plan.ok, plan.describe()
+    assert "\nSub Auto_Open()" in _body(plan.draft, "Tools")
+    book = _body(plan.draft, "ThisWorkbook")
+    assert "Private Sub Workbook_Open()\n    SourceBook.Workbook_Open\nEnd Sub" in book
+
+
+def test_shared_state_gets_names_of_its_own(tmp_path: Path):
+    source, target = _startup_pair(tmp_path, target_book=None, target_main=None)
+    plan = ps.plan_export(source, target, [ps.ExportItem.of_module("Tools")], suffix="_Target", check_references=False)
+    assert plan.ok, plan.describe()
+    tools = _body(plan.draft, "Tools")
+    # Registry settings: the constant and the literal both follow.
+    assert 'Private Const APP_KEY As String = "SrcTools_Target"' in tools
+    assert 'DeleteSetting "SrcTools_Target"' in tools
+    # The toolbar it makes, and its tag; built-in toolbars ("Cell") and captions keep theirs.
+    assert 'CommandBars.Add(Name:="Src Bar (Target)", Temporary:=True)' in tools
+    assert 'CommandBars("Src Bar (Target)").Delete' in tools
+    assert 'CommandBars("Cell").Controls("Src Item").Delete' in tools
+    assert '.Tag = "SrcTag_Target"' in tools and 'FindControl(Tag:="SrcTag_Target")' in tools
+    assert '.OnAction = "Cleanup_Target"' in tools
+    renames = {(what, old) for what, old, _new in plan.renames}
+    assert {("registry settings", "SrcTools"), ("toolbar", "Src Bar"), ("control tag", "SrcTag")} <= renames
+    # A keyboard shortcut cannot be split between the two: said.
+    assert any('"^+T"' in w and "loaded last" in w for w in plan.warnings)
+
+
+def test_workbook_events_are_not_copied_into_powerpoint(tmp_path: Path):
+    source = _open(_addin(tmp_path / "src" / "Source.xlam", {"Tools": SOURCE_TOOLS}, book=SOURCE_BOOK))
+    target = _open(_addin(tmp_path / "work" / "Target.ppam", {}, powerpoint=True))
+    plan = ps.plan_export(source, target, [ps.ExportItem.of_startup()], suffix="_T", check_references=False)
+    assert plan.ok, plan.describe()
+    assert plan.draft.find_current("SourceWorkbook") is None
+    assert any("only runs in Excel" in w for w in plan.warnings)
+    assert "\nSub Auto_Open()" in _body(plan.draft, "Tools")  # PowerPoint runs Auto_Open too
+
+
+# -- PowerPoint ------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("suffix", [".ppam", ".pptm"])
+def test_everything_between_powerpoint_add_ins(tmp_path: Path, suffix: str):
+    made = build_port_source(tmp_path / "src" / "Source.pptm", powerpoint=True)
+    source = _open(shutil.copy2(made, tmp_path / "src" / f"Source{suffix}") if suffix == ".ppam" else made)
+    target = _open(_addin(tmp_path / "work" / f"Deck{suffix}", {"Mine": "Public Sub Auto_Open()\nEnd Sub\n"}, powerpoint=True))
+    plan = ps.plan_everything(source, target, suffix="_D", check_references=False)
+    assert plan.ok, plan.describe()
+    reopened = _apply_save_reopen(target, plan)
+    assert rs.new_issues(reopened) == []
+    assert "Public Sub RunReport_D(control As IRibbonControl)" in _body(reopened, "RibbonCode")
+    assert '<tab id="tabSrc" label="Source (Deck)">' in reopened.xml_part_by_path(PART).text

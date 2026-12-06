@@ -20,6 +20,7 @@ from tkinter import messagebox, ttk
 from typing import Any
 
 from vba_addin_editor.services import icon_service
+from vba_addin_editor.services import port_service as ps
 from vba_addin_editor.services import ribbon_service as rs
 from vba_addin_editor.ui import theme
 from vba_addin_editor.ui.highlight import TAGS, Highlighter
@@ -669,7 +670,10 @@ class RibbonDesigner(ttk.Frame):
         menu.add_command(label="Paste Icon from Clipboard", command=self.set_icon_from_clipboard)
         menu.add_command(label="Icon from File…", command=self.set_icon_from_file)
         menu.add_separator()
-        menu.add_command(label="Copy to Another Add-in…", command=app.export_ribbon_selection)
+        menu.add_command(label="Export Macro to Another Add-in…", command=app.export_ribbon_selection)
+        menu.add_command(
+            label="Export Everything to Another Add-in…", command=lambda: app.export_everything()
+        )
         menu.add_command(label="Edit XML", command=self.show_xml)
         menu.add_command(label="Delete", accelerator="Del", command=self.delete_selected)
         app._menus.extend([add, menu, self.part_menu, group_add])
@@ -1833,11 +1837,30 @@ class RibbonDesigner(ttk.Frame):
         menu = self.prepare_context_menu(iid if self.tree.exists(iid) else "")
         menu.tk_popup(x_root, y_root)
 
-    def export_keys(self) -> list[str]:
-        """The selected controls as rows of the copy dialog (ones it cannot copy are ignored)."""
-        if self.part_path is None:
+    def export_keys(self, elements=None) -> list[str]:
+        """The selected controls as rows of the copy dialog.
+
+        A control that cannot be copied on its own (a plain button in a group, a
+        menu entry with no macro) stands for the nearest control around it that can.
+        """
+        draft = self.app.draft
+        if self.part_path is None or draft is None:
             return []
-        return [f"c:{self.part_path}@{e.start}" for e in self.selected_elements()]
+        portable = {c.start for c in ps.portable_controls(draft) if c.part_path == self.part_path}
+        keys: list[str] = []
+        for element in self.selected_elements() if elements is None else elements:
+            current = element
+            while current is not None and current.start not in portable:
+                current = self.elements[current.parent] if current.parent >= 0 else None
+            if current is not None:
+                key = f"c:{self.part_path}@{current.start}"
+                if key not in keys:
+                    keys.append(key)
+        return keys
+
+    def export_control(self, element: rs.RibbonElement) -> bool:
+        """Copy ``element`` and the macros behind it into another add-in."""
+        return self.app.export_to(preselect=self.export_keys([element]))
 
     # -- right-click ------------------------------------------------------------------------
 
@@ -1858,7 +1881,7 @@ class RibbonDesigner(ttk.Frame):
             "Paste Icon from Clipboard": single is not None and rs.local_name(single.name) in rs.IMAGE_ELEMENTS,
             "Icon from File…": single is not None and rs.local_name(single.name) in rs.IMAGE_ELEMENTS,
             "Delete": bool(chosen),
-            "Copy to Another Add-in…": bool(chosen),
+            "Export Macro to Another Add-in…": bool(chosen),
         }
         menu = self.context_menu
         for index in range((menu.index("end") or 0) + 1):

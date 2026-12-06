@@ -519,6 +519,10 @@ class MenuDropdown:
         menu.add_command(label="Move Down", command=lambda: self._on_context("down"))
         menu.add_command(label="Show in Designer", command=lambda: self._on_context("show"))
         menu.add_separator()
+        menu.add_command(
+            label="Export Macro to Another Add-in…", command=lambda: self._on_context("export")
+        )
+        menu.add_separator()
         menu.add_command(label="Delete", command=lambda: self._on_context("delete"))
 
     # -- state -------------------------------------------------------------------
@@ -771,3 +775,6 @@ class MenuDropdown:
             designer.reveal(element)
         elif action == "delete":
             designer.delete_control(element)
+        elif action == "export":
+            self.close()
+            designer.export_control(element)

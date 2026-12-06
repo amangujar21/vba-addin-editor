@@ -86,7 +86,7 @@ def test_copied_form_keeps_its_layout_byte_for_byte(tmp_path: Path, source, targ
     assert form is not None and form.project_item_kind == "userform"
     assert form.can_delete
     assert reopened.find_current("Helpers") is not None
-    assert "Greeting(txtName.Value)" in form.body
+    assert "Greeting_T(txtName.Value)" in form.body  # a public function: renamed
     # The layout is exactly the source's: every stream and every storage CLSID.
     src_storage = source.baseline.form("EntryForm").storage
     assert reopened.baseline.form("EntryForm").storage == src_storage

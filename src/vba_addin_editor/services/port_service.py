@@ -30,6 +30,7 @@ logic: nothing here touches Tk, and the target draft is only changed by
 from __future__ import annotations
 
 import bisect
+import dataclasses
 import re
 from dataclasses import dataclass, field
 from itertools import pairwise
@@ -575,6 +576,10 @@ class PortableControl:
     display: str  # Tab › Group › Control
     callbacks: tuple[str, ...]
     end: int = 0  # just past the element in the source part
+    # The built-in containers it sits in, root first: (element, idMso) pairs such as
+    # ("ribbon", ""), ("tabs", ""), ("tab", "TabHome"). Empty inside a custom control.
+    home: tuple[tuple[str, str], ...] = ()
+    builtin: bool = False  # an idMso element (a repurposed command, a hidden group ...)
 
     @property
     def key(self) -> str:
@@ -603,40 +608,86 @@ def _callback_attrs(element: rs.RibbonElement) -> list[tuple[str, str]]:
     ]
 
 
+_TAB_PARENTS = frozenset({"tabs", "tabSet", "backstage"})
+_CONTEXT_MENU_CHILDREN = frozenset(rs.MENU_CHILD_ELEMENTS | {"button", "checkBox", "control"})
+# Attributes that make a built-in (idMso) element worth copying.
+_BUILTIN_TWEAKS = frozenset({"visible", "getVisible", "enabled", "getEnabled"})
+# Children whose order the customUI schema fixes, for containers this module creates.
+_CHILD_ORDER = {
+    "customUI": ("commands", "ribbon", "backstage", "contextMenus"),
+    "ribbon": ("officeMenu", "qat", "tabs", "contextualTabs"),
+}
+# Elements only the 2009 schema (customUI14.xml) has.
+_SCHEMA_2009 = frozenset({"backstage", "contextMenus"})
+
+
+def _home(elements: list[rs.RibbonElement], e: rs.RibbonElement) -> tuple[tuple[str, str], ...] | None:
+    """The built-in containers ``e`` sits in, root first; None inside a custom control."""
+    chain: list[tuple[str, str]] = []
+    current = elements[e.parent] if e.parent >= 0 else None
+    while current is not None and current.parent >= 0:  # the root customUI is not part of it
+        if current.attr("id") or current.attr("idQ"):
+            return None
+        chain.append((_local(current.name), rs.unescape(current.attr("idMso") or "")))
+        current = elements[current.parent]
+    return tuple(reversed(chain))
+
+
 def portable_controls(draft: DocumentDraft) -> list[PortableControl]:
-    """Custom ribbon controls (and groups and tabs) of ``draft`` that run VBA."""
+    """What of ``draft``'s ribbon can be copied: custom tabs, groups and controls, and
+    built-in commands it takes over."""
     found: list[PortableControl] = []
     for part in rs.ribbon_parts(draft):
         text = part.text or ""
         elements = rs.element_tree(text)
         for e in elements:
             parent = elements[e.parent] if e.parent >= 0 else None
-            if parent is None or not e.complete or not (e.attr("id") or e.attr("idQ")):
+            if parent is None or not e.complete:
                 continue
             local, parent_local = _local(e.name), _local(parent.name)
-            is_group = local == "group" and parent_local == "tab"
-            is_tab = local == "tab" and parent_local == "tabs"
-            if not (is_group or is_tab) and (
-                local not in CONTROL_ELEMENTS or parent_local not in _CONTROL_PARENTS
-            ):
-                continue
+            sub = _subtree(elements, e)
             callbacks = tuple(
                 rs.split_callback_name(rs.unescape(value))[1]
-                for sub in _subtree(elements, e)
-                for _name, value in _callback_attrs(sub)
+                for element in sub
+                for _name, value in _callback_attrs(element)
             )
-            if not callbacks:
-                continue
+            home = _home(elements, e)
+            if e.attr("id") or e.attr("idQ"):
+                is_tab = local == "tab" and parent_local in _TAB_PARENTS
+                is_group = local == "group" and parent_local == "tab"
+                is_menu_item = parent_local == "contextMenu" and local in _CONTEXT_MENU_CHILDREN
+                is_stage_button = local == "button" and parent_local == "backstage"
+                is_control = local in CONTROL_ELEMENTS and parent_local in _CONTROL_PARENTS
+                if not (is_tab or is_group or is_menu_item or is_stage_button or is_control):
+                    continue
+                if is_control and not callbacks and not is_menu_item:
+                    continue  # comes along with the group around it
+                control_id = rs.unescape(e.attr("id") or e.attr("idQ") or "")
+                builtin = False
+            else:
+                mso = e.attr("idMso")
+                own = {name for name, _v, _o in e.attrs}
+                if (
+                    not mso
+                    or home is None
+                    or not (_callback_attrs(e) or own & _BUILTIN_TWEAKS)
+                    or any(x.attr("id") or x.attr("idQ") for x in sub)
+                ):
+                    continue
+                control_id = rs.unescape(mso)
+                builtin = True
             found.append(
                 PortableControl(
                     part_path=part.path,
                     start=e.start,
                     element=local,
-                    control_id=rs.unescape(e.attr("id") or e.attr("idQ") or ""),
+                    control_id=control_id,
                     label=rs.unescape(e.attr("label") or ""),
                     display=rs.element_path(elements, e),
                     callbacks=callbacks,
                     end=e.end,
+                    home=home or (),
+                    builtin=builtin,
                 )
             )
     return found
@@ -646,15 +697,38 @@ def portable_controls(draft: DocumentDraft) -> list[PortableControl]:
 class PortTarget:
     container: rs.RibbonContainer
     new_group: bool = False  # container is a tab: the control goes in a new group there
-    new_ribbon: bool = False  # the add-in has no ribbon: the copy gives it one (for a tab)
+    new_ribbon: bool = False  # the add-in has no ribbon: the copy gives it one
+    # Built-in containers from the root down to the place (see PortableControl.home);
+    # the ones the ribbon does not have yet are added when the copy is written.
+    path: tuple[tuple[str, str], ...] = ()
+    exists: bool = True  # False: the place (path) is added by the copy
+    new_tab: bool = False  # the control goes in a new tab (and group) of this add-in's own
 
     @property
     def element(self) -> str:
         """The element the control will be a direct child of."""
-        return "group" if self.new_group else self.container.element
+        if self.new_group:
+            return "group"
+        if self.new_tab:
+            return "tab"
+        return self.container.element
 
     def describe(self, show_part: bool = False) -> str:
         where = self.container.display
+        if self.new_tab:
+            text = "A new tab of this add-in" + (" (on a new ribbon)" if self.new_ribbon else "")
+            if self.new_group:
+                text = "A new group on a new tab of this add-in" + (
+                    " (on a new ribbon)" if self.new_ribbon else ""
+                )
+            return text
+        if self.path and (not self.exists or self.container.element not in ("tabs", "tab", "group")):
+            text = _describe_path(self.path)
+            if not self.exists:
+                text += "   (added)"
+            if show_part:
+                text += f"   [{self.container.part_path.rsplit('/', 1)[-1]}]"
+            return text
         if self.new_group:
             text = f"New group on tab {where}"
         elif self.new_ribbon:
@@ -672,12 +746,41 @@ class PortTarget:
         return text
 
 
+_PATH_LABELS = {
+    "tabs": "Ribbon tabs",
+    "tab": "Built-in tab",
+    "contextualTabs": "Contextual tabs",
+    "tabSet": "Contextual tab set",
+    "contextMenus": "Right-click menus",
+    "contextMenu": "Right-click menu",
+    "commands": "Built-in commands",
+    "backstage": "File menu (Backstage)",
+    "officeMenu": "Office menu",
+    "qat": "Quick Access Toolbar",
+}
+
+
+def _describe_path(path: tuple[tuple[str, str], ...]) -> str:
+    name, mso = path[-1]
+    label = _PATH_LABELS.get(name, name)
+    return f"{label} {mso}" if mso else label
+
+
+# What each built-in container may hold (the rest as for custom containers).
+_ACCEPTS = {
+    "tabs": frozenset({"tab"}),
+    "tabSet": frozenset({"tab"}),
+    "backstage": frozenset({"tab", "button"}),
+    "tab": frozenset({"group"}),
+    "commands": frozenset({"command"}),
+    "contextMenu": _CONTEXT_MENU_CHILDREN,
+}
+
+
 def _accepts(container: str, element: str) -> bool:
-    if container == "tabs" or element == "tab":
-        return container == "tabs" and element == "tab"
-    if container == "tab":
-        return element == "group"
-    if element == "group":
+    if container in _ACCEPTS:
+        return element in _ACCEPTS[container]
+    if element in ("tab", "group", "command"):
         return False
     if container == "menu":
         return element in rs.MENU_CHILD_ELEMENTS
@@ -686,31 +789,188 @@ def _accepts(container: str, element: str) -> bool:
     return True
 
 
+def _find_child(
+    elements: list[rs.RibbonElement], parent: rs.RibbonElement, name: str, mso: str
+) -> rs.RibbonElement | None:
+    for e in elements:
+        if e.parent != parent.index or not e.complete or _local(e.name) != name:
+            continue
+        if rs.unescape(e.attr("idMso") or "") != mso:
+            continue
+        if not mso and (e.attr("id") or e.attr("idQ")):
+            continue
+        return e
+    return None
+
+
+def _find_path(text: str, path: tuple[tuple[str, str], ...]) -> rs.RibbonElement | None:
+    elements = rs.element_tree(text)
+    current = next((e for e in elements if e.parent < 0 and _local(e.name) == "customUI"), None)
+    for name, mso in path:
+        if current is None:
+            return None
+        current = _find_child(elements, current, name, mso)
+    return current
+
+
+def _ensure_path(
+    text: str, path: tuple[tuple[str, str], ...], part_path: str
+) -> tuple[str, rs.RibbonContainer]:
+    """``text`` with every container of ``path`` present; and the last one, ready for children."""
+    while True:
+        elements = rs.element_tree(text)
+        current = next((e for e in elements if e.parent < 0 and _local(e.name) == "customUI"), None)
+        if current is None:
+            raise PortError(f"{part_path} has no customUI element.")
+        missing: int | None = None
+        for i, (name, mso) in enumerate(path):
+            child = _find_child(elements, current, name, mso)
+            if child is None:
+                missing = i
+                break
+            current = child
+        if missing is None:
+            break
+        name, mso = path[missing]
+        prefix = rs.element_prefix(current.name)
+        tag = f"{prefix}:{name}" if prefix else name
+        attrs = f' idMso="{rs.xml_attr(mso)}"' if mso else ""
+        order = _CHILD_ORDER.get(_local(current.name), ())
+        before = None
+        if name in order:
+            later = set(order[order.index(name) + 1 :])
+            before = next(
+                (e for e in elements if e.parent == current.index and _local(e.name) in later), None
+            )
+        text, _offset, _length = rs.insert_child(text, current, f"<{tag}{attrs}></{tag}>", before=before)
+    if current.end == current.open_end:  # <tabs/>: open it up
+        opening = re.sub(r"\s*/>$", ">", text[current.start : current.open_end])
+        text = text[: current.start] + opening + f"</{current.name}>" + text[current.open_end :]
+        current = _find_path(text, path)
+        assert current is not None
+    return text, rs.element_container(text, current, part_path, _describe_path(path) if path else "")
+
+
+def _home_part(draft: DocumentDraft, home: tuple[tuple[str, str], ...]):
+    """The ribbon part a control from ``home`` goes in: customUI14.xml when there is one."""
+    parts = [p for p in rs.ribbon_parts(draft) if p.editable and p.text is not None]
+    parts.sort(key=lambda p: not p.path.lower().endswith("customui14.xml"))
+    for part in parts:
+        if part.path.lower().endswith("/customui.xml") and any(n in _SCHEMA_2009 for n, _m in home):
+            continue
+        return part
+    return None
+
+
+def _home_target(draft: DocumentDraft, control: PortableControl) -> PortTarget | None:
+    """The place in ``draft`` that matches where ``control`` sits in its own add-in."""
+    home = control.home
+    if not home:
+        return None
+    if ss.ribbon_blocker(draft) is None:
+        part_path, text, new_ribbon = ss.RIBBON_PART_PATH, ss.blank_ribbon_xml(), True
+    else:
+        part = _home_part(draft, home)
+        if part is None:
+            return None
+        part_path, text, new_ribbon = part.path, part.text or "", False
+    element = _find_path(text, home)
+    if element is not None and element.end != element.open_end:
+        container = rs.element_container(text, element, part_path, _describe_path(home))
+        if home[-1][0] == "tabs":
+            container = dataclasses.replace(container, display="Ribbon tabs")
+        return PortTarget(container, new_ribbon=new_ribbon, path=home)
+    name, mso = home[-1]
+    container = rs.RibbonContainer(
+        part_path=part_path,
+        element=name,
+        control_id=mso,
+        display=_describe_path(home),
+        close_start=-1,
+        indent="",
+        child_indent="",
+        open_start=-1,
+    )
+    return PortTarget(container, new_ribbon=new_ribbon, path=home, exists=element is not None)
+
+
 def port_targets(draft: DocumentDraft, control: PortableControl) -> list[PortTarget]:
-    """Where ``control`` can go in ``draft``'s ribbon, in document order."""
+    """Where ``control`` can go in ``draft``'s ribbon: the same place first, then the others."""
     targets: list[PortTarget] = []
-    if control.element == "tab" and ss.ribbon_blocker(draft) is None:
-        # No ribbon yet: a whole tab can bring one (an empty customUI14.xml to hold it).
-        tabs = rs.find_tab_lists(ss.blank_ribbon_xml(), ss.RIBBON_PART_PATH)
-        return [PortTarget(tabs[0], new_ribbon=True)]
+    home = _home_target(draft, control)
+    if home is not None and _accepts(home.element, control.element):
+        targets.append(home)
+    if control.builtin:
+        return targets  # a built-in command or tweak only means something where it was
+    no_ribbon = ss.ribbon_blocker(draft) is None
+    if no_ribbon:
+        if control.element == "tab":
+            if not targets:  # a tab of a contextual tab set or the backstage: a ribbon tab here
+                tabs = rs.find_tab_lists(ss.blank_ribbon_xml(), ss.RIBBON_PART_PATH)
+                targets.append(PortTarget(tabs[0], new_ribbon=True, path=(("ribbon", ""), ("tabs", ""))))
+            return targets
+        if control.element in CONTROL_ELEMENTS or control.element == "group":
+            tabs = rs.find_tab_lists(ss.blank_ribbon_xml(), ss.RIBBON_PART_PATH)
+            targets.append(
+                PortTarget(
+                    tabs[0],
+                    new_ribbon=True,
+                    path=(("ribbon", ""), ("tabs", "")),
+                    new_tab=True,
+                    new_group=control.element != "group",
+                )
+            )
+        return targets
+
+    def add(target: PortTarget) -> None:
+        same = any(
+            t.container.part_path == target.container.part_path
+            and t.container.open_start == target.container.open_start
+            and t.exists
+            and t.new_group == target.new_group
+            and not t.new_tab
+            for t in targets
+        )
+        if not same and _accepts(target.element, control.element):
+            targets.append(target)
+
     for part in rs.ribbon_parts(draft):
         if not part.editable:
             continue
         text = part.text or ""
         if control.element == "tab":
-            targets.extend(PortTarget(c) for c in rs.find_tab_lists(text, part.path))
+            for c in rs.find_tab_lists(text, part.path):
+                add(PortTarget(c))
             continue
         tabs = rs.find_tabs(text, part.path)
         if control.element == "group":
-            targets.extend(PortTarget(tab) for tab in tabs)
+            for tab in tabs:
+                add(PortTarget(tab))
             continue
-        targets.extend(
-            PortTarget(c)
-            for c in rs.find_containers(text, part.path)
-            if _accepts(c.element, control.element)
-        )
-        targets.extend(PortTarget(tab, new_group=True) for tab in tabs)
+        for c in rs.find_containers(text, part.path):
+            add(PortTarget(c))
+        for tab in tabs:
+            add(PortTarget(tab, new_group=True))
     return targets
+
+
+def default_target(control: PortableControl, targets: list[PortTarget]) -> int:
+    """Where ``control`` goes unless the user says.
+
+    The same place it has in its own add-in (a tab among the tabs, a group on the
+    same built-in tab, ...) when the target can have it; otherwise controls share
+    one new group on the first tab.
+    """
+    if not targets:
+        return -1
+    for index, target in enumerate(targets):
+        if control.home and target.path == control.home and not target.new_tab:
+            return index
+    if control.element not in ("tab", "group"):
+        for index, target in enumerate(targets):
+            if target.new_group:
+                return index
+    return 0
 
 
 @dataclass(frozen=True)
@@ -787,7 +1047,7 @@ class ExportItem:
     standard or class module; ``form``: a whole UserForm. What each needs comes along.
     """
 
-    kind: str  # control | macro | module | form
+    kind: str  # control | macro | module | form | startup
     control: PortableControl | None = None
     where: PortTarget | None = None
     module: str = ""
@@ -809,9 +1069,16 @@ class ExportItem:
     def of_form(form: str) -> ExportItem:
         return ExportItem("form", module=form)
 
+    @staticmethod
+    def of_startup() -> ExportItem:
+        """What runs when the add-in opens and closes: ThisWorkbook's events, Auto_Open ..."""
+        return ExportItem("startup")
+
     def describe(self) -> str:
         if self.control is not None:
             return self.control.describe()
+        if self.kind == "startup":
+            return "Startup and shutdown code"
         if self.kind == "macro":
             return f"Macro {self.module}.{self.procedure}"
         if self.kind == "form":
@@ -822,6 +1089,11 @@ class ExportItem:
 def default_suffix(target: DocumentDraft) -> str:
     stem = re.sub(r"[^A-Za-z0-9]", "", Path(target.baseline.path).stem)[:20]
     return "_" + (stem or "Ported")
+
+
+def default_label_suffix(target: DocumentDraft) -> str:
+    """What a copied tab's label gets, so the two add-ins' tabs can be told apart."""
+    return f" ({Path(target.baseline.path).stem})"
 
 
 # -- the plan ---------------------------------------------------------------------------------
@@ -937,6 +1209,7 @@ def plan_port(
     suffix: str,
     group_label: str = "",
     check_references: bool = True,
+    label_suffix: str | None = None,
 ) -> PortPlan:
     """Work out the whole port on a copy of ``target``; ``target`` is not changed."""
     return plan_export(
@@ -946,6 +1219,7 @@ def plan_port(
         suffix=suffix,
         group_label=group_label,
         check_references=check_references,
+        label_suffix=label_suffix,
     )
 
 
@@ -957,12 +1231,17 @@ def plan_export(
     suffix: str,
     group_label: str = "",
     check_references: bool = True,
+    label_suffix: str | None = None,
 ) -> PortPlan:
     """Copy ``items`` (and everything they need) from ``source`` into a copy of ``target``.
 
     The items are copied together: code several of them use is copied once,
     and names are decided for all of them at once. Controls bound for the same
     "new group" share one new group. ``target`` is not changed.
+
+    ``label_suffix`` is added to the label of a copied tab, and of a group copied
+    onto a built-in tab, so that with both add-ins loaded the two can be told
+    apart; None means " (<target file name>)", "" adds nothing.
     """
     if Path(source.baseline.path).resolve() == Path(target.baseline.path).resolve():
         return _blocked("Choose a different add-in: this is the file that is open.")
@@ -991,8 +1270,10 @@ def plan_export(
             return _blocked(f"{where.container.part_path} is not editable in this add-in.")
         if not _accepts(where.element, control.element):
             return _blocked(f"A {control.element} cannot go in a {where.element}.")
+    if label_suffix is None:
+        label_suffix = default_label_suffix(target)
     try:
-        return _Porter(source, target, suffix, group_label, check_references).run(items)
+        return _Porter(source, target, suffix, group_label, check_references, label_suffix).run(items)
     except PortError as exc:
         return _blocked(str(exc))
 
@@ -1033,6 +1314,75 @@ def portable_forms(draft: DocumentDraft) -> list[PortableForm]:
             )
         )
     return out
+
+
+def startup_code(draft: DocumentDraft) -> str:
+    """What runs when ``draft`` opens or closes, described; "" when nothing does."""
+    project = _Project(draft)
+    found: list[str] = []
+    book = _workbook_module(project)
+    if book is not None and any(it.kind != "option" for it in book.items):
+        events = _event_names(book)
+        found.append(f"{book.name} ({', '.join(events)})" if events else f"{book.name} code")
+    for mod in project.modules.values():
+        if mod.kind != "standard":
+            continue
+        for item in mod.items:
+            for key, name in item.names.items():
+                if key in _AUTO_MACROS and name.what == "proc":
+                    found.append(f"{mod.name}.{name.name}")
+    return ", ".join(found)
+
+
+def everything(source: DocumentDraft, target: DocumentDraft) -> tuple[list[ExportItem], list[str]]:
+    """Every part of ``source`` an export can copy, each going where it was; and notes.
+
+    Its ribbon (each tab, each group it adds to a built-in tab, its right-click
+    menu items and taken-over commands; from customUI14.xml when it has both
+    ribbon parts), every standard and class module, every UserForm, and the code
+    that runs when it opens and closes.
+    """
+    notes: list[str] = []
+    controls = portable_controls(source)
+    parts = sorted({c.part_path for c in controls}, key=lambda path: not path.lower().endswith("customui14.xml"))
+    if len(parts) > 1:
+        notes.append(
+            f"{source.baseline.path.name} has {', '.join(parts[1:])} for Office 2007 as well; "
+            f"only {parts[0]} (Office 2010 and later) is copied."
+        )
+    controls = [c for c in controls if parts and c.part_path == parts[0]]
+    items: list[ExportItem] = []
+    for control in controls:
+        if any(
+            other is not control and other.start <= control.start and control.end <= other.end
+            for other in controls
+        ):
+            continue  # comes along with the control around it
+        targets = port_targets(target, control)
+        index = default_target(control, targets)
+        if index < 0:
+            notes.append(f"{control.display} ({control.element}) has no place in this add-in's ribbon.")
+            continue
+        items.append(ExportItem.of_control(control, targets[index]))
+    items += [
+        ExportItem.of_module(m.name) for m in portable_modules(source) if m.kind in ("standard", "class")
+    ]
+    items += [ExportItem.of_form(f.name) for f in portable_forms(source) if f.problem != "its layout could not be read"]
+    if startup_code(source):
+        items.append(ExportItem.of_startup())
+    return items, notes
+
+
+def plan_everything(
+    source: DocumentDraft, target: DocumentDraft, *, suffix: str, check_references: bool = True
+) -> PortPlan:
+    """Copy all of ``source`` (see ``everything``) into a copy of ``target``."""
+    items, notes = everything(source, target)
+    if not items:
+        return _blocked(f"{source.baseline.path.name} has nothing to copy.")
+    plan = plan_export(source, target, items, suffix=suffix, check_references=check_references)
+    plan.warnings[:0] = notes
+    return plan
 
 
 def plan_form_port(
@@ -1082,7 +1432,9 @@ class _Porter:
         suffix: str,
         group_label: str,
         check_references: bool,
+        label_suffix: str = "",
     ) -> None:
+        self.label_suffix = label_suffix
         self.source = source
         self.target = target
         self.placed: list[_Placed] = []
@@ -1120,6 +1472,22 @@ class _Porter:
         self.id_names: dict[str, str] = {}  # raw source id/idQ -> new id
         self.missing_ids: set[str] = set()
         self.new_modules: dict[str, ModuleDraft] = {}
+        self.new_tab_id = ""
+        # Source auto macros (Auto_Open ...) this add-in's own one must call: (module, item, name).
+        self.auto_chains: list[tuple[str, _Item, str]] = []
+        # Text edits besides renames, per source module: (start, end, new text).
+        self.extra_edits: dict[str, list[tuple[int, int, str]]] = {}
+        # Strings naming state the two add-ins would share: (module, offset) -> (role, value).
+        self.state_refs: dict[tuple[str, int], tuple[str, str]] = {}
+        self.state_names: dict[tuple[str, int], str] = {}
+        self.shortcuts: set[str] = set()
+        # The source's workbook module (ThisWorkbook), copied as a class when its startup
+        # code comes along; and the names its copy is given.
+        self.book: _Module | None = None
+        self.book_class = ""
+        self.book_module = ""
+        self.book_holder = ""
+        self.loader: str | None = None  # the source ribbon's loadImage, raw, when it comes along
 
     def note(self, text: str) -> None:
         if text not in self.notes:
@@ -1137,6 +1505,9 @@ class _Porter:
             if item.kind == "control":
                 assert item.control is not None and item.where is not None
                 self._place(item.control, item.where, parsed, callback_refs)
+                continue
+            if item.kind == "startup":
+                roots += self._startup_roots()
                 continue
             mod = self.src.modules.get(item.module.casefold())
             if mod is None:
@@ -1175,21 +1546,25 @@ class _Porter:
                     f"{item.module} is part of {self.src_file}'s document and cannot be "
                     "copied; copy its macros instead."
                 )
+        self._find_image_loader(callback_refs)
         for ref in callback_refs.values():
             if ref is not None:
                 mod, key = ref
                 roots += [(mod, it) for it in mod.by_name.get(key, [])]
                 self.forced.add((mod.name.casefold(), key))
-        self._collect(roots, form_roots, class_roots)
+        self._collect(roots, form_roots, class_roots, [self.book] if self.book is not None else [])
         self._decide_names([e for p in self.placed for e in p.subtree])
         draft = clone_draft(self.target)
         if any(p.where.new_ribbon for p in self.placed):
             part = ss.add_ribbon_part(draft, ss.blank_ribbon_xml())
             self.plan.summary.append(f"A ribbon for this add-in ({part.path})")
         self._write_modules(draft)
+        self._write_startup(draft)
         for index, placed in enumerate(self.placed):
             self._write_ribbon(draft, placed, callback_refs, index)
         self._hook_ribbon_vars(draft)
+        self._hook_image_loader(draft, callback_refs)
+        self._chain_auto_macros(draft)
         self._locate_first(draft)
         self._final_checks(draft)
         self.plan.draft = None if self.plan.problems else draft
@@ -1222,6 +1597,43 @@ class _Porter:
         subtree = _subtree(elements, top)
         self.placed.append(_Placed(control, where, text, elements, top, subtree))
         callback_refs.update(self._callbacks(subtree))
+
+    def _find_image_loader(self, callback_refs) -> None:
+        """Copied controls whose image="name" the source's loadImage callback supplies
+        bring that callback along."""
+        for placed in self.placed:
+            root = rs.root_element(placed.text)
+            loader = root.attr("loadImage") if root is not None else None
+            if root is None or not loader or not any(e.attr("image") for e in placed.subtree):
+                continue
+            rels_part = self.source.xml_part_by_path(rs.relationships_path(placed.control.part_path))
+            rids = {rid for rid, _k, _t in rs.relationships((rels_part.text or "") if rels_part else "")}
+            if all(rs.unescape(e.attr("image") or "") in rids for e in placed.subtree if e.attr("image")):
+                continue
+            if loader not in callback_refs:
+                fake = dataclasses.replace(root, attrs=(("loadImage", loader, 0),))
+                callback_refs.update(self._callbacks([fake]))
+            self.loader = loader
+            return
+
+    def _hook_image_loader(self, draft: DocumentDraft, callback_refs) -> None:
+        if self.loader is None or not self.placed:
+            return
+        part = draft.xml_part_by_path(self.placed[0].where.container.part_path)
+        root = rs.root_element(part.text or "") if part is not None else None
+        if part is None or part.text is None or root is None:
+            return
+        new = self._callback_value(self.loader, callback_refs.get(self.loader))
+        own = root.attr("loadImage")
+        if own is None:
+            tag = part.text[root.start : root.open_end]
+            part.text = part.text[: root.start] + rs.set_tag_attr(tag, "loadImage", new) + part.text[root.open_end :]
+            self.plan.summary.append(f'loadImage="{new}" on the ribbon, for the copied icons')
+        elif rs.unescape(own).strip() != new:
+            self.note(
+                f'This ribbon\'s loadImage callback is {rs.unescape(own)}: the copied controls\' icons '
+                f"come from {new}, so call it from there for their image names."
+            )
 
     def _callbacks(self, subtree) -> dict[str, tuple[_Module, str] | None]:
         """Raw callback attribute value -> (source module, procedure key); None if missing."""
@@ -1288,8 +1700,9 @@ class _Porter:
         roots: list[tuple[_Module, _Item]],
         form_roots: list[_Module] | tuple = (),
         class_roots: list[_Module] | tuple = (),
+        whole_roots: list[_Module] | tuple = (),
     ) -> None:
-        queue: list[tuple[_Module, _Item | None]] = []
+        queue: list[tuple[_Module, _Item | None]] = [(mod, None) for mod in whole_roots]
         root_keys = {(m.name.casefold(), i.index) for m, i in roots}
 
         def add_item(mod: _Module, item: _Item) -> None:
@@ -1341,8 +1754,10 @@ class _Porter:
                     self._sheet_check(mod, k)
                     for ref in self.src.resolve(mod, k):
                         self._follow(ref, add_item, add_class)
+                    self._state_ref(mod, k)
                 elif tok.kind == "str":
                     self._string_ref(mod, k, add_item)
+                    self._state_ref(mod, k)
         # Option / Def* / #Const lines of each module code comes from; drop modules
         # that turned out to contribute nothing (all their code was reused).
         for key in list(self.selected):
@@ -1354,6 +1769,8 @@ class _Porter:
 
     def _follow(self, ref: _Ref, add_item, add_class) -> None:
         target = ref.module
+        if target is self.book:
+            return  # copied whole, as a class
         if ref.item is not None:
             if target.kind == "standard":
                 add_item(target, ref.item)
@@ -1447,7 +1864,81 @@ class _Porter:
         for tmod, titem in self.tgt.public.get(key, []):
             if set(titem.names) == set(item.names) and _item_code(tmod, titem) == code:
                 return tmod.name
+        if len(item.names) != 1:
+            return None
+        # A copy an earlier export made: the same code under its new name (Name_Suffix).
+        name = item.names[key].name
+        for tkey, entries in self.tgt.public.items():
+            if tkey == key or not tkey.startswith(key):
+                continue
+            for tmod, titem in entries:
+                if set(titem.names) != {tkey}:
+                    continue
+                other = titem.names[tkey].name
+                renamed = re.sub(
+                    rf"(?<![\w]){re.escape(other)}(?![\w])", name, _item_code(tmod, titem), flags=re.IGNORECASE
+                )
+                if _normalized(renamed) == code:
+                    self.symbol_names[(mod.name.casefold(), key)] = other
+                    return tmod.name
         return None
+
+    def _state_ref(self, mod: _Module, k: int) -> None:
+        """Note a string (or a constant holding one) that names state both add-ins would
+        share: registry settings, toolbars and their tags, keyboard shortcuts."""
+        role = _state_role(mod, k)
+        if role is None:
+            return
+        tok = mod.toks[k]
+        if tok.kind == "id":
+            literal = self._const_literal(mod, k)
+            if literal is None:
+                return
+            owner, tok = literal
+        else:
+            owner = mod
+        if role == "onkey":
+            self.shortcuts.add(tok.text)
+            return
+        self.state_refs[(owner.name, tok.start)] = (role, tok.text)
+
+    def _const_literal(self, mod: _Module, k: int) -> tuple[_Module, _Tok] | None:
+        """The string a constant used at token ``k`` is set to."""
+        for ref in self.src.resolve(mod, k):
+            item = ref.item
+            if item is None or item.names[ref.name].what != "const":
+                continue
+            toks = [ref.module.toks[j] for j in ref.module.token_range(item.code_start, item.end)]
+            for j, t in enumerate(toks):
+                if t.kind == "id" and t.text.casefold() == ref.name:
+                    rest = toks[j + 1 :]
+                    eq = next((i for i, x in enumerate(rest) if _is_op(x, "=")), None)
+                    if eq is not None and eq + 1 < len(rest) and rest[eq + 1].kind == "str":
+                        return ref.module, rest[eq + 1]
+                    return None
+        return None
+
+    def _decide_state_names(self) -> None:
+        stem = Path(self.tgt_file).stem
+        bars = {value.casefold() for role, value in self.state_refs.values() if role == "bar_new"}
+        chosen: dict[tuple[str, str], str] = {}
+        for key, (role, value) in self.state_refs.items():
+            if not value or (role == "bar_ref" and value.casefold() not in bars):
+                continue  # a built-in toolbar ("Cell", "Worksheet Menu Bar" ...)
+            kind = "toolbar" if role in ("bar_new", "bar_ref") else role
+            if (kind, value.casefold()) not in chosen:
+                new = f"{value} ({stem})" if kind == "toolbar" else value + self.suffix
+                chosen[(kind, value.casefold())] = new
+                label = {"setting": "registry settings", "toolbar": "toolbar", "tag": "control tag"}[kind]
+                self.plan.renames.append((label, value, new))
+            self.state_names[key] = chosen[(kind, value.casefold())]
+        for key in sorted(self.shortcuts, key=str.casefold):
+            mine = any(key in _shortcuts_of(mod) for mod in self.tgt.modules.values())
+            self.note(
+                f'The copied code sets the keyboard shortcut "{key}", as {self.src_file} does'
+                + (" and this add-in already does" if mine else "")
+                + ": with both loaded, the add-in loaded last gets it."
+            )
 
     # -- 3. names -----------------------------------------------------------------------------------
 
@@ -1470,6 +1961,20 @@ class _Porter:
             if new != mod.name:
                 self.plan.renames.append(("module", mod.name, new))
 
+        if self.book is not None:
+            stem = re.sub(r"[^A-Za-z0-9]", "", Path(self.src_file).stem)[:18] or "Imported"
+            stem = stem if stem[0].isalpha() else "A" + stem
+            avoid = set(self.src.modules) | set(self.src.public)
+            self.book_class = modules.fresh(stem + "Workbook", limit=MAX_MODULE_NAME)
+            self.book_module = modules.fresh(stem + "Startup", limit=MAX_MODULE_NAME)
+            for name in (self.book_class, self.book_module):
+                if name.casefold() in avoid:
+                    raise PortError(f"{name} is used in {self.src_file}; rename it there first.")
+            self.plan.summary.append(
+                f"Class module {self.book_class}: {self.src_file}'s {self.book.name} code "
+                "(its workbook events)"
+            )
+
         # A renamed symbol must not equal anything in the target, any new module, or
         # any name the copied code declares; a forced one not anything in the source either.
         copied = {
@@ -1479,19 +1984,44 @@ class _Porter:
         symbols = _Namer(
             tgt_public | tgt_modules | tgt_callbacks | set(self.module_names.values()), self.suffix
         )
+        for taken in (self.book_class, self.book_module):
+            if taken:
+                symbols.take(taken)
         source_names = set(self.src.public) | set(self.src.modules)
-        rows = [
-            (key, name_key, name)
-            for key, chosen in self.selected.items()
-            for idx in sorted(chosen)
-            for name_key, name in self.src.modules[key].items[idx].names.items()
-        ]
+        # Auto_Open & co. run by name when the add-in opens or closes: a copy keeps the
+        # name unless this add-in has its own, which then calls the renamed copy.
+        tgt_autos = {
+            key
+            for mod in self.tgt.modules.values()
+            if mod.kind == "standard"
+            for key in _AUTO_MACROS
+            if any(it.names[key].what == "proc" for it in mod.by_name.get(key, []))
+        }
+        rows: list[tuple[str, _Item, str, _Name, bool]] = []
+        kept_autos: set[str] = set()
+        for key, chosen in self.selected.items():
+            for idx in sorted(chosen):
+                item = self.src.modules[key].items[idx]
+                for name_key, name in item.names.items():
+                    # Every public Sub and Function gets a new name: Excel finds them by
+                    # name from any loaded add-in (Alt+F8, Application.Run, OnKey,
+                    # worksheet formulas), so none may be shared with the source.
+                    force = (key, name_key) in self.forced or (
+                        name.what == "proc" and name.public and _is_routine(item)
+                    )
+                    if name.what == "proc" and name_key in _AUTO_MACROS:
+                        if name_key in tgt_autos or name_key in kept_autos:
+                            force = True
+                            self.auto_chains.append((key, item, name_key))
+                        else:
+                            kept_autos.add(name_key)
+                            continue
+                    rows.append((key, item, name_key, name, force))
         # Forced names (callbacks, run by name) first, so they get the plain suffix.
-        rows.sort(key=lambda row: (row[0], row[1]) not in self.forced)
-        for key, name_key, name in rows:
+        rows.sort(key=lambda row: not row[4])
+        for key, _item, name_key, name, force in rows:
             if (key, name_key) in self.symbol_names:
                 continue
-            force = (key, name_key) in self.forced
             if not force and not name.public:
                 continue
             avoid = (copied | source_names) if force else (copied - {name_key})
@@ -1499,6 +2029,18 @@ class _Porter:
             if new != name.name:
                 self.symbol_names[(key, name_key)] = new
                 self.plan.renames.append((_WHAT_LABELS.get(name.what, name.what), name.name, new))
+        if self.book is not None:
+            self.book_holder = symbols.fresh(
+                self.book_class.removesuffix("Workbook") + "Book",
+                avoid=copied | source_names | {self.book_class.casefold(), self.book_module.casefold()},
+            )
+        for key, item, _name_key in self.auto_chains:
+            # Called from this add-in's own Auto_Open, in another module: it must be Public.
+            mod = self.src.modules[key]
+            first = mod.toks[mod.token_range(item.code_start, item.end)[0]]
+            if _word(first) == "private":
+                self.extra_edits.setdefault(key, []).append((first.start, first.end, "Public"))
+        self._decide_state_names()
 
         # Ribbon control ids (custom ids are per file, so only clashes are renamed).
         tgt_ids = {
@@ -1523,14 +2065,24 @@ class _Porter:
                 continue
             stem = re.sub(r"[^A-Za-z0-9_]", "", placed.control.control_id) or "Imported"
             self.group_ids[key] = ids.fresh("grp" + stem[0].upper() + stem[1:])
+            if placed.where.new_tab and not self.new_tab_id:
+                own = re.sub(r"[^A-Za-z0-9_]", "", Path(self.tgt_file).stem) or "Addin"
+                self.new_tab_id = ids.fresh("tab" + own[0].upper() + own[1:])
 
     # -- 4. the VBA text ---------------------------------------------------------------------------
 
     def _rewrite(self, mod: _Module, start: int, end: int) -> str:
         """``mod.body[start:end]`` with every renamed reference rewritten."""
-        edits: list[tuple[int, int, str]] = []
+        extra = [
+            (s, e, new)
+            for s, e, new in self.extra_edits.get(mod.name.casefold(), [])
+            if start <= s and e <= end
+        ]
+        edits: list[tuple[int, int, str]] = list(extra)
         for k in mod.token_range(start, end):
             tok = mod.toks[k]
+            if any(s <= tok.start < e for s, e, _new in extra):
+                continue
             if tok.kind == "id":
                 new = self._new_identifier(mod, k)
                 if new is not None and new != tok.text:
@@ -1558,6 +2110,15 @@ class _Porter:
         if not refs:
             return None
         ref = refs[0]
+        if (
+            self.book is not None
+            and ref.module is self.book
+            and ref.item is None
+            and _is_op(nxt, ".")
+            and k + 2 < len(toks)
+            and toks[k + 2].text.casefold() in self.book.by_name
+        ):
+            return self.book_holder  # ThisWorkbook.Member -> the copy's instance
         if ref.item is not None:
             return self.symbol_names.get((ref.module.name.casefold(), ref.name))
         if _is_op(nxt, ".") and k + 2 < len(toks):
@@ -1570,6 +2131,9 @@ class _Porter:
         return self.module_names.get(ref.module.name.casefold())
 
     def _new_string(self, mod: _Module, tok: _Tok) -> str | None:
+        state = self.state_names.get((mod.name, tok.start))
+        if state is not None:
+            return state
         macro = self.macro_strings.get((mod.name, tok.start))
         if macro is not None:
             owner, proc_key, book, mod_name = macro
@@ -1713,6 +2277,8 @@ class _Porter:
             data = _source_image(self.source, member) if member else None
             if data is None or member is None:
                 loader = src_root.attr("loadImage") if src_root is not None else None
+                if loader and loader == self.loader:
+                    continue  # the copied loadImage callback supplies it
                 if loader:
                     self.note(
                         f'image="{rs.unescape(raw)}" is supplied by the loadImage callback '
@@ -1740,8 +2306,26 @@ class _Porter:
         group_id = self.group_ids.get(group_key) if group_key is not None else None
         part = draft.xml_part_by_path(where.container.part_path)
         assert part is not None and part.text is not None
-        # Earlier controls of this export moved the offsets: find the container again.
-        container = _current_container(self.target, part.text, where)
+        if where.path:
+            # The same built-in place as in the source (added when this add-in lacks it).
+            part.text, container = _ensure_path(part.text, where.path, part.path)
+        else:
+            # Earlier controls of this export moved the offsets: find the container again.
+            container = _current_container(self.target, part.text, where)
+        if control.builtin and self._has_builtin(part.text, container, control):
+            self.note(
+                f"This add-in already has {control.element} {control.control_id} in "
+                f"{where.describe()}; the copy of it was left out."
+            )
+            return
+        made_tab = None
+        if where.new_tab and self.new_tab_id:
+            made_tab = next(
+                (t for t in rs.find_tabs(part.text, part.path) if rs.unescape(t.control_id) == self.new_tab_id),
+                None,
+            )
+            if made_tab is not None:  # an earlier control of this export made the tab
+                container = made_tab
         if group_id is not None:
             made = next(
                 (
@@ -1753,6 +2337,18 @@ class _Porter:
             )
             if made is not None:  # an earlier control of this export made the group
                 where, container, group_id = PortTarget(made), made, None
+            elif made_tab is not None and not where.new_group:
+                group_id = None
+        new_tab = where.new_tab and made_tab is None
+        if where.new_tab and not where.new_group:
+            group_id = None  # a group goes straight in the new tab
+        dest = rs.element_by_start(part.text, container.open_start) if container.open_start >= 0 else None
+        on_builtin_tab = (
+            dest is not None and _local(dest.name) == "tab" and dest.attr("idMso") is not None
+        )
+        relabel = self.label_suffix and not control.builtin and (
+            control.element == "tab" or (control.element == "group" and on_builtin_tab)
+        )
         src_root, tgt_root = rs.root_element(text), rs.root_element(part.text)
         src_prefix = rs.element_prefix(src_root.name) if src_root else ""
         tgt_prefix = rs.element_prefix(tgt_root.name) if tgt_root else ""
@@ -1774,6 +2370,9 @@ class _Porter:
             tag = text[e.start : e.open_end]
             if e is top:
                 tag = rs.remove_tag_attrs(tag, drop_top)
+                label = top.attr("label")
+                if relabel and label is not None:
+                    tag = rs.set_tag_attr(tag, "label", self._suffixed(rs.unescape(label)))
             idq = e.attr("idQ")
             if idq is not None:
                 tag = rs.set_tag_attr(rs.remove_tag_attrs(tag, {"idQ"}), "id", self.id_names[idq])
@@ -1806,6 +2405,9 @@ class _Porter:
         if group_id is not None:
             unit = container.child_indent[len(container.indent) :] or "  "
             child_indent = container.child_indent + unit
+        unit = container.child_indent[len(container.indent) :] or "  "
+        if new_tab:
+            child_indent += unit
         lines = sub_text.split("\n")
         element_xml = "\n".join(
             [lines[0]]
@@ -1814,17 +2416,45 @@ class _Porter:
                 for line in lines[1:]
             ]
         )
+        p = f"{tgt_prefix}:" if tgt_prefix else ""
         if group_id is not None:
             label = self.group_label.strip() or self._source_group_label(elements, top)
-            p = f"{tgt_prefix}:" if tgt_prefix else ""
+            if on_builtin_tab:
+                label = self._suffixed(label)
+            outer = container.child_indent + (unit if new_tab else "")
             element_xml = (
                 f'<{p}group id="{rs.xml_attr(group_id)}" label="{rs.xml_attr(label)}">\n'
-                f"{child_indent}{element_xml}\n{container.child_indent}</{p}group>"
+                f"{child_indent}{element_xml}\n{outer}</{p}group>"
+            )
+        if new_tab:
+            tab_label = Path(self.tgt_file).stem
+            inner = container.child_indent + unit
+            element_xml = (
+                f'<{p}tab id="{rs.xml_attr(self.new_tab_id)}" label="{rs.xml_attr(tab_label)}">\n'
+                f"{inner}{element_xml}\n{container.child_indent}</{p}tab>"
             )
         new_text, _offset, _length = rs.insert_into_container(part.text, container, element_xml)
         part.text = new_text
         what = control.label or control.control_id
         self.plan.summary.insert(index, f'{control.element} "{what}" in {placed.where.describe()}')
+        if control.element == "command":
+            self.note(
+                f"Both add-ins now take over the built-in command {control.control_id}; with "
+                "both loaded, Office runs only one of them for it."
+            )
+
+    def _suffixed(self, label: str) -> str:
+        suffix = self.label_suffix
+        return label if not suffix or label.endswith(suffix) else label + suffix
+
+    @staticmethod
+    def _has_builtin(text: str, container: rs.RibbonContainer, control: PortableControl) -> bool:
+        """``container`` (in ``text``) already holds the built-in element ``control`` is."""
+        if container.open_start < 0:
+            return False
+        elements = rs.element_tree(text)
+        parent = next((e for e in elements if e.start == container.open_start), None)
+        return parent is not None and _find_child(elements, parent, control.element, control.control_id) is not None
 
     def _source_group_label(self, elements, top) -> str:
         current = top
@@ -1923,6 +2553,145 @@ class _Porter:
         self.plan.changed_module_ids.append(module.id)
         self.plan.summary.append(f"{location.name} (the onLoad, in {module.current_name}) now calls {names}")
 
+    def _startup_roots(self) -> list[tuple[_Module, _Item]]:
+        """Auto_Open & co. of the source; its workbook module is copied whole (as a class)."""
+        roots = [
+            (mod, item)
+            for mod in self.src.modules.values()
+            if mod.kind == "standard"
+            for item in mod.items
+            if item.kind == "proc" and set(item.names) & _AUTO_MACROS
+        ]
+        book = _workbook_module(self.src)
+        if book is None or not any(it.kind != "option" for it in book.items):
+            return roots
+        if self.target.baseline.host_kind != "excel":
+            events = ", ".join(_event_names(book)) or "its code"
+            self.note(
+                f"{self.src_file}'s {book.name} ({events}) only runs in Excel; it was not copied."
+            )
+            return roots
+        self.book = book
+        self._prepare_book(book)
+        return roots
+
+    def _prepare_book(self, book: _Module) -> None:
+        """Edits that turn the workbook module's code into a class that runs in this add-in."""
+        edits = self.extra_edits.setdefault(book.name.casefold(), [])
+        toks = book.toks
+        for item in book.items:
+            if item.kind != "proc" or not any(n.startswith("workbook_") for n in item.names):
+                continue
+            first = toks[book.token_range(item.code_start, item.end)[0]]
+            if _word(first) == "private":  # called from this add-in's ThisWorkbook
+                edits.append((first.start, first.end, "Public"))
+        locals_by_item = {item.index: _local_names(book, item) for item in book.items if item.kind == "proc"}
+        for k, tok in enumerate(toks):
+            if tok.kind != "id":
+                continue
+            word = tok.text.casefold()
+            prev = toks[k - 1] if k > 0 else None
+            nxt = toks[k + 1] if k + 1 < len(toks) else None
+            if _is_op(prev, ".") or _is_op(prev, "!") or _is_op(nxt, ":="):
+                continue
+            if word == "me":
+                member = toks[k + 2] if _is_op(nxt, ".") and k + 2 < len(toks) else None
+                if member is not None and member.text.casefold() in book.by_name:
+                    continue  # Me.OwnMember: the class's own member
+                edits.append((tok.start, tok.end, "ThisWorkbook"))
+            elif word in _WORKBOOK_MEMBERS and word not in book.by_name:
+                item = next((it for it in book.items if it.code_start <= tok.start < it.end), None)
+                if item is not None and word in locals_by_item.get(item.index, set()):
+                    continue
+                if item is not None and item.kind != "proc":
+                    continue  # a declaration (a variable named like the member)
+                edits.append((tok.start, tok.start, "ThisWorkbook."))
+
+    def _write_startup(self, draft: DocumentDraft) -> None:
+        """The workbook module's copy, its holder, and calls from this add-in's ThisWorkbook."""
+        book = self.book
+        if book is None:
+            return
+        body = self._rewrite(book, 0, len(book.body)).strip("\n")
+        head = (
+            f"' Imported from {self.src_file} ({book.name}) by VBA Add-in Editor.\n"
+            f"' {self.tgt_file}'s {book.name} runs its workbook events through {self.book_holder}."
+        )
+        klass = _new_module(self.book_class, f"{head}\n{body}\n", standard=False)
+        holder = _new_module(
+            self.book_module,
+            f"' Imported from {self.src_file} by VBA Add-in Editor.\n"
+            "Option Explicit\n\n"
+            f"' The copy of {self.src_file}'s {book.name} code ({self.book_class}).\n"
+            f"Public {self.book_holder} As New {self.book_class}\n",
+            standard=True,
+        )
+        draft.modules += [klass, holder]
+        self.plan.new_module_ids += [klass.id, holder.id]
+        self.plan.summary.append(f"Module {self.book_module}: holds {self.book_holder}, which runs them")
+        target = _target_workbook_module(draft)
+        events = [it for it in book.items if it.kind == "proc" and _event_names_of(it)]
+        if target is None:
+            if events:
+                self.note(
+                    f"This add-in has no ThisWorkbook module, so {', '.join(_event_names(book))} "
+                    f"of {self.src_file} will not run; call {self.book_holder}'s procedures yourself."
+                )
+            return
+        changed = False
+        for item in events:
+            name = _event_names_of(item)[0]
+            model = _model(target)
+            own = next((it for it in model.by_name.get(name.casefold(), []) if it.kind == "proc"), None)
+            if own is not None:
+                args = ", ".join(_parameter_names(own.signature))
+                target.body = _call_from(model, own, f"    {self.book_holder}.{name}{' ' + args if args else ''}\n")
+                self.plan.summary.append(
+                    f"{target.current_name}: {name} now also runs {self.book_holder}.{name}"
+                )
+            else:
+                params = _parameter_text(item.signature)
+                args = ", ".join(_parameter_names(item.signature))
+                target.body = target.body.rstrip("\n") + (
+                    ("\n\n" if target.body.strip() else "")
+                    + f"Private Sub {name}({params})\n"
+                    f"    {self.book_holder}.{name}{' ' + args if args else ''}\n"
+                    "End Sub\n"
+                )
+                self.plan.summary.append(
+                    f"{target.current_name}: new {name}, which runs {self.book_holder}.{name}"
+                )
+            changed = True
+        if changed and target.id not in self.plan.changed_module_ids:
+            self.plan.changed_module_ids.append(target.id)
+
+    def _chain_auto_macros(self, draft: DocumentDraft) -> None:
+        """This add-in's own Auto_Open (Auto_Close ...) calls the renamed copy of the source's."""
+        for key, item, name_key in self.auto_chains:
+            new_name = self.symbol_names.get((key, name_key), item.names[name_key].name)
+            found = None
+            for module in draft.modules:
+                if module.is_deleted or module.id in self.plan.new_module_ids:
+                    continue
+                if _module_kind(module) != "standard":
+                    continue
+                model = _model(module)
+                own = next(
+                    (it for it in model.by_name.get(name_key, []) if it.kind == "proc"), None
+                )
+                if own is not None:
+                    found = (module, model, own)
+                    break
+            if found is None:
+                continue
+            module, model, own = found
+            module.body = _call_from(model, own, f"    {new_name}\n")
+            if module.id not in self.plan.changed_module_ids:
+                self.plan.changed_module_ids.append(module.id)
+            self.plan.summary.append(
+                f"{own.names[name_key].name} in {module.current_name} now also runs {new_name}"
+            )
+
     def _hook_part(self, draft: DocumentDraft):
         """The ribbon part whose onLoad sets copied ribbon variables."""
         if self.placed:
@@ -1965,7 +2734,7 @@ class _Porter:
                 "This add-in also has customUI14.xml, which Office 2010 and later use instead of "
                 "customUI.xml; the control will only show in Office 2007."
             )
-        for mod in self.new_modules.values():
+        for mod in [m for m in draft.modules if m.id in self.plan.new_module_ids]:
             problem = validate_module_name(mod.current_name, draft, exclude_id=mod.id)
             if problem:
                 self.plan.problems.append(f"{mod.current_name}: {problem}")
@@ -1990,6 +2759,8 @@ class _Porter:
 
 
 def _group_key(where: PortTarget) -> tuple[str, int] | None:
+    if where.new_tab:
+        return (where.container.part_path, -1)  # every control bound for a new tab shares it
     if not where.new_group:
         return None
     return (where.container.part_path, where.container.open_start)
@@ -2027,6 +2798,164 @@ def _is_macro(item: _Item) -> bool:
     match = re.search(r"\((.*)\)", signature)
     params = [p.strip() for p in (match.group(1) if match else "").split(",") if p.strip()]
     return all(re.match(r"(?i)(Optional|ParamArray)\b", p) for p in params)
+
+
+_AUTO_MACROS = frozenset({"auto_open", "auto_close", "auto_activate", "auto_deactivate"})
+_WORKBOOK_CLSID = "00020819-0000-0000-c000-000000000046"
+# Workbook members code in ThisWorkbook may use without "Me.": the class copy says ThisWorkbook.
+_WORKBOOK_MEMBERS = frozenset(
+    {
+        "worksheets", "sheets", "charts", "names", "path", "fullname", "saved", "isaddin",
+        "windows", "vbproject", "customdocumentproperties", "builtindocumentproperties",
+        "styles", "codename", "activesheet", "save", "saveas", "savecopyas", "readonly",
+        "protect", "unprotect", "fileformat", "customxmlparts",
+    }
+)
+
+
+def _is_workbook_draft(module: ModuleDraft) -> bool:
+    return module.project_item_kind == "document" and (
+        _WORKBOOK_CLSID in (module.hidden_header or "").casefold()
+        or module.current_name.casefold() == "thisworkbook"
+    )
+
+
+def _workbook_module(project: _Project) -> _Module | None:
+    """The source's ThisWorkbook (whatever its code name)."""
+    found = [m for m in project.modules.values() if m.kind == "document" and _is_workbook_draft(m.draft)]
+    return found[0] if found else None
+
+
+def _target_workbook_module(draft: DocumentDraft) -> ModuleDraft | None:
+    found = [m for m in draft.modules if not m.is_deleted and _is_workbook_draft(m)]
+    return found[0] if found else None
+
+
+def _event_names_of(item: _Item) -> list[str]:
+    return [n.name for key, n in item.names.items() if key.startswith("workbook_") and n.what == "proc"]
+
+
+def _event_names(book: _Module) -> list[str]:
+    return [name for item in book.items if item.kind == "proc" for name in _event_names_of(item)]
+
+
+def _parameter_text(signature: str) -> str:
+    match = re.search(r"\((.*)\)", re.sub(r"'.*$", "", signature))
+    return match.group(1).strip() if match else ""
+
+
+def _parameter_names(signature: str) -> list[str]:
+    names = []
+    for part in _parameter_text(signature).split(","):
+        words = [w for w in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", part)]
+        while words and words[0].casefold() in ("optional", "byval", "byref", "paramarray"):
+            words.pop(0)
+        if words:
+            names.append(words[0])
+    return names
+
+
+def _local_names(mod: _Module, item: _Item) -> set[str]:
+    """Parameters and local variables of procedure ``item`` (casefolded)."""
+    names = {n.casefold() for n in _parameter_names(item.signature)}
+    toks = [mod.toks[k] for k in mod.token_range(item.code_start, item.end)]
+    start = True
+    for i, tok in enumerate(toks):
+        if tok.kind == "nl" or _is_op(tok, ":"):
+            start = True
+            continue
+        if start and _word(tok) in ("dim", "static", "const", "redim"):
+            depth = 0
+            expect = True
+            for t in toks[i + 1 :]:
+                if t.kind == "nl" or (_is_op(t, ":") and depth == 0):
+                    break
+                if _is_op(t, "("):
+                    depth += 1
+                elif _is_op(t, ")"):
+                    depth -= 1
+                elif _is_op(t, ",") and depth == 0:
+                    expect = True
+                elif expect and t.kind == "id" and _word(t) not in ("preserve", "withevents"):
+                    names.add(t.text.casefold())
+                    expect = False
+        start = False
+    return names
+_SETTING_CALLS = frozenset({"savesetting", "getsetting", "deletesetting", "getallsettings"})
+
+
+def _is_routine(item: _Item) -> bool:
+    """A Sub or Function (not a Property): Excel can find it by name."""
+    signature = re.sub(r"'.*$", "", item.signature)
+    return bool(
+        re.match(r"^(?:(?:Public|Private|Friend|Static|Global)\s+)*(?:Sub|Function)\b", signature, re.IGNORECASE)
+    )
+
+
+def _argument_of(mod: _Module, k: int) -> tuple[str, str, int, str]:
+    """(callee, its qualifier, argument position, argument name) for token ``k``.
+
+    ``SaveSetting "A", "B"`` gives ("savesetting", "", 0, "") for "A";
+    ``CommandBars.Add(Name:="X")`` gives ("add", "commandbars", 0, "name") for "X".
+    Empty strings when ``k`` is not a plain argument.
+    """
+    toks = mod.toks
+    named = _word(toks[k - 2]) if k >= 2 and _is_op(toks[k - 1], ":=") else ""
+    j = k - 3 if named else k - 1
+    depth, position = 0, 0
+    while j >= 0:
+        tok = toks[j]
+        if tok.kind == "nl" or (_is_op(tok, ":") and depth == 0):
+            break
+        if _is_op(tok, ")"):
+            depth += 1
+        elif _is_op(tok, "("):
+            if depth == 0:
+                callee = toks[j - 1] if j >= 1 else None
+                qualifier = toks[j - 3] if j >= 3 and _is_op(toks[j - 2], ".") else None
+                return _word(callee), _word(qualifier), position, named
+            depth -= 1
+        elif _is_op(tok, ",") and depth == 0:
+            position += 1
+        elif depth == 0 and tok.kind == "id" and (j + 1 > k - 1 or not _is_op(toks[j + 1], ".")):
+            # A statement call (no parentheses): the last name of the leading dotted chain.
+            start = j
+            while start >= 2 and _is_op(toks[start - 1], ".") and toks[start - 2].kind == "id":
+                start -= 2
+            before = toks[start - 1] if start >= 1 else None
+            if before is None or before.kind == "nl" or _is_op(before, ":") or _word(before) == "call":
+                qualifier = toks[j - 2] if j >= 2 and _is_op(toks[j - 1], ".") else None
+                return _word(tok), _word(qualifier), position, named
+            return "", "", 0, ""
+        j -= 1
+    return "", "", 0, ""
+
+
+def _state_role(mod: _Module, k: int) -> str | None:
+    """What shared state token ``k`` (a string or a name) names, if any."""
+    toks = mod.toks
+    if k >= 3 and _is_op(toks[k - 1], "=") and _word(toks[k - 2]) == "tag" and _is_op(toks[k - 3], "."):
+        return "tag"  # control.Tag = "..."
+    callee, qualifier, position, named = _argument_of(mod, k)
+    if named == "tag":
+        return "tag"
+    if callee in _SETTING_CALLS and (position == 0 and not named or named == "appname"):
+        return "setting"
+    if callee == "commandbars" and position == 0 and not named:
+        return "bar_ref"
+    if callee == "add" and qualifier == "commandbars" and (position == 0 and not named or named == "name"):
+        return "bar_new"
+    if callee == "onkey" and position == 0 and not named:
+        return "onkey"
+    return None
+
+
+def _shortcuts_of(mod: _Module) -> set[str]:
+    return {
+        tok.text
+        for k, tok in enumerate(mod.toks)
+        if tok.kind == "str" and _state_role(mod, k) == "onkey"
+    }
 
 
 def _source_image(draft: DocumentDraft, member: str) -> bytes | None:
@@ -2073,6 +3002,26 @@ def _new_form_module(name: str, body: str, header: str, storage) -> ModuleDraft:
         project_item_kind="userform",
         form_storage=storage,
     )
+
+
+def _call_from(model: _Module, item: _Item, line: str) -> str:
+    """``model``'s body with ``line`` (a call) added to procedure ``item``.
+
+    At its end, after its own code; at its start when it can leave early
+    (Exit Sub), so the call is not skipped.
+    """
+    body = model.body
+    span = [model.toks[k] for k in model.token_range(item.code_start, item.end)]
+    leaves = any(
+        _word(a) == "exit" and _word(b) in ("sub", "function", "property") for a, b in pairwise(span)
+    )
+    if leaves:
+        first_nl = next(
+            (t for t in model.toks if t.kind == "nl" and t.start >= item.code_start), None
+        )
+        at = first_nl.end if first_nl is not None else item.code_start
+        return body[:at] + line + body[at:]
+    return body[: item.last_line_start] + line + body[item.last_line_start :]
 
 
 def _first_parameter(signature: str) -> str:

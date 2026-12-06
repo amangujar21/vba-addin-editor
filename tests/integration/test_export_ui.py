@@ -117,11 +117,17 @@ def test_ticking_a_tab_includes_what_is_in_it(window):
     dialog.win.destroy()
 
 
-def test_no_ribbon_in_target_says_so(window, tmp_path: Path):
+def test_no_ribbon_in_target_gets_a_new_tab(window, tmp_path: Path):
     plain = DocumentService().open(build_xlam(tmp_path / "plain" / "Plain.xlam"))
     source = window.active_tab.draft
     dialog = _dialog(window, source, plain, preselect=[_key(source, "btnReport")])
-    assert "Create a ribbon" in dialog.preview.get("1.0", "end")
+    preview = dialog.preview.get("1.0", "end")
+    assert "A new group on a new tab of this add-in (on a new ribbon)" in preview
+    assert "A ribbon for this add-in" in preview
+    assert dialog.plan is not None and dialog.plan.ok
+    ribbon = dialog.plan.draft.xml_part_by_path(PART).text
+    assert '<tab id="tabPlain" label="Plain">' in ribbon and 'onAction="RunReport_Ribbon"' in ribbon
+    assert rs.new_issues(dialog.plan.draft) == []
     dialog.check(_key(source, "btnReport"), False)
     dialog.check("m:RibbonCode.AfterReport")
     assert dialog.plan is not None and dialog.plan.ok
@@ -132,7 +138,7 @@ def test_export_to_a_tab_from_the_outline_and_designer(window, monkeypatch):
     source_tab, target_tab = window.active_tab, window.tabs[0]
     asked: list[tuple] = []
 
-    def fake_ask(source, target, *, preselect=(), title=""):
+    def fake_ask(source, target, *, preselect=(), title="", everything=False):
         asked.append((source, target, list(preselect), title))
         items = [ps.ExportItem.of_macro("RibbonCode", "AfterReport")]
         return ps.plan_export(source, target, items, suffix="_R", check_references=False)
@@ -179,7 +185,7 @@ def test_import_from_an_open_tab_then_save(window, monkeypatch):
     window.select_tab(target_tab.key)
     monkeypatch.setattr(mw, "choose", lambda *_a, **_k: 0)  # Source.xlam, the other open tab
 
-    def fake_ask(source, target, *, preselect=(), title=""):
+    def fake_ask(source, target, *, preselect=(), title="", everything=False):
         assert source is source_tab.draft and title == "Copy into Ribbon.xlam"
         items = [ps.ExportItem.of_module("Counter"), ps.ExportItem.of_module("Helpers")]
         return ps.plan_export(source, target, items, suffix="_R", check_references=False)
@@ -193,3 +199,129 @@ def test_import_from_an_open_tab_then_save(window, monkeypatch):
     assert make_service().save_addin(draft).kind == "success"
     reopened = DocumentService().open(draft.baseline.path)
     assert reopened.find_current("Counter") is not None
+
+
+def _real_dialog(window, dialogs):
+    """ask_export without the modal wait: the real dialog, confirmed as it opens."""
+
+    def ask(source, target, *, preselect=(), title="", everything=False):
+        dialog = ExportDialog(
+            window.root,
+            source=source,
+            target_name=target.baseline.path.name,
+            targets_for=lambda c: ps.port_targets(target, c),
+            plan=lambda items, suffix, label: ps.plan_export(
+                source, target, items, suffix=suffix, group_label=label, check_references=False
+            ),
+            suffix="_Ribbon",
+            preselect=preselect,
+            everything=everything,
+        )
+        dialogs.append(dialog)
+        dialog.confirm()
+        return dialog.result
+
+    return ask
+
+
+def _menu_entries(menu) -> dict[str, int]:
+    return {
+        str(menu.entrycget(i, "label")): i
+        for i in range((menu.index("end") or 0) + 1)
+        if menu.type(i) == "command"
+    }
+
+
+def test_right_click_a_ribbon_button_exports_its_macro(window, monkeypatch):
+    source_tab, target_tab = window.active_tab, window.tabs[0]
+    dialogs: list[ExportDialog] = []
+    monkeypatch.setattr(window, "ask_export", _real_dialog(window, dialogs))
+    monkeypatch.setattr(mw, "choose", lambda *_a, **_k: 0)  # the other open tab: Ribbon.xlam
+    window._show_view(1)
+    designer = window.ribbon_designer
+    element = next(e for e in designer.elements if e.attr("id") == "btnReport")
+    menu = designer.prepare_context_menu(f"e{element.index}")
+    entries = _menu_entries(menu)
+    assert menu.entrycget(entries["Export Macro to Another Add-in…"], "state") == "normal"
+    assert menu.entrycget(entries["Export Everything to Another Add-in…"], "state") == "normal"
+    menu.invoke(entries["Export Macro to Another Add-in…"])
+
+    dialog = dialogs[-1]
+    assert dialog.checked == [_key(source_tab.draft, "btnReport")]
+    assert window.active_tab is target_tab
+    target = target_tab.draft
+    assert "Public Sub RunReport_Ribbon(control As IRibbonControl)" in target.find_current("RibbonCode").body
+    assert 'onAction="RunReport_Ribbon"' in target.xml_part_by_path(PART).text
+    assert rs.new_issues(target) == []
+    window.undo()  # one undo step takes it all back
+    assert target.find_current("RibbonCode") is None
+
+
+def test_export_everything_from_the_ribbon_view_then_save(window, monkeypatch):
+    source_tab, target_tab = window.active_tab, window.tabs[0]
+    dialogs: list[ExportDialog] = []
+    monkeypatch.setattr(window, "ask_export", _real_dialog(window, dialogs))
+    monkeypatch.setattr(mw, "choose", lambda *_a, **_k: 0)
+    window._show_view(1)
+    menu = window.ribbon_designer.prepare_context_menu("")
+    menu.invoke(_menu_entries(menu)["Export Everything to Another Add-in…"])
+
+    dialog = dialogs[-1]
+    source = source_tab.draft
+    # Everything is ticked: the tab (its controls come with it), every module and form.
+    assert _key(source, "tabSrc") in dialog.checked
+    assert {"mod:RibbonCode", "mod:Helpers", "mod:Counter"} <= set(dialog.checked)
+    assert _key(source, "btnReport") not in dialog.checked  # inside the tab: comes with it
+    target = target_tab.draft
+    ribbon = target.xml_part_by_path(PART).text
+    assert '<tab id="tabSrc" label="Source (Ribbon)">' in ribbon
+    assert "Public Function Utility_Ribbon() As Long" in target.find_current("Helpers").body
+    assert make_service().save_addin(target).kind == "success"
+    reopened = DocumentService().open(target.baseline.path)
+    assert rs.new_issues(reopened) == []
+    assert reopened.find_current("Counter") is not None
+
+
+def test_select_everything_and_startup_row(window, tmp_path: Path):
+    source = window.active_tab.draft
+    target = window.tabs[0].draft
+    dialog = _dialog(window, source, target)
+    assert not dialog.tree.exists("s:startup")  # the source has no startup code
+    dialog.select_everything()
+    assert dialog.plan is not None and dialog.plan.ok, dialog.plan.describe() if dialog.plan else ""
+    assert dialog.tree.item(_key(source, "tabSrc"), "text").startswith(CHECKED)
+    assert dialog.tree.item(_key(source, "btnReport"), "text").startswith(INCLUDED)
+    dialog.win.destroy()
+
+
+def test_menu_entry_of_a_drop_down_exports_it(window, monkeypatch):
+    seen: list[list[str]] = []
+    monkeypatch.setattr(window, "export_to", lambda key=None, preselect=(), **_k: seen.append(list(preselect)) or True)
+    window._show_view(1)
+    designer = window.ribbon_designer
+    item = next(e for e in designer.elements if e.attr("id") == "btnMenuItem")
+    assert designer.export_control(item)
+    assert seen == [[f"c:{PART}@{item.start}"]]
+    entries = _menu_entries(designer.dropdown.context_menu)
+    assert "Export Macro to Another Add-in…" in entries
+
+
+def test_startup_row_copies_workbook_events(window, tmp_path: Path):
+    from pyopenvba import ExcelFile
+
+    path = tmp_path / "src2" / "Events.xlam"
+    path.parent.mkdir(parents=True)
+    with ExcelFile.create_new(path) as host:
+        host.set_module("ThisWorkbook", 'Private Sub Workbook_Open()\r\n    MsgBox "hello"\r\nEnd Sub\r\n')
+        host.save()
+    source = DocumentService().open(path)
+    target = window.tabs[0].draft
+    dialog = _dialog(window, source, target)
+    assert dialog.tree.exists("s:startup")
+    assert "ThisWorkbook (Workbook_Open)" in dialog.tree.item("s:startup", "text")
+    dialog.select_everything()
+    assert "s:startup" in dialog.checked
+    assert dialog.plan is not None and dialog.plan.ok, dialog.plan.describe() if dialog.plan else ""
+    book = dialog.plan.draft.find_current("ThisWorkbook").body
+    assert "EventsBook.Workbook_Open" in book
+    dialog.win.destroy()

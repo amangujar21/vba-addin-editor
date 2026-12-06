@@ -963,6 +963,17 @@ def _element_container(
     )
 
 
+def element_container(
+    text: str, element: RibbonElement, part_path: str = "", display: str = ""
+) -> RibbonContainer:
+    """A container for children of ``element`` (complete, not self-closing) of ``text``."""
+    elements = element_tree(text)
+    control_id = _unescape(element.attr("id") or element.attr("idMso") or element.attr("idQ") or "")
+    return _element_container(
+        text, elements, elements[element.index], part_path, control_id, display or control_id
+    )
+
+
 def set_tag_attr(tag_text: str, name: str, value: str) -> str:
     """``tag_text`` (one opening tag) with attribute ``name`` set to ``value``."""
     pattern = re.compile(rf"(\s{re.escape(name)}\s*=\s*)(\"[^\"]*\"|'[^']*')")

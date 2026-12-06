@@ -126,7 +126,7 @@ def test_plain_macro_gets_a_new_name_with_what_it_needs(pair):
     assert "Public Sub AfterReport_T()" in code
     assert "RunReport" not in code
     assert plan.draft.xml_part_by_path(PART).text == target.xml_part_by_path(PART).text
-    # A procedure with arguments it calls keeps its name unless it clashes.
+    # Every public Sub and Function gets the suffix (Excel finds them by name in any loaded add-in).
     plan = ps.plan_export(
         source, target, [ps.ExportItem.of_macro("Helpers", "BuildReport")], suffix="_T",
         check_references=False,
@@ -134,7 +134,7 @@ def test_plain_macro_gets_a_new_name_with_what_it_needs(pair):
     assert plan.ok, plan.describe()
     helpers = _body(plan.draft, "Helpers")
     assert "Public Sub BuildReport_T(title As String)" in helpers  # asked for by name: renamed
-    assert "Public Function Utility() As Long" in helpers  # needed, no clash: kept
+    assert "Public Function Utility_T() As Long" in helpers  # needed: renamed too
     assert plan.draft.find_current("Counter") is not None  # the class it uses
 
 
@@ -148,10 +148,10 @@ def test_whole_module_renames_its_macros(pair):
     )
     assert plan.ok, plan.describe()
     code = _body(plan.draft, "RibbonCode")
-    # Every procedure, macros (no required arguments) renamed; the others kept.
+    # Every public procedure renamed, so nothing is shared with the source add-in.
     assert "Public Sub AfterReport_T()" in code
-    assert "Public Sub Unrelated(control As IRibbonControl)" in code
-    assert "Public Sub OnLoadRibbon(ribbon As IRibbonUI)" in code
+    assert "Public Sub Unrelated_T(control As IRibbonControl)" in code
+    assert "Public Sub OnLoadRibbon_T(ribbon As IRibbonUI)" in code
     assert 'Application.OnTime Now, "AfterReport_T"' in code
 
 
@@ -217,13 +217,14 @@ def test_whole_tab_into_an_add_in_without_a_ribbon(tmp_path: Path):
     targets = ps.port_targets(target, tab)
     assert len(targets) == 1 and targets[0].new_ribbon
     assert "new ribbon" in targets[0].describe()
-    # A button still needs a ribbon to go into.
-    assert ps.port_targets(target, _control(source, "btnReport")) == []
+    # A button goes in a new tab and group of this add-in, on a new ribbon.
+    button_targets = ps.port_targets(target, _control(source, "btnReport"))
+    assert len(button_targets) == 1 and button_targets[0].new_tab and button_targets[0].new_group
     plan = ps.plan_export(source, target, [ps.ExportItem.of_control(tab, targets[0])], suffix="_P", check_references=False)
     assert plan.ok, plan.describe()
     ribbon = plan.draft.xml_part_by_path(PART)
     assert ribbon is not None and ribbon.is_new
-    assert '<tab id="tabSrc" label="Source">' in ribbon.text and 'onAction="RunReport_P"' in ribbon.text
+    assert '<tab id="tabSrc" label="Source (Plain)">' in ribbon.text and 'onAction="RunReport_P"' in ribbon.text
     assert plan.part_path == PART and ribbon.text[plan.element_offset :].startswith("<tab ")
     assert any("A ribbon for this add-in" in s for s in plan.summary)
     assert 'onLoad="RibbonLoaded_P"' in ribbon.text

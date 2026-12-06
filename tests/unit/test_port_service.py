@@ -102,7 +102,8 @@ def test_port_copies_the_closure_and_renames(pair):
     assert "Public Enum ReportKind" in helpers
     assert "Public Sub BuildReport_Ribbon(title As String)" in helpers
     assert "r.Name = title" in helpers
-    assert "Utility()" in helpers and "Public Function Utility() As Long" in helpers
+    # Public functions get the suffix too: a worksheet formula finds them by name.
+    assert "Utility_Ribbon()" in helpers and "Public Function Utility_Ribbon() As Long" in helpers
     assert "NotNeeded" not in helpers
     # Declarations come before procedures.
     assert helpers.index("End Enum") < helpers.index("Public Sub BuildReport_Ribbon")

@@ -8,8 +8,10 @@ plan is recomputed on every change and shown, renames included; the dialog
 never edits anything. ``wait()`` returns the confirmed plan, or None.
 
 Rows are keyed: ``c:<part>@<start>`` a control, ``m:<module>.<proc>`` a macro,
-``mod:<module>`` a module, ``f:<form>`` a UserForm. Tests drive it with
-``check(key)``, ``set_where(key, index)``, ``refresh()`` and ``confirm()``.
+``mod:<module>`` a module, ``f:<form>`` a UserForm, ``s:startup`` the code that
+runs when the add-in opens and closes. "Select Everything" (``select_everything``,
+or ``everything=True``) ticks all of it, each control going where it was. Tests
+drive it with ``check(key)``, ``set_where(key, index)``, ``refresh()`` and ``confirm()``.
 """
 
 from __future__ import annotations
@@ -22,17 +24,10 @@ from vba_addin_editor.services import port_service as ps
 from vba_addin_editor.ui import theme
 
 CHECKED, UNCHECKED, INCLUDED = "☑", "☐", "▣"
+STARTUP = "s:startup"
 
-
-def default_target(control: ps.PortableControl, targets: list[ps.PortTarget]) -> int:
-    """Where a control goes unless the user says: controls share one new group on the first tab."""
-    if not targets:
-        return -1
-    if control.element not in ("tab", "group"):
-        for index, target in enumerate(targets):
-            if target.new_group:
-                return index
-    return 0
+# Where a control goes unless the user says: where it was, else a new group on the first tab.
+default_target = ps.default_target
 
 
 class ExportDialog:
@@ -48,6 +43,7 @@ class ExportDialog:
         show_part: bool = False,
         preselect: tuple[str, ...] | list[str] = (),
         title: str = "Copy to Another Add-in",
+        everything: bool = False,
     ) -> None:
         self.root = root
         self.source = source
@@ -60,6 +56,7 @@ class ExportDialog:
             f"mod:{m.name}": m for m in ps.portable_modules(source) if m.kind != "form"
         }
         self.forms = {f"f:{f.name}": f for f in ps.portable_forms(source)}
+        self.startup = ps.startup_code(source)
         self.checked: list[str] = []  # in the order ticked
         self.where: dict[str, int] = {}  # control key -> index into its targets
         self._targets: dict[str, list[ps.PortTarget]] = {}
@@ -90,7 +87,11 @@ class ExportDialog:
         panes.pack(fill="both", expand=True, padx=10)
         left = ttk.Frame(panes)
         panes.add(left, weight=1)
-        ttk.Label(left, text="Tick what to copy (what it needs comes along):").pack(anchor="w", pady=(0, 4))
+        top_row = ttk.Frame(left)
+        top_row.pack(fill="x", pady=(0, 4))
+        ttk.Label(top_row, text="Tick what to copy (what it needs comes along):").pack(side="left")
+        self.everything_btn = ttk.Button(top_row, text="Select Everything", command=self.select_everything)
+        self.everything_btn.pack(side="right")
         tree_box = ttk.Frame(left)
         tree_box.pack(fill="both", expand=True)
         self.tree = ttk.Treeview(tree_box, show="tree", selectmode="browse")
@@ -137,6 +138,9 @@ class ExportDialog:
         psb.pack(side="right", fill="y")
 
         win.bind("<Escape>", lambda _e: win.destroy())
+        self.tree.bind("<Return>", lambda _e: (self.confirm(), "break")[1])
+        if everything:
+            self.select_everything(refresh=False)
         for key in preselect:
             if self.tree.exists(key):
                 self.check(key, True, refresh=False)
@@ -184,6 +188,9 @@ class ExportDialog:
             tree.insert("", "end", iid="sec:forms", text="UserForms", open=bool(self.forms) and not self.controls)
             for key, form in self.forms.items():
                 tree.insert("sec:forms", "end", iid=key, text=form.describe())
+        if self.startup:
+            tree.insert("", "end", iid="sec:startup", text="When the add-in opens and closes", open=True)
+            tree.insert("sec:startup", "end", iid=STARTUP, text=f"Startup and shutdown code   ({self.startup})")
         self._labels = {iid: tree.item(iid, "text") for iid in self._all_items()}
         self._paint()
 
@@ -226,6 +233,21 @@ class ExportDialog:
             self.checked.remove(iid)
         self._paint()
         self._show_place()
+        if refresh:
+            self.refresh()
+
+    def select_everything(self, *, refresh: bool = True) -> None:
+        """Tick all of it: every tab and group (each going where it was), module, form and the
+        startup code. Only one ribbon part's controls when the add-in has two (customUI14.xml)."""
+        parts = sorted(
+            {c.part_path for c in self.controls.values()},
+            key=lambda path: not path.lower().endswith("customui14.xml"),
+        )
+        for iid in self.tree.get_children("sec:ribbon") if self.tree.exists("sec:ribbon") else ():
+            if self.controls[iid[2:]].part_path == parts[0]:
+                self.check(iid, True, refresh=False)
+        for key in [*self.modules, *self.forms, *([STARTUP] if self.startup else [])]:
+            self.check(key, True, refresh=False)
         if refresh:
             self.refresh()
 
@@ -311,6 +333,8 @@ class ExportDialog:
                 items.append(ps.ExportItem.of_module(self.modules[iid].name))
             elif iid.startswith("f:"):
                 items.append(ps.ExportItem.of_form(self.forms[iid].name))
+            elif iid == STARTUP:
+                items.append(ps.ExportItem.of_startup())
         return items
 
     def _schedule(self) -> None:
