@@ -15,6 +15,10 @@ so every byte it does not mean to change stays as it was:
 * xl/styles.xml the fonts, fills, borders, number formats, cell formats and
   differential formats the copied cells use that it lacks.
 
+Between a workbook on the 1904 date system and one on the 1900 system, the
+number in each date-formatted cell moves by 1462 days, so the cell shows
+the same date it showed in the source.
+
 Nothing here decides names: the caller (port_service) says what each sheet,
 code name and defined name is called in the target.
 """
@@ -25,6 +29,7 @@ import re
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from xml.sax.saxutils import escape
 
 from vba_addin_editor.domain.document import DocumentDraft, XmlPartDraft
@@ -57,6 +62,22 @@ _STYLE_ORDER = (
     "numFmts", "fonts", "fills", "borders", "cellStyleXfs", "cellXfs", "cellStyles", "dxfs",
     "tableStyles", "colors", "extLst",
 )
+
+
+# Days between the 1900 and 1904 date systems: 1 January 1904 is 0 in one and 1462 in the other.
+DATE_SYSTEM_DAYS = 1462
+# Built-in number formats that show a date (the time-only ones, 18-21 and 45-47, do not).
+_BUILTIN_DATE_FORMATS = frozenset({14, 15, 16, 17, 22, *range(27, 37), *range(50, 59)})
+
+
+def is_date_format(code: str) -> bool:
+    """True when number format ``code`` shows a date (a day, month or year), not only a time."""
+    section = re.sub(r'"[^"]*"|\\.|_.|\*.', "", code).split(";", 1)[0]
+    section = re.sub(r"\[[^\]]*\]", "", section)  # colours, locales, conditions, elapsed [h]
+    section = re.sub(r"(?i)general", "", section)
+    if re.search(r"(?i)[yd]|e(?![+-])|b[12]|g{1,3}", section):
+        return True
+    return bool(re.search(r"(?i)m{3,}", section))  # mmm, mmmm: a month name (m, mm may be minutes)
 
 
 class SheetCopyError(Exception):
@@ -108,6 +129,9 @@ class Book:
         self.strings_path = self._related(SHARED_STRINGS_REL)
         self.sheets = self._read_sheets()
         self.names = self._read_names()
+        found = re.search(r"<(?:\w+:)?workbookPr\b[^>]*>", self.text())
+        flag = _tag_attr(found.group(), "date1904") if found is not None else None
+        self.date1904 = (flag or "").strip().casefold() in ("1", "true")
 
     def text(self) -> str:
         part = self.draft.xml_part_by_path(self.path)
@@ -515,6 +539,23 @@ class StyleMerger:
     def font(self, index: int) -> int:
         return self._indexed("fonts", self._font, index)
 
+    def shows_date(self, index: int) -> bool:
+        """Source cellXfs ``index`` formats its cell as a date."""
+        if not 0 <= index < len(self._styles_src):
+            return False
+        xf = self._styles_src[index]
+        value = _tag_attr(xf[: xf.index(">") + 1], "numFmtId")
+        if value is None or not value.isdigit():
+            return False
+        fmt_id = int(value)
+        if fmt_id < 164:
+            return fmt_id in _BUILTIN_DATE_FORMATS
+        code = next(
+            (_tag_attr(x, "formatCode") or "" for x in self.src.items("numFmts") if _tag_attr(x, "numFmtId") == value),
+            "",
+        )
+        return is_date_format(rs.unescape(code))
+
     def cell_format(self, index: int) -> int:
         """The target cellXfs index for source cellXfs ``index``."""
         if index in self._xf:
@@ -648,6 +689,8 @@ class CopyContext:
     strings: list[str]
     styles: StyleMerger
     notes: list[str] = field(default_factory=list)
+    # Days added to a date serial: +1462 from a 1904 workbook into a 1900 one, -1462 back.
+    date_shift: int = 0
 
     def note(self, text: str) -> None:
         if text not in self.notes:
@@ -655,6 +698,19 @@ class CopyContext:
 
     def formula(self, text: str) -> str:
         return rewrite_formula(text, sheets=self.sheets, names=self.names, functions=self.functions)
+
+    def date(self, serial: str, label: str) -> str | None:
+        """``serial`` (a date as a number) in the target's date system; None when it has no place there."""
+        try:
+            moved = Decimal(serial.strip()) + self.date_shift
+        except InvalidOperation:
+            return None
+        if moved < 0:
+            self.note(f"Sheet {label}: dates before 1904 cannot be shown in this workbook (1904 date system); "
+                      "they were copied unchanged.")
+            return None
+        text = format(moved, "f")
+        return text.rstrip("0").rstrip(".") if "." in text else text
 
 
 def copy_sheet_xml(source: Book, copy: SheetCopy, context: CopyContext) -> tuple[str, list[tuple[str, str, str]]]:
@@ -754,9 +810,24 @@ def copy_sheet_xml(source: Book, copy: SheetCopy, context: CopyContext) -> tuple
     strings = context.strings
     styles = context.styles
 
+    dates = [0]
+
     def cell(match: re.Match) -> str:
         attrs, body = match.group(1), match.group(3)
         style = _tag_attr(attrs, "s")
+        if (
+            context.date_shift
+            and body is not None
+            and style is not None
+            and style.isdigit()
+            and _tag_attr(attrs, "t") in (None, "n")
+            and styles.shows_date(int(style))
+        ):
+            value = re.search(r"<v>([^<]*)</v>", body)
+            moved = context.date(value.group(1), label) if value is not None else None
+            if value is not None and moved is not None:
+                body = body[: value.start(1)] + moved + body[value.end(1) :]
+                dates[0] += 1
         if style is not None and style.isdigit():
             attrs = rs.set_tag_attr(attrs, "s", str(styles.cell_format(int(style))))
         if _tag_attr(attrs, "t") == "s" and body is not None:
@@ -769,6 +840,29 @@ def copy_sheet_xml(source: Book, copy: SheetCopy, context: CopyContext) -> tuple
         return f"<c{attrs}/>" if body is None else f"<c{attrs}>{body}</c>"
 
     text = re.sub(r"<c\b([^>]*?)(/>|>(.*?)</c>)", lambda m: cell(m) if m.group(2) else m.group(), text, flags=re.DOTALL)
+
+    def date_rule(match: re.Match) -> str:  # a date validation's limits, when written as numbers
+        rule = match.group()
+        if _tag_attr(rule[: rule.index(">") + 1], "type") != "date":
+            return rule
+
+        def limit(found: re.Match) -> str:
+            moved = context.date(found.group(2), label) if re.fullmatch(r"\s*\d+(\.\d+)?\s*", found.group(2)) else None
+            if moved is None:
+                return found.group()
+            dates[0] += 1
+            return f"<{found.group(1)}>{moved}</{found.group(1)}>"
+
+        return re.sub(r"<((?:\w+:)?formula[12])>([^<]*)</\1>", limit, rule)
+
+    if context.date_shift:
+        text = re.sub(r"<dataValidation\b[^>]*(?<!/)>.*?</dataValidation>", date_rule, text, flags=re.DOTALL)
+        if dates[0]:
+            systems = ("1904", "1900") if context.date_shift > 0 else ("1900", "1904")
+            context.note(
+                f"Sheet {label}: dates were moved from the {systems[0]} date system to this workbook's "
+                f"{systems[1]} system; a date written as a number inside a formula was not."
+            )
 
     def restyle(attr: str) -> Callable[[re.Match], str]:
         def fix(match: re.Match) -> str:
@@ -908,6 +1002,7 @@ def copy_into(
         functions=functions,
         strings=source.shared_strings(),
         styles=StyleMerger(src_styles, styles_part.text or ""),
+        date_shift=DATE_SYSTEM_DAYS * (int(source.date1904) - int(target.date1904)),
     )
     made: list[tuple[str, str, list[tuple[str, str, str]]]] = []
     for copy in copies:
@@ -917,7 +1012,7 @@ def copy_into(
     workbook_text, rels_text, types_text = workbook.text or "", rels.text or "", types.text or ""
     root = _root_tag(workbook_text)
     prefix = _rel_prefix(root.group() if root else "")
-    if root is not None and f'"{_REL_NS}"' not in root.group():
+    if copies and root is not None and f'"{_REL_NS}"' not in root.group():
         tag = root.group()
         end = len(tag) - (2 if tag.endswith("/>") else 1)
         tag = tag[:end] + f' xmlns:{prefix}="{_REL_NS}"' + tag[end:]
@@ -952,7 +1047,8 @@ def copy_into(
         entries.append(
             f'<sheet name="{escape(name, {chr(34): "&quot;"})}" sheetId="{sheet_id}"{state} {prefix}:id="{rid}"/>'
         )
-    workbook_text = _insert_children(workbook_text, "sheets", "".join(entries), ())
+    if entries:
+        workbook_text = _insert_children(workbook_text, "sheets", "".join(entries), ())
 
     # Defined names: a sheet's own names point at its new place among the sheets.
     places = {c.sheet.index: len(target.sheets) + i for i, c in enumerate(copies)}

@@ -96,12 +96,16 @@ _SUFFIX_RE = re.compile(r"^[A-Za-z0-9_]{1,24}$")
 _STANDARD_REFERENCES = frozenset(
     {
         "{000204ef-0000-0000-c000-000000000046}",  # VBA
-        "{00020813-0000-0000-c000-000000000046}",  # Excel
-        "{91493440-5a91-11cf-8700-00aa0060263b}",  # PowerPoint
         "{00020430-0000-0000-c000-000000000046}",  # stdole (OLE Automation)
         "{2df8d04c-5bfa-101b-bde5-00aa0044de52}",  # Office
     }
 )
+# Each host's own object library: built into a file of that host, a reference like
+# any other in a file of another host (an Excel add-in that drives PowerPoint).
+_HOST_LIBRARIES = {
+    "excel": "{00020813-0000-0000-c000-000000000046}",
+    "powerpoint": "{91493440-5a91-11cf-8700-00aa0060263b}",
+}
 _MSFORMS_GUID = "{0d452ee1-e08f-101a-852e-02608c4d0bb4}"
 _DEF_TYPES = frozenset(
     {
@@ -361,6 +365,16 @@ def _classify(toks: list[_Tok]) -> tuple[str, ...]:
     return ("other",)
 
 
+def _ends_procedure(toks: list[_Tok]) -> bool:
+    """True when a logical line holds ``: End Sub`` (Function, Property) after other statements."""
+    return any(
+        _is_op(toks[i], ":")
+        and _word(toks[i + 1]) == "end"
+        and _word(toks[i + 2]) in ("sub", "function", "property")
+        for i in range(len(toks) - 2)
+    )
+
+
 def _parse_items(body: str, toks: list[_Tok]) -> list[_Item]:
     items: list[_Item] = []
     cur: _Item | None = None
@@ -393,7 +407,7 @@ def _parse_items(body: str, toks: list[_Tok]) -> list[_Item]:
         elif kind == "pp_end":
             depth = max(0, depth - 1)
         elif proc_open:
-            if kind == "proc_end":
+            if kind == "proc_end" or _ends_procedure(line.toks):
                 proc_open = False
         elif block is not None:
             if kind == f"{block}_end":
@@ -402,7 +416,8 @@ def _parse_items(body: str, toks: list[_Tok]) -> list[_Item]:
                 name = line.toks[0].text
                 cur.names.setdefault(name.casefold(), _Name(name, block_public, "member"))
         elif kind == "proc_start":
-            proc_open = True
+            # Sub X(): ...: End Sub is a whole procedure on one line.
+            proc_open = not _ends_procedure(line.toks)
             cur.kind = "proc"
             if not cur.signature:
                 cur.signature = body[line.start : line.end].strip()
@@ -476,8 +491,9 @@ def _module_kind(module: ModuleDraft) -> str:
     return "form"
 
 
-def _model(module: ModuleDraft) -> _Module:
-    body = module.body
+def _model(module: ModuleDraft, body: str | None = None) -> _Module:
+    """The structure of ``module``'s code (or of ``body``, an edited version of it)."""
+    body = module.body if body is None else body
     toks = _lex(body)
     items = _parse_items(body, toks)
     by_name: dict[str, list[_Item]] = {}
@@ -1573,6 +1589,9 @@ class _Porter:
         self.all_names = False  # everything: every name comes along
         # Strings that name a sheet or a name of the source workbook: (module, offset) -> (kind, value).
         self.book_strings: dict[tuple[str, int], tuple[str, str]] = {}
+        # Sheets picked by their place, Worksheets(1): (module, offset) -> (source sheet, how the code says it).
+        self.sheet_indexes: dict[tuple[str, int], tuple[sc.Sheet, str]] = {}
+        self.whole_collections: set[tuple[str, str]] = set()  # (module, "ThisWorkbook.Worksheets") counted or looped
         self.sheet_names: dict[str, str] = {}  # source sheet name (casefold) -> its name here
         self.sheet_codes: dict[str, str] = {}  # source sheet name (casefold) -> its code name here
         self.name_names: dict[str, str] = {}  # source workbook name (casefold) -> its name here
@@ -1980,25 +1999,57 @@ class _Porter:
 
     def _sheet_check(self, mod: _Module, k: int) -> None:
         """ThisWorkbook.Worksheets("Data") and ThisWorkbook.Names("Rate") are the source's own:
-        that sheet or name comes along, and the string follows it if it is renamed."""
+        that sheet or name comes along, and the string follows it if it is renamed.
+
+        ThisWorkbook.Worksheets(1) picks a sheet by its place, which is not the same
+        here (the copied sheets come after this add-in's own): the number becomes
+        the copied sheet's name.
+        """
         word = _word(mod.toks[k])
         if word not in ("worksheets", "sheets", "names") or not self._book_context(mod, k):
             return
         toks = mod.toks
-        literal: tuple[_Module, _Tok] | None = None
-        if k + 3 < len(toks) and _is_op(toks[k + 1], "(") and _is_op(toks[k + 3], ")"):
-            arg = toks[k + 2]
-            if arg.kind == "str":
-                literal = (mod, arg)
-            elif arg.kind == "id":
-                literal = self._const_literal(mod, k + 2)
         book = self.src_book
         if book is None:
             return
+        collection = f"ThisWorkbook.{toks[k].text}"
+        literal: tuple[_Module, _Tok] | None = None
+        called = k + 1 < len(toks) and _is_op(toks[k + 1], "(")
+        if called and k + 3 < len(toks) and _is_op(toks[k + 3], ")"):
+            arg = toks[k + 2]
+            if arg.kind in ("str", "num"):
+                literal = (mod, arg)
+            elif arg.kind == "id":
+                literal = self._const_literal(mod, k + 2)
+        if literal is not None and literal[1].kind == "num":
+            if word == "names":
+                return
+            number = re.fullmatch(r"(\d+)[%&^]?", literal[1].text)
+            pool = book.sheets if word == "sheets" else [s for s in book.sheets if s.kind == "worksheet"]
+            sheet = pool[int(number.group(1)) - 1] if number and 0 < int(number.group(1)) <= len(pool) else None
+            if sheet is None:
+                self.note(
+                    f"{mod.name} reads {collection}({literal[1].text}), which {self.src_file} does not have."
+                )
+            elif self._want_sheet(sheet):
+                # The call's own token is rewritten (a constant may be used as a number elsewhere).
+                at = toks[k + 2]
+                self.sheet_indexes[(mod.name, at.start)] = (sheet, f"{collection}({at.text})")
+            return
         if literal is None:
+            if not called:
+                if word != "names":
+                    self.whole_collections.add((mod.name, collection))  # said if sheets are copied
+                return
+            if word != "names" and self.tgt_book is not None:
+                own = len(self.tgt_book.sheets)
+                self.note(
+                    f"{mod.name} picks a sheet with {collection}(…) worked out as it runs: if that is a number, "
+                    f"it counts {self.tgt_file}'s own {own} sheet(s) first here, so it finds a different sheet."
+                )
             if not self.all_names:
                 self.note(
-                    f"{mod.name} reads ThisWorkbook.{toks[k].text} with a name worked out as it runs: "
+                    f"{mod.name} reads {collection} with a name worked out as it runs: "
                     f"only the sheets and names the code spells out are copied (export everything "
                     f"from {self.src_file} to bring them all)."
                 )
@@ -2079,7 +2130,7 @@ class _Porter:
 
     def _decide_sheet_names(self, modules: _Namer) -> None:
         """Names here for the copied sheets, their code names, and the copied names."""
-        if not self.sheets or self.tgt_book is None:
+        if (not self.sheets and not self.def_names) or self.tgt_book is None:
             return
         taken = {s.name.casefold() for s in self.tgt_book.sheets}
         stem = re.sub(r"[\[\]:*?/\\']", "", Path(self.src_file).stem).strip() or "Copy"
@@ -2124,7 +2175,8 @@ class _Porter:
                 self.plan.renames.append(("name", name.name, new))
 
     def _write_sheets(self, draft: DocumentDraft) -> None:
-        if not self.sheets or self.src_book is None:
+        """The copied worksheets and defined names (names come along without any sheet too)."""
+        if (not self.sheets and not self.def_names) or self.src_book is None:
             return
         target_book = sc.book_of(draft)
         if target_book is None:
@@ -2159,13 +2211,18 @@ class _Porter:
             return
         for text in notes:
             self.note(text)
+        for name, collection in sorted(self.whole_collections) if copies else ():
+            self.note(
+                f"{name} goes through {collection} as a whole (a count or a loop): here that also "
+                f"includes {self.tgt_file}'s own sheets."
+            )
         for copy in copies:
             was = f" (from {copy.sheet.name})" if copy.name != copy.sheet.name else ""
             self.plan.summary.append(f"Worksheet {copy.name}{was}, code module {copy.code_name}")
         shown = sorted((new for n, new in names if not n.builtin), key=str.casefold)
         if shown:
             self.plan.summary.append(f"Defined names: {', '.join(shown)}")
-        self.plan.new_module_ids = [m.id for m in self.new_modules.values()]
+        self.plan.new_module_ids += [m.id for m in self.new_modules.values() if m.id not in self.plan.new_module_ids]
 
     def _statement_words(self, mod: _Module, k: int) -> set[str]:
         words: set[str] = set()
@@ -2270,7 +2327,7 @@ class _Porter:
         self.state_refs[(owner.name, tok.start)] = (role, tok.text)
 
     def _const_literal(self, mod: _Module, k: int) -> tuple[_Module, _Tok] | None:
-        """The string a constant used at token ``k`` is set to."""
+        """The string (or number) a constant used at token ``k`` is set to."""
         for ref in self.src.resolve(mod, k):
             item = ref.item
             if item is None or item.names[ref.name].what != "const":
@@ -2280,7 +2337,7 @@ class _Porter:
                 if t.kind == "id" and t.text.casefold() == ref.name:
                     rest = toks[j + 1 :]
                     eq = next((i for i, x in enumerate(rest) if _is_op(x, "=")), None)
-                    if eq is not None and eq + 1 < len(rest) and rest[eq + 1].kind == "str":
+                    if eq is not None and eq + 1 < len(rest) and rest[eq + 1].kind in ("str", "num"):
                         return ref.module, rest[eq + 1]
                     return None
         return None
@@ -2451,6 +2508,16 @@ class _Porter:
         for k in mod.token_range(start, end):
             tok = mod.toks[k]
             if any(s <= tok.start < e for s, e, _new in extra):
+                continue
+            by_place = self.sheet_indexes.get((mod.name, tok.start))
+            if by_place is not None and by_place[0].name.casefold() in self.sheet_names:
+                sheet, said = by_place
+                new = self.sheet_names[sheet.name.casefold()]
+                edits.append((tok.start, tok.end, '"' + new.replace('"', '""') + '"'))
+                self.note(
+                    f'{mod.name}: {said} now names its sheet, "{new}": here the copied sheets come '
+                    f"after {self.tgt_file}'s own, so the number would find another sheet."
+                )
                 continue
             if tok.kind == "id":
                 new = self._new_identifier(mod, k)
@@ -2841,22 +2908,110 @@ class _Porter:
 
     # -- 6. IRibbonUI variables -----------------------------------------------------------------------
 
+    def _source_on_loads(self) -> list[tuple[_Module, _Item, str]]:
+        """The onLoad of each source ribbon a copied control comes from: (module, procedure, name key)."""
+        found: list[tuple[_Module, _Item, str]] = []
+        index: dict[str, list[rs.ProcedureLocation]] | None = None
+        for path in dict.fromkeys(p.control.part_path for p in self.placed):
+            part = self.source.xml_part_by_path(path)
+            root = rs.root_element(part.text) if part is not None and part.text else None
+            raw = rs.unescape(root.attr("onLoad") or "").strip() if root is not None else ""
+            if not raw:
+                continue
+            index = index if index is not None else rs.procedure_index(self.source)
+            resolution = rs.resolve(index, raw)
+            if resolution.status != rs.STATUS_OK:
+                continue
+            location = resolution.matches[0]
+            module = self.source.module_by_id(location.module_id)
+            mod = self.src.modules.get(module.current_name.casefold()) if module is not None else None
+            key = location.name.casefold()
+            item = next((it for it in (mod.by_name.get(key, []) if mod else []) if it.kind == "proc"), None)
+            if mod is not None and item is not None and all(f[1] is not item for f in found):
+                found.append((mod, item, key))
+        return found
+
+    def _copied_on_load(self, draft: DocumentDraft, mod: _Module, item: _Item, key: str) -> tuple[ModuleDraft, str] | None:
+        """Where the copy of source onLoad ``item`` is here, and its name; None when it was not copied."""
+        mkey = mod.name.casefold()
+        name = self.symbol_names.get((mkey, key), item.names[key].name)
+        if item.index in self.selected.get(mkey, set()):
+            return self.new_modules[mkey], name
+        if (mkey, item.index) in self.reused:
+            module = draft.find_current(self.reused[(mkey, item.index)])
+            return (module, name) if module is not None else None
+        return None
+
     def _hook_ribbon_vars(self, draft: DocumentDraft) -> None:
-        """Copied IRibbonUI variables are set by the source's onLoad: set them here too."""
+        """This add-in's ribbon onLoad runs the copied source onLoad, and sets copied IRibbonUI variables.
+
+        The source's onLoad may set more than the ribbon variable (a flag its
+        buttons check, settings it loads): when it was copied, the copy is run
+        from this add-in's onLoad. Ribbon variables it does not set get a small
+        hook of their own.
+        """
+        hooks: list[tuple[ModuleDraft, str]] = []
+        set_by_on_load: set[tuple[str, str]] = set()
+        copied_state = {
+            (key, name)
+            for key, chosen in self.selected.items()
+            for i in chosen
+            if self.src.modules[key].items[i].kind == "decl"
+            for name, info in self.src.modules[key].items[i].names.items()
+            if info.what == "var"
+        }
+        for mod, item, key in self._source_on_loads():
+            copied = self._copied_on_load(draft, mod, item, key)
+            words = {
+                mod.toks[k].text.casefold()
+                for k in mod.token_range(item.code_start, item.end)
+                if mod.toks[k].kind == "id"
+            }
+            if copied is not None:
+                hooks.append(copied)
+                set_by_on_load |= {(mod.name.casefold(), w) for w in words}
+                continue
+            ribbon_vars = {v.casefold() for it in mod.items for v in it.ribbon_vars}
+            shared = sorted(
+                {
+                    self.src.modules[k].items[i].names[n].name
+                    for k, chosen in self.selected.items()
+                    for i in chosen
+                    for n in self.src.modules[k].items[i].names
+                    if (k, n) in copied_state
+                    and n in words
+                    and n not in ribbon_vars
+                    and (k == mod.name.casefold() or self.src.modules[k].items[i].names[n].public)
+                },
+                key=str.casefold,
+            )
+            if shared:
+                name = item.names[key].name
+                self.note(
+                    f"{self.src_file}'s ribbon onLoad {name} also sets {', '.join(shared)}, which the copied "
+                    f"code uses. {name} was not copied, so here they keep their starting values; export "
+                    f"{name} too if the code needs them."
+                )
         holders = [
-            (key, [v for i in sorted(chosen) for v in self.src.modules[key].items[i].ribbon_vars])
+            (key, [
+                v
+                for i in sorted(chosen)
+                for v in self.src.modules[key].items[i].ribbon_vars
+                if (key, v.casefold()) not in set_by_on_load
+            ])
             for key, chosen in self.selected.items()
         ]
         holders = [(key, names) for key, names in holders if names]
-        if not holders:
+        if not holders and not hooks:
             return
         part = self._hook_part(draft)
         if part is None or part.text is None:
-            names = ", ".join(v for _key, vs in holders for v in vs)
-            self.note(
-                f"The copied code keeps the ribbon in {names}, which only a ribbon onLoad sets; "
-                "this add-in has no ribbon to call it from."
-            )
+            if holders:
+                names = ", ".join(v for _key, vs in holders for v in vs)
+                self.note(
+                    f"The copied code keeps the ribbon in {names}, which only a ribbon onLoad sets; "
+                    "this add-in has no ribbon to call it from."
+                )
             return
         root = rs.root_element(part.text)
         on_load = rs.unescape(root.attr("onLoad") or "").strip() if root else ""
@@ -2873,7 +3028,6 @@ class _Porter:
                 for nk in self.src.modules[key].items[idx].names:
                     namer.take(self.symbol_names.get((key, nk), nk))
         param = "loadedRibbon"
-        hooks: list[tuple[ModuleDraft, str]] = []
         for key, names in holders:
             module = self.new_modules[key]
             hook = namer.fresh("RibbonLoaded", force=True)
@@ -2885,18 +3039,19 @@ class _Porter:
                 "\n\n' Called from the ribbon's onLoad so the copied ribbon variable is set.\n"
                 f"Public Sub {hook}({param} As IRibbonUI)\n{sets}End Sub\n"
             )
-        names = ", ".join(h for _m, h in hooks)
+        what = "to set the ribbon variable" if not set_by_on_load else f"to run {self.src_file}'s ribbon start-up"
         if not on_load:
             first_module, first_hook = hooks[0]
             if len(hooks) > 1:
-                header = f"Public Sub {first_hook}({param} As IRibbonUI)\n"
-                calls = "".join(f"    {h} {param}\n" for _m, h in hooks[1:])
-                first_module.body = first_module.body.replace(header, header + calls, 1)
+                model = _model(first_module)
+                item = next(it for it in model.by_name[first_hook.casefold()] if it.kind == "proc")
+                first = _first_parameter(item.signature) or param
+                first_module.body = _call_from(model, item, "".join(f"    {h} {first}\n" for _m, h in hooks[1:]))
             assert root is not None
             tag = part.text[root.start : root.open_end]
             new_tag = rs.set_tag_attr(tag, "onLoad", first_hook)
             part.text = part.text[: root.start] + new_tag + part.text[root.open_end :]
-            self.plan.summary.append(f'onLoad="{first_hook}" on the ribbon, to set the ribbon variable')
+            self.plan.summary.append(f'onLoad="{first_hook}" on the ribbon, {what}')
             return
         resolution = rs.resolve(rs.procedure_index(draft), on_load)
         location = resolution.matches[0] if resolution.status == rs.STATUS_OK else None
@@ -2910,21 +3065,29 @@ class _Porter:
             ),
             None,
         )
+        if model is not None and item is not None:
+            # Already this onLoad, or already called from it (an earlier export): not again.
+            called = {model.toks[k].text.casefold() for k in model.token_range(item.code_start, item.end)}
+            hooks = [(m, h) for m, h in hooks if h.casefold() not in called]
+            if not hooks:
+                return
+        names = ", ".join(h for _m, h in hooks)
         first = _first_parameter(item.signature) if item is not None else ""
         if (
             location is None
             or module is None
+            or model is None
             or item is None
             or not first
             or module.pyopenvba_kind != "standard"
         ):
             self.note(
                 f'Call {names} from this ribbon\'s onLoad "{on_load}" (pass it the IRibbonUI), '
-                "or the copied ribbon variable stays Nothing."
+                f"or the copied code's ribbon start-up does not run."
             )
             return
         calls = "".join(f"    {h} {first}\n" for _m, h in hooks)
-        module.body = module.body[: item.last_line_start] + calls + module.body[item.last_line_start :]
+        module.body = _call_from(model, item, calls)
         self.plan.changed_module_ids.append(module.id)
         self.plan.summary.append(f"{location.name} (the onLoad, in {module.current_name}) now calls {names}")
 
@@ -3128,10 +3291,17 @@ class _Porter:
         guids = {r.guid.casefold() for r in _references(self.target) if r.guid}
         guids |= {r.guid.casefold() for r in draft.added_references}
         names = {r.name.casefold(): r for r in _references(self.target)}
+        # The source's own host library is not one its author chose: code run in another
+        # host is reported by _final_checks. The target's own one is always there.
+        built_in = _STANDARD_REFERENCES | {
+            _HOST_LIBRARIES[host]
+            for host in (self.source.baseline.host_kind, self.target.baseline.host_kind)
+            if host in _HOST_LIBRARIES
+        }
         added: list[str] = []
         for ref in _references(self.source):
             guid = ref.guid.casefold()
-            if guid in _STANDARD_REFERENCES or (guid and guid in guids):
+            if guid in built_in or (guid and guid in guids):
                 continue
             if guid == _MSFORMS_GUID:
                 if not self.forms:  # a copied UserForm brings it
@@ -3440,12 +3610,57 @@ def _new_form_module(name: str, body: str, header: str, storage) -> ModuleDraft:
     )
 
 
+def _unfold(model: _Module, item: _Item) -> tuple[_Module, _Item]:
+    """``item`` with its declaration and its End statement on lines of their own.
+
+    ``Sub X(): a: End Sub`` becomes three lines, so a call can go inside it:
+    a call put before its last line would land at module level, outside any
+    procedure, which does not compile.
+    """
+    span = [model.toks[k] for k in model.token_range(item.code_start, item.end)]
+    ends = [
+        i
+        for i in range(len(span) - 1)
+        if _word(span[i]) == "end" and _word(span[i + 1]) in ("sub", "function", "property")
+    ]
+    if item.kind != "proc" or not ends:
+        return model, item
+    body = model.body
+    edits: list[tuple[int, int, str]] = []
+    first_line = next((i for i, t in enumerate(span) if t.kind == "nl"), len(span))
+    after_decl = next((i for i in range(first_line) if _is_op(span[i], ":")), None)
+    end = ends[-1]
+    before_end = span[end - 1] if end > 0 else None
+    if after_decl is not None and _is_op(before_end, ":") and end - 1 == after_decl:
+        edits.append((span[after_decl].start, span[end].start, "\n"))  # Sub X(): End Sub
+    else:
+        if after_decl is not None:
+            colon = span[after_decl]
+            rest = colon.end
+            while rest < len(body) and body[rest] in " \t":
+                rest += 1
+            edits.append((colon.start, rest, "\n    "))
+        if _is_op(before_end, ":"):
+            assert before_end is not None
+            start = before_end.start
+            while start > 0 and body[start - 1] in " \t":
+                start -= 1
+            edits.append((start, span[end].start, "\n"))
+    if not edits:
+        return model, item
+    for start, stop, text in sorted(edits, reverse=True):
+        body = body[:start] + text + body[stop:]
+    unfolded = _model(model.draft, body)
+    return unfolded, unfolded.items[item.index]
+
+
 def _call_from(model: _Module, item: _Item, line: str) -> str:
     """``model``'s body with ``line`` (a call) added to procedure ``item``.
 
     At its end, after its own code; at its start when it can leave early
     (Exit Sub), so the call is not skipped.
     """
+    model, item = _unfold(model, item)
     body = model.body
     span = [model.toks[k] for k in model.token_range(item.code_start, item.end)]
     leaves = any(

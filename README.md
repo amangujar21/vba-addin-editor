@@ -138,21 +138,35 @@ independent:
   like macros; the formulas follow the new names.
 - **Startup and shutdown code** (`Workbook_Open`/`BeforeClose` and
   `Auto_Open`/`Auto_Close`): the source's `ThisWorkbook` code becomes a class
-  module that the other add-in's `ThisWorkbook` runs from its own events.
+  module that the other add-in's `ThisWorkbook` runs from its own events
+  (an event written on one line, `Sub Workbook_Open(): ...: End Sub`, is
+  split so the call goes inside it).
+- **The ribbon's `onLoad`**: when the source ribbon's `onLoad` is copied
+  (Export Everything copies it), the other add-in's ribbon runs the copy:
+  it becomes its `onLoad`, or its own `onLoad` calls it. When a button is
+  copied without it and the `onLoad` sets state the button's code uses, the
+  preview says so.
 - **Shared state**: registry settings (`SaveSetting`/`GetSetting` app names),
   toolbars and control tags get names of their own. A keyboard shortcut
   (`OnKey`) both add-ins set is reported: with both loaded, the one loaded
   last gets it.
 - **Library references** (Tools → References) the source has and the other
-  add-in lacks are added, declared as the source declares them. A reference
-  to another VBA project or a control library cannot be added that way; it is
-  reported.
+  add-in lacks are added, declared as the source declares them, including
+  another host's object library (an Excel add-in that drives PowerPoint keeps
+  its PowerPoint reference). A reference to another VBA project or a control
+  library cannot be added that way; it is reported.
 - **Worksheets and defined names** (Excel): code that reads its own add-in's
   sheets (`Sheet1.Range(...)`, `ThisWorkbook.Worksheets("Rates")`,
   `ThisWorkbook.Names("TaxRate")`) brings those sheets, with their cell
   values, formulas, formats and sheet code, and the sheets and names their
-  formulas use. A sheet whose name the other add-in already has is copied as
-  `Rates (Source)` with a code name of its own, and the code follows. Formulas
+  formulas use. Defined names come along even when no sheet does (a constant
+  like `TaxRate = 0.25`). A sheet whose name the other add-in already has is copied as
+  `Rates (Source)` with a code name of its own, and the code follows. Copied
+  sheets come after the other add-in's own, so a sheet picked by its place,
+  `ThisWorkbook.Worksheets(1)`, is named instead: `Worksheets("Data")`; a
+  place worked out as the code runs, a count or a loop over the sheets is
+  reported. Between a workbook on the 1904 date system and one on the 1900
+  system, date-formatted cells move by 1462 days so they show the same date. Formulas
   that read other workbooks keep their values only; pictures, charts, tables
   and controls on a sheet are not copied (the preview says so). The dialog
   lists every worksheet and the defined names; **Export Everything** ticks
@@ -325,8 +339,9 @@ For files with ribbon XML (`customUI/customUI.xml` or `customUI14.xml`):
   (`InvalidateControl "btnX"`), and `"'Other.xlam'!Proc"` strings, which then
   name this file. Code this file already has, character for character, is
   reused rather than copied again. If the code keeps the ribbon in an
-  `IRibbonUI` variable, a small `RibbonLoaded…` Sub that sets it is added and
-  called from this ribbon's `onLoad` (or becomes the `onLoad`). Attributes
+  `IRibbonUI` variable that no copied `onLoad` sets, a small `RibbonLoaded…`
+  Sub that sets it is added and called from this ribbon's `onLoad` (or
+  becomes the `onLoad`). Attributes
   that are not valid in the new place are dropped: `size` outside a group,
   `description` outside a menu, and `insertAfter…`/`insertBefore…`. One Undo
   reverts it all; nothing is written until Save File.

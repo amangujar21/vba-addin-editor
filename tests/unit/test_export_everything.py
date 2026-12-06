@@ -152,6 +152,97 @@ def test_second_export_reuses_what_the_first_copied(tmp_path: Path):
     assert any("Reuses identical code" in line and "Utility" in line for line in plan.summary)
 
 
+# -- the source ribbon's onLoad ------------------------------------------------------------------
+
+FLAG_RIBBON = f"""<customUI xmlns="{NS}" onLoad="StartUp">
+  <ribbon>
+    <tabs>
+      <tab id="tabFlag" label="Flag">
+        <group id="grpFlag" label="Flag">
+          <button id="btnRun" label="Run" onAction="RunIt" imageMso="HappyFace" />
+        </group>
+      </tab>
+    </tabs>
+  </ribbon>
+</customUI>
+"""
+
+FLAG_CODE = """Option Explicit
+Private gRibbon As IRibbonUI
+Private gReady As Boolean
+
+Public Sub StartUp(ribbon As IRibbonUI)
+    Set gRibbon = ribbon
+    gReady = True
+End Sub
+
+Public Sub RunIt(control As IRibbonControl)
+    If Not gReady Then Exit Sub
+    gRibbon.InvalidateControl "btnRun"
+    MsgBox "ran"
+End Sub
+"""
+
+
+def _on_load_of(draft) -> str:
+    root = rs.root_element(draft.xml_part_by_path(PART).text)
+    return rs.unescape(root.attr("onLoad") or "")
+
+
+def _procedure_body(draft, name: str) -> str:
+    for module in draft.modules:
+        body = module.body
+        at = body.lower().find(f"sub {name.lower()}(")
+        if at != -1:
+            return body[at : body.lower().index("end sub", at)]
+    raise AssertionError(f"no Sub {name}")
+
+
+def test_everything_runs_the_copied_on_load(tmp_path: Path):
+    """The source onLoad sets a flag its button checks: the target ribbon must run its copy."""
+    source = _open(_addin(tmp_path / "src" / "Flag.xlam", {"FlagCode": FLAG_CODE}, ribbon=FLAG_RIBBON))
+    target = _open(build_xlam_with_ribbon(tmp_path / "work" / "Ribbon.xlam"))
+    plan = ps.plan_everything(source, target, suffix="_R", check_references=False)
+    assert plan.ok, plan.describe()
+    on_load = _on_load_of(plan.draft)
+    assert on_load and "gReady = True" in _procedure_body(plan.draft, on_load)
+    # The copy sets the ribbon variable itself: no second hook for it.
+    assert not any("RibbonLoaded" in m.body for m in plan.draft.modules)
+    assert rs.new_issues(plan.draft) == []
+    reopened = _apply_save_reopen(target, plan)
+    assert _on_load_of(reopened) == on_load
+    assert "gReady = True" in _procedure_body(reopened, on_load)
+
+
+def test_target_on_load_calls_the_copied_one(tmp_path: Path):
+    source = _open(_addin(tmp_path / "src" / "Flag.xlam", {"FlagCode": FLAG_CODE}, ribbon=FLAG_RIBBON))
+    own = f"""<customUI xmlns="{NS}" onLoad="Mine"><ribbon><tabs><tab id="tabMine" label="Mine">
+<group id="grpMine" label="Mine"><button id="btnMine" label="Mine" imageMso="Help" /></group></tab></tabs></ribbon>
+</customUI>"""
+    target = _open(_addin(tmp_path / "work" / "Mine.xlam", {"Main": "Public Sub Mine(r As IRibbonUI): End Sub\n"},
+                          ribbon=own))
+    plan = ps.plan_everything(source, target, suffix="_M", check_references=False)
+    assert plan.ok, plan.describe()
+    assert _on_load_of(plan.draft) == "Mine"
+    main = _body(plan.draft, "Main")
+    assert main.startswith("Public Sub Mine(r As IRibbonUI)\n    StartUp_M r\nEnd Sub"), main
+    assert any("Mine (the onLoad, in Main) now calls StartUp_M" in line for line in plan.summary)
+    _apply_save_reopen(target, plan)
+
+
+def test_one_button_without_its_on_load_is_reported(tmp_path: Path):
+    source = _open(_addin(tmp_path / "src" / "Flag.xlam", {"FlagCode": FLAG_CODE}, ribbon=FLAG_RIBBON))
+    target = _open(build_xlam_with_ribbon(tmp_path / "work" / "Ribbon.xlam"))
+    button = next(c for c in ps.portable_controls(source) if c.control_id == "btnRun")
+    targets = ps.port_targets(target, button)
+    plan = ps.plan_port(source, target, button, targets[ps.default_target(button, targets)], suffix="_R",
+                        check_references=False)
+    assert plan.ok, plan.describe()
+    assert any("onLoad StartUp also sets gReady" in w for w in plan.warnings), plan.warnings
+    # The ribbon variable still gets its hook.
+    assert _on_load_of(plan.draft).startswith("RibbonLoaded")
+
+
 # -- built-in places in the ribbon --------------------------------------------------------------
 
 BUILTIN_RIBBON = f"""<customUI xmlns="{NS}">
@@ -351,6 +442,51 @@ def test_startup_code_runs_from_the_target_workbook(tmp_path: Path):
     reopened = _apply_save_reopen(target, plan)
     assert "SourceBook.Workbook_Open" in _body(reopened, "ThisWorkbook")
     assert reopened.find_current("SourceWorkbook").project_item_kind == "class"
+
+
+def _statements_outside_procedures(body: str) -> list[str]:
+    """Executable lines at module level: VBA refuses to compile them."""
+    toks = ps._lex(body)
+    return [
+        body[line.start : line.end].strip()
+        for item in ps._parse_items(body, toks)
+        if item.kind == "decl"
+        for line in ps._logical_lines(body, toks)
+        if item.code_start <= line.start < item.end and ps._classify(line.toks)[0] == "other"
+    ]
+
+
+def test_calls_go_inside_one_line_procedures(tmp_path: Path):
+    source, target = _startup_pair(
+        tmp_path,
+        target_book=(
+            'Private Sub Workbook_Open(): MsgBox "target": End Sub\n'
+            "Private Sub Workbook_BeforeClose(Cancel As Boolean): End Sub\n"
+        ),
+        target_main='Sub Auto_Open(): If Weekday(Now) = 0 Then Exit Sub\n    MsgBox "t"\nEnd Sub\n',
+    )
+    plan = ps.plan_export(source, target, [ps.ExportItem.of_startup()], suffix="_Target", check_references=False)
+    assert plan.ok, plan.describe()
+    book = _body(plan.draft, "ThisWorkbook")
+    assert book.startswith(
+        'Private Sub Workbook_Open()\n    MsgBox "target"\n    SourceBook.Workbook_Open\nEnd Sub\n'
+        "Private Sub Workbook_BeforeClose(Cancel As Boolean)\n    SourceBook.Workbook_BeforeClose Cancel\nEnd Sub\n"
+    ), book
+    main = _body(plan.draft, "Main")
+    # It can leave early: the call goes first, before the statement on the declaration line.
+    assert main.startswith("Sub Auto_Open()\n    Auto_Open_Target\n    If Weekday(Now) = 0 Then Exit Sub\n"), main
+    for name in ("ThisWorkbook", "Main"):
+        assert _statements_outside_procedures(_body(plan.draft, name)) == []
+    reopened = _apply_save_reopen(target, plan)
+    assert _statements_outside_procedures(_body(reopened, "ThisWorkbook")) == []
+
+
+def test_one_line_procedure_is_one_item():
+    body = 'Sub A(): x = 1: End Sub\nSub B()\n    y = 2: End Sub\nPublic Z As Long\n'
+    items = ps._parse_items(body, ps._lex(body))
+    assert [(it.kind, sorted(it.names)) for it in items] == [
+        ("proc", ["a"]), ("proc", ["b"]), ("decl", ["z"])
+    ]
 
 
 def test_auto_open_keeps_its_name_when_the_target_has_none(tmp_path: Path):

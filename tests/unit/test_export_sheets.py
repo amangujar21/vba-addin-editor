@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 from helpers import make_service
-from pyopenvba import PowerPointFile
+from pyopenvba import ExcelFile, PowerPointFile
 from pyopenvba.cfb import CFB
 from pyopenvba.vba import parse_project_stream
 from sheet_builders import RATES_UID, SHEET_BASE, build_sheet_source, build_sheet_target
@@ -200,3 +200,203 @@ def test_sheets_cannot_go_into_powerpoint(tmp_path: Path, source):
     assert plan.draft.new_xml_parts() == []
     _items, notes = ps.everything(source, target)
     assert any("PowerPoint" in n for n in notes)
+
+
+def _with_names(path: Path, names: str) -> Path:
+    """``path`` with ``<definedNames>`` (raw XML) after its sheets."""
+    with zipfile.ZipFile(path) as package:
+        members = {name: package.read(name) for name in package.namelist()}
+    text = members["xl/workbook.xml"].decode("utf-8")
+    assert "</sheets>" in text and "<definedNames" not in text
+    members["xl/workbook.xml"] = text.replace("</sheets>", f"</sheets><definedNames>{names}</definedNames>", 1).encode()
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as package:
+        for name, data in members.items():
+            package.writestr(name, data)
+    return path
+
+
+TAX_CODE = (
+    "Public Function WithTax(x As Double) As Double\r\n"
+    '    WithTax = x * (1 + Evaluate(ThisWorkbook.Names("TaxRate").RefersTo))\r\n'
+    "End Function\r\n"
+)
+
+
+def test_names_come_along_without_any_sheet(tmp_path: Path):
+    """A constant name the code reads is copied though no worksheet is."""
+    made = build_sheet_target(tmp_path / "src" / "Tax.xlam", rates=False)
+    with ExcelFile(made) as host:
+        host.vba_project().add_module("TaxTools", TAX_CODE)
+        host.save()
+    source = _open(_with_names(made, '<definedName name="TaxRate">0.25</definedName>'))
+    target_path = build_sheet_target(tmp_path / "work" / "Target.xlam", rates=False)
+    target = _open(target_path)
+    plan = ps.plan_export(source, target, [ps.ExportItem.of_macro("TaxTools", "WithTax")], suffix="_T",
+                          check_references=False)
+    assert plan.ok, plan.describe()
+    assert '<definedName name="TaxRate">0.25</definedName>' in _text(plan.draft, "xl/workbook.xml")
+    assert any("Defined names: TaxRate" in line for line in plan.summary)
+    assert sc.book_of(plan.draft).sheets == sc.book_of(target).sheets  # no sheet came along
+    ps.apply_port(target, plan)
+    assert make_service().save_addin(target).kind == "success"
+    names = [(n.name, n.formula) for n in sc.book_of(_open(target_path)).names]
+    assert ("TaxRate", "0.25") in names
+
+
+def test_a_name_alone_is_renamed_when_the_target_has_it(tmp_path: Path):
+    made = build_sheet_target(tmp_path / "src" / "Tax.xlam", rates=False)
+    with ExcelFile(made) as host:
+        host.vba_project().add_module("TaxTools", TAX_CODE)
+        host.save()
+    source = _open(_with_names(made, '<definedName name="TaxRate">0.25</definedName>'))
+    target = _open(_with_names(build_sheet_target(tmp_path / "work" / "Target.xlam", rates=False),
+                               '<definedName name="TaxRate">0.1</definedName>'))
+    plan = ps.plan_export(source, target, [ps.ExportItem.of_macro("TaxTools", "WithTax")], suffix="_T",
+                          check_references=False)
+    assert plan.ok, plan.describe()
+    workbook = _text(plan.draft, "xl/workbook.xml")
+    assert '<definedName name="TaxRate">0.1</definedName>' in workbook  # the target's own stays
+    assert '<definedName name="TaxRate_T">0.25</definedName>' in workbook
+    assert 'ThisWorkbook.Names("TaxRate_T")' in plan.draft.find_current("TaxTools").body
+
+
+def _edit_package(path: Path, edit) -> Path:
+    with zipfile.ZipFile(path) as package:
+        members = {name: package.read(name).decode("utf-8") if name.endswith((".xml", ".rels")) else package.read(name)
+                   for name in package.namelist()}
+    edit(members)
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as package:
+        for name, data in members.items():
+            package.writestr(name, data.encode("utf-8") if isinstance(data, str) else data)
+    return path
+
+
+def _date1904(members: dict) -> None:
+    members["xl/workbook.xml"] = members["xl/workbook.xml"].replace("<workbookPr ", '<workbookPr date1904="1" ', 1)
+
+
+def _dated_source(path: Path, *, date: str, early: str, date1904: bool) -> Path:
+    """The sheet source with dates on Data: a date, a date-and-time, a time, an early date, a validation."""
+    def edit(m: dict) -> None:
+        if date1904:
+            _date1904(m)
+        m["xl/styles.xml"] = m["xl/styles.xml"].replace('<cellXfs count="3">', '<cellXfs count="6">').replace(
+            "</cellXfs>",
+            '<xf numFmtId="14" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>'  # 3: date
+            '<xf numFmtId="20" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>'  # 4: time
+            '<xf numFmtId="165" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>'  # 5: custom
+            "</cellXfs>",
+        ).replace('<numFmts count="1">', '<numFmts count="2">').replace(
+            "</numFmts>", '<numFmt numFmtId="165" formatCode="dd/mm/yyyy\\ hh:mm"/></numFmts>'
+        )
+        m["xl/worksheets/sheet1.xml"] = m["xl/worksheets/sheet1.xml"].replace(
+            '<c r="A4"><f t="shared" si="0"/><v>x</v></c></row>',
+            f'<c r="A4"><f t="shared" si="0"/><v>x</v></c><c r="B4" s="3"><v>{date}</v></c>'
+            f'<c r="C4" s="4"><v>0.5</v></c><c r="D4" s="5"><v>{date}.25</v></c>'
+            f'<c r="E4" s="3"><f>B4+1</f><v>{int(date) + 1}</v></c><c r="F4" s="3"><v>{early}</v></c></row>',
+        ).replace(
+            "</dataValidations>",
+            f'<dataValidation type="date" operator="greaterThan" sqref="B4"><formula1>{date}</formula1>'
+            "</dataValidation></dataValidations>",
+        ).replace('<dataValidations count="1">', '<dataValidations count="2">')
+
+    return _edit_package(build_sheet_source(path), edit)
+
+
+def test_dates_keep_their_day_between_date_systems(tmp_path: Path):
+    """19 June 2024 is 44000 in a 1904 workbook and 45462 in a 1900 one: the copy shows the same day."""
+    source = _open(_dated_source(tmp_path / "src" / "Mac.xlam", date="44000", early="100", date1904=True))
+    assert sc.book_of(source).date1904
+    target = _open(build_sheet_target(tmp_path / "work" / "Target.xlam", rates=False))
+    assert not sc.book_of(target).date1904
+    plan = ps.plan_export(source, target, [ps.ExportItem.of_macro("Pricing", "ShowRates")], suffix="_T")
+    assert plan.ok, plan.describe()
+    sheet = _sheet_part(plan.draft, "Data")
+    assert '<c r="B4" s="3"><v>45462</v></c>' in sheet
+    assert '<c r="D4" s="5"><v>45462.25</v></c>' in sheet  # a custom date-and-time format
+    assert '<c r="E4" s="3"><f>B4+1</f><v>45463</v></c>' in sheet  # the formula's last value too
+    assert '<c r="F4" s="3"><v>1562</v></c>' in sheet
+    assert '<c r="C4" s="4"><v>0.5</v></c>' in sheet  # a time of day is no date
+    assert '<c r="B2" s="2"><v>2.5</v></c>' in sheet  # nor is a number in another format
+    assert "<formula1>45462</formula1>" in sheet  # a date validation's limit
+    assert any("1904 date system" in w and "1900" in w for w in plan.warnings)
+
+
+def test_dates_into_a_1904_workbook(tmp_path: Path):
+    source = _open(_dated_source(tmp_path / "src" / "Win.xlam", date="45462", early="1000", date1904=False))
+    target = _open(_edit_package(build_sheet_target(tmp_path / "work" / "Mac.xlam", rates=False), _date1904))
+    plan = ps.plan_export(source, target, [ps.ExportItem.of_macro("Pricing", "ShowRates")], suffix="_T")
+    assert plan.ok, plan.describe()
+    sheet = _sheet_part(plan.draft, "Data")
+    assert '<c r="B4" s="3"><v>44000</v></c>' in sheet
+    # 1902 has no place on the 1904 system: left as it was, and said.
+    assert '<c r="F4" s="3"><v>1000</v></c>' in sheet
+    assert any("before 1904" in w for w in plan.warnings)
+    ps.apply_port(target, plan)
+    assert make_service().save_addin(target).kind == "success"
+
+
+def test_same_date_system_leaves_dates_alone(tmp_path: Path):
+    source = _open(_dated_source(tmp_path / "src" / "Mac.xlam", date="44000", early="100", date1904=True))
+    target = _open(_edit_package(build_sheet_target(tmp_path / "work" / "Mac.xlam", rates=False), _date1904))
+    plan = ps.plan_export(source, target, [ps.ExportItem.of_macro("Pricing", "ShowRates")], suffix="_T")
+    assert plan.ok, plan.describe()
+    sheet = _sheet_part(plan.draft, "Data")
+    assert '<c r="B4" s="3"><v>44000</v></c>' in sheet and "<formula1>44000</formula1>" in sheet
+    assert not any("date system" in w for w in plan.warnings)
+
+
+BY_PLACE = (
+    "Private Const RATES_PLACE As Long = 2\r\n\r\n"
+    "Public Sub WriteData()\r\n"
+    '    ThisWorkbook.Worksheets(1).Range("A1").Value = "x"\r\n'
+    '    ThisWorkbook.Sheets(2).Range("A1").Value = "y"\r\n'
+    "    ThisWorkbook.Worksheets(RATES_PLACE).Activate\r\n"
+    "    Debug.Print RATES_PLACE + 1\r\n"
+    "    Dim i As Long\r\n"
+    "    For i = 1 To ThisWorkbook.Worksheets.Count\r\n"
+    "        Debug.Print ThisWorkbook.Worksheets(i).Name\r\n"
+    "    Next\r\n"
+    "End Sub\r\n"
+)
+
+
+def test_a_sheet_picked_by_its_place_is_named(tmp_path: Path):
+    """Worksheets(1) is Data in the source; here the copies come after the target's sheets."""
+    made = build_sheet_source(tmp_path / "src" / "Source.xlam")
+    with ExcelFile(made) as host:
+        host.vba_project().add_module("ByPlace", BY_PLACE)
+        host.save()
+    source = _open(made)
+    target_path = build_sheet_target(tmp_path / "work" / "Target.xlam")
+    target = _open(target_path)
+    plan = ps.plan_export(source, target, [ps.ExportItem.of_macro("ByPlace", "WriteData")], suffix="_T")
+    assert plan.ok, plan.describe()
+    book = sc.book_of(plan.draft)
+    assert [s.name for s in book.sheets] == ["Sheet1", "Rates", "Data", "Rates (Source)"]
+    code = plan.draft.find_current("ByPlace").body
+    assert 'ThisWorkbook.Worksheets("Data").Range("A1").Value = "x"' in code
+    assert 'ThisWorkbook.Sheets("Rates (Source)").Range("A1").Value = "y"' in code
+    assert 'ThisWorkbook.Worksheets("Rates (Source)").Activate' in code
+    # The constant itself stays a number: it is used as one too.
+    assert "Private Const RATES_PLACE As Long = 2" in code and "Debug.Print RATES_PLACE + 1" in code
+    assert "ThisWorkbook.Worksheets(i).Name" in code  # worked out as it runs: said, not changed
+    warnings = " ".join(plan.warnings)
+    assert 'ThisWorkbook.Worksheets(1) now names its sheet, "Data"' in warnings
+    assert "worked out as it runs: if that is a number" in warnings and "own 2 sheet(s)" in warnings
+    assert "goes through ThisWorkbook.Worksheets as a whole" in warnings
+    ps.apply_port(target, plan)
+    assert make_service().save_addin(target).kind == "success"
+    assert 'ThisWorkbook.Worksheets("Data")' in _open(target_path).find_current("ByPlace").body
+
+
+def test_a_place_the_source_does_not_have_is_said(tmp_path: Path):
+    made = build_sheet_source(tmp_path / "src" / "Source.xlam")
+    with ExcelFile(made) as host:
+        host.vba_project().add_module("ByPlace", "Public Sub Nine()\r\n    ThisWorkbook.Worksheets(9).Activate\r\nEnd Sub\r\n")
+        host.save()
+    target = _open(build_sheet_target(tmp_path / "work" / "Target.xlam"))
+    plan = ps.plan_export(_open(made), target, [ps.ExportItem.of_macro("ByPlace", "Nine")], suffix="_T")
+    assert plan.ok, plan.describe()
+    assert "ThisWorkbook.Worksheets(9).Activate" in plan.draft.find_current("ByPlace").body
+    assert any("Worksheets(9), which Source.xlam does not have" in w for w in plan.warnings)

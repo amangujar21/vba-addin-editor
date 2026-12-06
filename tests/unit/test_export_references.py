@@ -189,3 +189,39 @@ def test_undo_and_recovery_keep_added_references(tmp_path: Path, source):
     opened = RecoveryOpenService(recovery, sessions).open_recoverable(directory)
     assert opened.status == "clean" and opened.session is not None
     assert opened.session.draft.added_references == draft.added_references
+
+
+POWERPOINT = "{91493440-5A91-11CF-8700-00AA0060263B}"
+POWERPOINT_REF = ("PowerPoint", POWERPOINT, 2, 12, "C:\\Program Files\\Microsoft Office\\root\\Office16\\MSPPT.OLB",
+                  "Microsoft PowerPoint 16.0 Object Library")
+DECK_CODE = (
+    "Public Sub MakeDeck()\r\n"
+    "    Dim ppt As PowerPoint.Application\r\n"
+    "    Set ppt = New PowerPoint.Application\r\n"
+    "    ppt.Presentations.Add\r\n"
+    "End Sub\r\n"
+)
+
+
+def test_another_hosts_library_comes_along(tmp_path: Path):
+    """An Excel add-in that drives PowerPoint early bound needs the PowerPoint library in the copy too."""
+    source = _open(_addin(tmp_path / "src" / "Decks.xlam", {"DeckTools": DECK_CODE}, [POWERPOINT_REF]))
+    target_path = _addin(tmp_path / "work" / "Target.xlam", {"Main": "Sub A()\r\nEnd Sub\r\n"})
+    target = _open(target_path)
+    assert POWERPOINT not in _libids(target_path)
+    plan = ps.plan_export(source, target, [ps.ExportItem.of_macro("DeckTools", "MakeDeck")], suffix="_T")
+    assert plan.ok, plan.describe()
+    assert [r.guid for r in plan.draft.added_references] == [POWERPOINT]
+    assert any("Microsoft PowerPoint 16.0 Object Library" in s for s in plan.summary)
+    ps.apply_port(target, plan)
+    assert make_service().save_addin(target).kind == "success"
+    assert _libids(target_path)[POWERPOINT] == _libids(source.baseline.path)[POWERPOINT]
+
+
+def test_the_target_hosts_own_library_is_not_added(tmp_path: Path):
+    """Into PowerPoint: the PowerPoint library the Excel source declares is the target's own."""
+    source = _open(_addin(tmp_path / "src" / "Decks.xlam", {"DeckTools": DECK_CODE}, [POWERPOINT_REF]))
+    target = _open(_addin(tmp_path / "work" / "Target.pptm", {"Main": "Sub A()\r\nEnd Sub\r\n"}))
+    plan = ps.plan_export(source, target, [ps.ExportItem.of_macro("DeckTools", "MakeDeck")], suffix="_T")
+    assert plan.ok, plan.describe()
+    assert plan.draft.added_references == []
