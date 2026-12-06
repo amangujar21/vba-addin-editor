@@ -9,6 +9,7 @@ from __future__ import annotations
 import zipfile
 from pathlib import Path
 
+from helpers import make_service
 from pyopenvba import ExcelFile, VBAModuleKind
 
 from vba_addin_editor.services import port_service as ps
@@ -41,6 +42,13 @@ def _export(source, target, *items: ps.ExportItem) -> ps.PortPlan:
     plan = ps.plan_export(source, target, list(items), suffix="_T", check_references=False)
     assert plan.ok, plan.describe()
     return plan
+
+
+def _saved(target, plan: ps.PortPlan):
+    """``plan`` applied to ``target``, saved, and the file opened again."""
+    ps.apply_port(target, plan)
+    assert make_service().save_addin(target).kind == "success"
+    return DocumentService().open(target.baseline.path)
 
 
 def _body(draft, name: str) -> str:
@@ -204,7 +212,8 @@ End Sub
 def test_a_target_onload_named_like_a_source_callback_gets_its_own_name(tmp_path: Path):
     """Excel finds ribbon callbacks by name in every open workbook: with the source opened
     first, the target ribbon's onLoad="OnRibbonLoad" runs the source's, and the hooks that set
-    the copied ribbon variables never run. Exporting gives the target's onLoad its own name."""
+    the copied ribbon variables never run. Exporting gives the target's ribbon an onLoad of its
+    own name, which calls the old one."""
     source = _open(tmp_path / "Source.xlam", {"Rib": ON_LOAD_CODE.format("Edge")}, ribbon=ON_LOAD.format("Edge"))
     target = _open(tmp_path / "Target.xlam", {"Rib": ON_LOAD_CODE.format("Mine")}, ribbon=ON_LOAD.format("Mine"))
     tab = next(c for c in ps.portable_controls(source) if c.element == "tab")
@@ -213,8 +222,8 @@ def test_a_target_onload_named_like_a_source_callback_gets_its_own_name(tmp_path
     ribbon = plan.draft.xml_part_by_path(PART).text
     assert 'onLoad="OnRibbonLoad_T"' in ribbon
     own = _body(plan.draft, "Rib")
-    assert "Public Sub OnRibbonLoad_T(ribbon As IRibbonUI)\n    Set gRibbon = ribbon\n    RibbonLoaded" in own
-    assert "OnRibbonLoad(" not in own
+    assert "Public Sub OnRibbonLoad(ribbon As IRibbonUI)\n    Set gRibbon = ribbon\n    RibbonLoaded" in own
+    assert "Public Sub OnRibbonLoad_T(ribbon As IRibbonUI)\n    OnRibbonLoad ribbon\nEnd Sub" in own
     assert rs.new_issues(plan.draft) == []
 
 
@@ -242,3 +251,149 @@ def test_a_second_copy_of_a_tab_gets_a_label_of_its_own(tmp_path: Path):
         ribbon = target.xml_part_by_path(PART).text
         labels = [rs.unescape(e.attr("label") or "") for e in rs.element_tree(ribbon) if e.name == "tab"]
     assert labels == ["Dyn (Target)", "Dyn (Target 2)", "Dyn (Target 3)"]
+
+
+def test_a_renamed_target_onload_keeps_its_callers_compiling(tmp_path: Path):
+    """Other target code calls the onLoad by name: the ribbon gets a new onLoad that calls the
+    old one, so TgtRibbon.OnRibbonLoad and plain OnRibbonLoad still exist."""
+    source = _open(tmp_path / "Source.xlam", {"Rib": ON_LOAD_CODE.format("Edge")}, ribbon=ON_LOAD.format("Edge"))
+    target = _open(
+        tmp_path / "Target.xlam",
+        {
+            "TgtRibbon": ON_LOAD_CODE.format("Mine"),
+            "Again": (
+                "Public Sub Reload(r As IRibbonUI)\n"
+                "    TgtRibbon.OnRibbonLoad r\n"
+                "    OnRibbonLoad r\n"
+                "    Application.Run \"OnRibbonLoad\", r\n"
+                "End Sub\n"
+            ),
+        },
+        ribbon=ON_LOAD.format("Mine"),
+    )
+    tab = next(c for c in ps.portable_controls(source) if c.element == "tab")
+    plan = _export(source, target, ps.ExportItem.of_control(tab, ps.port_targets(target, tab)[0]))
+    own = _body(plan.draft, "TgtRibbon")
+    assert "Public Sub OnRibbonLoad(ribbon As IRibbonUI)\n    Set gRibbon = ribbon\n    RibbonLoaded" in own
+    assert "Public Sub OnRibbonLoad_T(ribbon As IRibbonUI)\n    OnRibbonLoad ribbon\nEnd Sub" in own
+    assert _body(plan.draft, "Again") == _body(target, "Again")  # untouched, and still compiles
+    assert 'onLoad="OnRibbonLoad_T"' in plan.draft.xml_part_by_path(PART).text
+    assert rs.new_issues(plan.draft) == []
+    reopened = _saved(target, plan)
+    assert "Public Sub OnRibbonLoad_T(ribbon As IRibbonUI)" in _body(reopened, "TgtRibbon")
+    assert "TgtRibbon.OnRibbonLoad r" in _body(reopened, "Again")
+
+
+RATE_CONST = "Option Explicit\n\nPublic Const BaseRate As Double = {0}\n"
+PRICE = "Option Explicit\n\nPublic Function Quote() As Double\n    Quote = BaseRate\nEnd Function\n"
+
+
+def test_identical_code_is_not_reused_when_what_it_uses_differs(tmp_path: Path):
+    """CPrice.Quote and QuoteNow read BaseRate, word for word the same in both add-ins, but
+    BaseRate is 5 in the source and 9 here: reusing the target's copies would make the
+    exported macro return 9. They are copied and read the copied BaseRate_T."""
+    source = _open(
+        tmp_path / "Source.xlam",
+        {
+            "Rates": RATE_CONST.format(5),
+            "Util": "Public Function QuoteNow() As Double\n    QuoteNow = BaseRate\nEnd Function\n",
+            "Report": (
+                "Public Function SelfTest() As Double\n"
+                "    Dim p As New CPrice\n"
+                "    SelfTest = p.Quote + QuoteNow()\n"
+                "End Function\n"
+            ),
+        },
+        {"CPrice": PRICE},
+    )
+    target = _open(
+        tmp_path / "Target.xlam",
+        {
+            "Rates": RATE_CONST.format(9),
+            "Util": "Public Function QuoteNow() As Double\n    QuoteNow = BaseRate\nEnd Function\n",
+        },
+        {"CPrice": PRICE},
+    )
+    plan = _export(source, target, ps.ExportItem.of_macro("Report", "SelfTest"))
+    renames = {(what, old): new for what, old, new in plan.renames}
+    assert renames[("constant", "BaseRate")] == "BaseRate_T"
+    copied = {m.current_name: m.body for m in plan.draft.modules if m.id in plan.new_module_ids}
+    price = renames[("module", "CPrice")]
+    assert "Quote = BaseRate_T" in copied[price]
+    assert "QuoteNow_T = BaseRate_T" in "\n".join(copied.values())
+    report = copied["Report"]
+    assert f"Dim p As New {price}" in report and "QuoteNow_T()" in report
+    assert not any("Reuses identical" in s for s in plan.summary), plan.summary
+    reopened = _saved(target, plan)
+    assert "Quote = BaseRate_T" in _body(reopened, price)
+
+
+def test_identical_code_using_identical_code_is_still_reused(tmp_path: Path):
+    source = _open(
+        tmp_path / "Source.xlam",
+        {
+            "Rates": RATE_CONST.format(5),
+            "Util": "Public Function QuoteNow() As Double\n    QuoteNow = BaseRate\nEnd Function\n",
+            "Report": (
+                "Public Function SelfTest() As Double\n"
+                "    Dim p As New CPrice\n"
+                "    SelfTest = p.Quote + QuoteNow()\n"
+                "End Function\n"
+            ),
+        },
+        {"CPrice": PRICE},
+    )
+    target = _open(
+        tmp_path / "Target.xlam",
+        {
+            "Mine": RATE_CONST.format(5),
+            "Util": "Public Function QuoteNow() As Double\n    QuoteNow = BaseRate\nEnd Function\n",
+        },
+        {"CPrice": PRICE},
+    )
+    plan = _export(source, target, ps.ExportItem.of_macro("Report", "SelfTest"))
+    copied = "\n".join(m.body for m in plan.draft.modules if m.id in plan.new_module_ids)
+    assert "BaseRate" not in copied and "Function QuoteNow" not in copied
+    assert "Dim p As New CPrice" in copied and "p.Quote + QuoteNow()" in copied
+
+
+FRAGMENT_CODE = "\n".join([
+    "Option Explicit",
+    "",
+    'Private Const PICK2 As String = "OnMenuPick2"',
+    "",
+    "Public Sub GetMenuContent(control As IRibbonControl, ByRef content)",
+    f'    content = "<menu xmlns=""{NS}"">" & _',
+    '        "<button id=""dynPick"" label=""Pick"" onAction=""" & "OnMenuPick" & """/>" & _',
+    '        "<button id=""dynPick2"" label=""Pick 2"" onAction=""" & PICK2 & """/>" & _',
+    '        "<button id=""dynPick3"" label=""Pick 3"" onAction=" & Chr$(34) & "OnMenuPick3" & Chr(34) & "/>" & _',
+    '        "</menu>"',
+    "End Sub",
+    "",
+    "Public Sub OnMenuPick(control As IRibbonControl)",
+    "End Sub",
+    "",
+    "Public Sub OnMenuPick2(control As IRibbonControl)",
+    "End Sub",
+    "",
+    "Public Sub OnMenuPick3(control As IRibbonControl)",
+    "End Sub",
+    "",
+])
+
+
+def test_a_callback_name_joined_into_built_xml_follows_its_rename(tmp_path: Path):
+    """The callback name is a string of its own joined into the XML (or a constant, or put
+    between Chr(34)s), but the menu still runs it: it is renamed with its procedure."""
+    source = _open(tmp_path / "Source.xlam", {"Rib": FRAGMENT_CODE}, ribbon=DYNAMIC)
+    target = _open(tmp_path / "Target.xlam", {"Mine": "Public Sub X()\nEnd Sub\n"})
+    tab = next(c for c in ps.portable_controls(source) if c.element == "tab")
+    plan = _export(source, target, ps.ExportItem.of_control(tab, ps.port_targets(target, tab)[0]))
+    body = _body(plan.draft, "Rib")
+    for n in ("", "2", "3"):
+        assert f"Public Sub OnMenuPick{n}_T(control As IRibbonControl)" in body
+    assert 'onAction=""" & "OnMenuPick_T" & """/>"' in body
+    assert 'Private Const PICK2 As String = "OnMenuPick2_T"' in body
+    assert 'onAction=" & Chr$(34) & "OnMenuPick3_T" & Chr(34)' in body
+    assert not any("old name of a renamed macro" in w for w in plan.warnings), plan.warnings
+    assert 'onAction=""" & "OnMenuPick_T" & """/>"' in _body(_saved(target, plan), "Rib")

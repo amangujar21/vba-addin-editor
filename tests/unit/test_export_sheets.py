@@ -390,6 +390,35 @@ def test_a_sheet_picked_by_its_place_is_named(tmp_path: Path):
     assert 'ThisWorkbook.Worksheets("Data")' in _open(target_path).find_current("ByPlace").body
 
 
+def test_a_place_worked_out_by_a_constant_expression(tmp_path: Path):
+    """RATE_INDEX = 1 + 1 is sheet 2 (Rates), not sheet 1: the whole expression counts."""
+    made = build_sheet_source(tmp_path / "src" / "Source.xlam")
+    code = (
+        "Private Const RATE_INDEX As Long = 1 + 1\r\n"
+        "Private Const FIRST As Long = (RATE_INDEX * 3 - 2) \\ 4\r\n"
+        "Private Const ODD As Long = 1 + Rnd\r\n\r\n"
+        "Public Sub WriteRates()\r\n"
+        '    ThisWorkbook.Worksheets(RATE_INDEX).Range("A1").Value = "x"\r\n'
+        '    ThisWorkbook.Worksheets(FIRST).Range("A1").Value = "y"\r\n'
+        '    ThisWorkbook.Worksheets(ODD).Range("A1").Value = "z"\r\n'
+        "End Sub\r\n"
+    )
+    with ExcelFile(made) as host:
+        host.vba_project().add_module("ByPlace", code)
+        host.save()
+    target = _open(build_sheet_target(tmp_path / "work" / "Target.xlam"))
+    plan = ps.plan_export(_open(made), target, [ps.ExportItem.of_macro("ByPlace", "WriteRates")], suffix="_T")
+    assert plan.ok, plan.describe()
+    body = plan.draft.find_current("ByPlace").body
+    assert 'ThisWorkbook.Worksheets("Rates (Source)").Range("A1").Value = "x"' in body
+    assert 'ThisWorkbook.Worksheets("Data").Range("A1").Value = "y"' in body
+    assert 'ThisWorkbook.Worksheets(ODD).Range("A1").Value = "z"' in body
+    assert "worked out as it runs: if that is a number" in " ".join(plan.warnings)
+    ps.apply_port(target, plan)
+    assert make_service().save_addin(target).kind == "success"
+    assert 'Worksheets("Rates (Source)")' in _open(target.baseline.path).find_current("ByPlace").body
+
+
 def test_a_place_the_source_does_not_have_is_said(tmp_path: Path):
     made = build_sheet_source(tmp_path / "src" / "Source.xlam")
     with ExcelFile(made) as host:

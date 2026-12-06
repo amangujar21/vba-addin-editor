@@ -91,6 +91,8 @@ _MACRO_RUNNERS = frozenset(
 _XML_CALLBACK_RE = re.compile(
     r"""(?<![\w:])(?P<attr>on[A-Z]\w*|get[A-Z]\w*|loadImage)\s*=\s*(?P<q>["'])(?P<value>[A-Za-z][\w.]*)(?P=q)"""
 )
+# The end of a string that the name of a callback is joined to: '<button onAction="' & name.
+_CALLBACK_ATTR_END_RE = re.compile(r"""(?<![\w:])(?:on[A-Z]\w*|get[A-Z]\w*|loadImage)\s*=\s*["']?$""")
 _MACRO_STRING_RE = re.compile(
     r"^(?:(?P<book>'[^']*'|[^'!\s\[\]]+)?!)?"
     r"(?:(?P<mod>[A-Za-z][A-Za-z0-9_]*)\.)?(?P<proc>[A-Za-z][A-Za-z0-9_]*)$"
@@ -1571,6 +1573,8 @@ class _Porter:
         self.missing_ids: set[str] = set()
         self.new_modules: dict[str, ModuleDraft] = {}
         self.new_tab_id = ""
+        # Source code vs target code already compared by _same_item / _same_class.
+        self._same_cache: dict[tuple[str, str, int, str, int], bool] = {}
         # Source auto macros (Auto_Open ...) this add-in's own one must call: (module, item, name).
         self.auto_chains: list[tuple[str, _Item, str]] = []
         # Text edits besides renames, per source module: (start, end, new text).
@@ -1863,12 +1867,7 @@ class _Porter:
             if key in self.whole or key in self.reused_classes:
                 return
             existing = self.tgt.modules.get(key)
-            if (
-                existing is not None
-                and existing.kind == "class"
-                and _normalized(existing.body) == _normalized(mod.body)
-                and not self._uses_state(mod, range(len(mod.toks)))
-            ):
+            if existing is not None and self._same_class(mod, existing):
                 self.reused_classes.add(key)
                 return
             self.whole.add(key)
@@ -1888,6 +1887,7 @@ class _Porter:
                 tok = mod.toks[k]
                 if tok.kind == "id":
                     self._sheet_check(mod, k)
+                    self._callback_constant(mod, k, add_item)
                     for ref in self.src.resolve(mod, k):
                         self._follow(ref, add_item, add_class)
                     self._state_ref(mod, k)
@@ -2023,6 +2023,7 @@ class _Porter:
             return
         collection = f"ThisWorkbook.{toks[k].text}"
         literal: tuple[_Module, _Tok] | None = None
+        place: int | None = None  # a sheet picked by number: which one
         called = k + 1 < len(toks) and _is_op(toks[k + 1], "(")
         if called and k + 3 < len(toks) and _is_op(toks[k + 3], ")"):
             arg = toks[k + 2]
@@ -2030,15 +2031,20 @@ class _Porter:
                 literal = (mod, arg)
             elif arg.kind == "id":
                 literal = self._const_literal(mod, k + 2)
+                if literal is None:
+                    # Const N = 1 + 1: worked out here, never read as its first number.
+                    place = self._const_integer(mod, k + 2)
         if literal is not None and literal[1].kind == "num":
+            number = re.fullmatch(r"(\d+)[%&^]?", literal[1].text)
+            place = int(number.group(1)) if number else -1
+        if place is not None:
             if word == "names":
                 return
-            number = re.fullmatch(r"(\d+)[%&^]?", literal[1].text)
             pool = book.sheets if word == "sheets" else [s for s in book.sheets if s.kind == "worksheet"]
-            sheet = pool[int(number.group(1)) - 1] if number and 0 < int(number.group(1)) <= len(pool) else None
+            sheet = pool[place - 1] if 0 < place <= len(pool) else None
             if sheet is None:
                 self.note(
-                    f"{mod.name} reads {collection}({literal[1].text}), which {self.src_file} does not have."
+                    f"{mod.name} reads {collection}({toks[k + 2].text}), which {self.src_file} does not have."
                 )
             elif self._want_sheet(sheet):
                 # The call's own token is rewritten (a constant may be used as a number elsewhere).
@@ -2245,14 +2251,16 @@ class _Porter:
     def _string_ref(self, mod: _Module, k: int, add_item) -> None:
         tok = mod.toks[k]
         value = tok.text
-        if not value:
-            return
+        if not value or (mod.name, tok.start) in self.macro_strings:
+            return  # empty, or already known to name a macro (a constant joined into ribbon XML)
         if value.casefold() in self.src_ids:
             self.id_strings.add((mod.name, tok.start))
             return
         if "<" in value and self._xml_callbacks(mod, tok, add_item):
             return
         match = _MACRO_STRING_RE.match(value)
+        if match is not None and self._after_callback_attr(mod, k) and self._macro_string(mod, tok, match, add_item):
+            return  # a callback name joined into built ribbon XML after onAction="
         book = match.group("book") if match else None
         runs = match is not None and (
             book is not None or bool(self._statement_words(mod, k) & _MACRO_RUNNERS)
@@ -2294,6 +2302,49 @@ class _Porter:
         if found:
             self.xml_strings[(mod.name, tok.start)] = found
         return bool(found)
+
+    @staticmethod
+    def _after_callback_attr(mod: _Module, k: int) -> bool:
+        """True when token ``k`` is joined (``&``) right after a string that ends in a ribbon
+        callback attribute (``<button onAction="``), with any ``Chr(34)`` or quote strings
+        between: what ``k`` holds is the name of the callback that XML runs."""
+        toks = mod.toks
+        j = k - 1
+        while j > 0 and _is_op(toks[j], "&"):
+            j -= 1
+            tok = toks[j]
+            if tok.kind == "str":
+                if _CALLBACK_ATTR_END_RE.search(tok.text):
+                    return True
+                if tok.text not in ('"', "'"):
+                    return False
+                j -= 1
+                continue
+            # Chr(34) / Chr$(34) / ChrW(39)
+            if not (_is_op(tok, ")") and j >= 3 and _is_op(toks[j - 2], "(")):
+                return False
+            number, name = toks[j - 1], toks[j - 3]
+            if _is_op(name, "$") and j >= 4:
+                name = toks[j - 4]
+                j -= 1
+            if number.kind != "num" or number.text not in ("34", "39") or _word(name) not in ("chr", "chrw"):
+                return False
+            j -= 4
+        return False
+
+    def _callback_constant(self, mod: _Module, k: int, add_item) -> None:
+        """A constant joined into built ribbon XML after ``onAction="`` names the callback."""
+        if _word(mod.toks[k]) in ("chr", "chrw") or not self._after_callback_attr(mod, k):
+            return  # Chr(34): the quote before the name
+        literal = self._const_literal(mod, k)
+        match = _MACRO_STRING_RE.match(literal[1].text) if literal and literal[1].kind == "str" else None
+        if literal is not None and match is not None and self._macro_string(literal[0], literal[1], match, add_item):
+            self.loose_strings.discard((literal[0].name, literal[1].text))  # seen before this use
+            return
+        self.note(
+            f"{mod.name} builds ribbon XML whose callback name is worked out as it runs "
+            f"({mod.toks[k].text}): if it names a copied macro, give it the macro's new name."
+        )
 
     def _macro_string(self, mod: _Module, tok: _Tok, match: re.Match, add_item) -> bool:
         """A string that runs a source macro by name; True when it was recognised."""
@@ -2350,14 +2401,100 @@ class _Porter:
                     return True
         return False
 
+    def _same_here(self, mod: _Module, span: range, tmod: _Module, tspan: range, alias: tuple[str, str] = ("", "")) -> bool:
+        """True when the source code at ``span`` of ``mod`` does the same in the target at
+        ``tspan`` of ``tmod``: the same tokens, and every procedure, constant, type or class
+        of the source they use is the same code in the target (followed through what that
+        uses in turn). ``Quote = BaseRate`` is not the same where BaseRate is another number.
+
+        ``alias`` (source name, target name, casefolded) is one name allowed to differ: an
+        earlier export's copy of the code under its new name.
+        """
+        if len(span) != len(tspan):
+            return False
+        for k, tk in zip(span, tspan):
+            s, t = mod.toks[k], tmod.toks[tk]
+            if s.kind != t.kind:
+                return False
+            if s.kind == "str":
+                if s.text != t.text:
+                    return False
+                value = s.text.casefold()
+                named = _MACRO_STRING_RE.match(s.text)
+                if (
+                    value in self.src_ids
+                    or _XML_CALLBACK_RE.search(s.text)
+                    or (named and named.group("proc").casefold() in self.src.public)
+                    or (named and any(it.kind == "proc" for it in mod.by_name.get(named.group("proc").casefold(), [])))
+                ):
+                    return False  # names a macro or control the export may rename
+                continue
+            if s.text.casefold() != t.text.casefold() and (s.text.casefold(), t.text.casefold()) != alias:
+                return False
+            if s.kind != "id" or s.text.casefold() == alias[0]:
+                continue
+            for ref in self.src.resolve(mod, k):
+                theirs = self.tgt.resolve(tmod, tk)
+                if ref.item is None:
+                    if ref.module.kind == "class":
+                        if not any(r.item is None and self._same_class(ref.module, r.module) for r in theirs):
+                            return False
+                    elif ref.module.kind != "standard" or not any(r.item is None and r.module.kind == "standard" for r in theirs):
+                        return False  # a sheet, a form, the workbook: not the target's
+                elif ref.module.kind == "standard":
+                    if not any(
+                        r.item is not None and r.module.kind == "standard" and self._same_item(ref.module, ref.item, r.module, r.item)
+                        for r in theirs
+                    ):
+                        return False
+                elif not (ref.module is mod and any(r.module is tmod and r.item is not None and r.item.index == ref.item.index for r in theirs)):
+                    return False  # a member of a sheet, form or the workbook, or not the same one here
+        return True
+
+    def _same_item(self, mod: _Module, item: _Item, tmod: _Module, titem: _Item) -> bool:
+        """Source ``item`` and target ``titem`` are the same code, using the same code (see ``_same_here``)."""
+        key = ("item", mod.name.casefold(), item.index, tmod.name.casefold(), titem.index)
+        known = self._same_cache.get(key)
+        if known is not None:
+            return known
+        self._same_cache[key] = True  # a cycle: as the same so far
+        same = (
+            item.kind == titem.kind
+            and set(item.names) == set(titem.names)
+            and _item_code(mod, item) == _item_code(tmod, titem)
+            and not self._stateful(mod, item)
+            and self._same_here(
+                mod, mod.token_range(item.code_start, item.end), tmod, tmod.token_range(titem.code_start, titem.end)
+            )
+        )
+        self._same_cache[key] = same
+        return same
+
+    def _same_class(self, mod: _Module, tmod: _Module) -> bool:
+        """Source class ``mod`` and target class ``tmod`` are the same code, using the same code."""
+        key = ("class", mod.name.casefold(), -1, tmod.name.casefold(), -1)
+        known = self._same_cache.get(key)
+        if known is not None:
+            return known
+        self._same_cache[key] = True
+        same = (
+            tmod.kind == "class"
+            and _normalized(tmod.body) == _normalized(mod.body)
+            and not self._uses_state(mod, range(len(mod.toks)))
+            and self._same_here(mod, range(len(mod.toks)), tmod, range(len(tmod.toks)))
+        )
+        self._same_cache[key] = same
+        return same
+
     def _reusable(self, mod: _Module, item: _Item) -> str | None:
-        """Target module holding an identical public copy of ``item``, if any."""
+        """Target module holding an identical public copy of ``item``, if any: the same code,
+        using the same code (``_same_here``)."""
         if item.kind == "option" or not item.names or not all(n.public for n in item.names.values()):
             return None
         code = _item_code(mod, item)
         key = next(iter(item.names))
         for tmod, titem in self.tgt.public.get(key, []):
-            if set(titem.names) == set(item.names) and _item_code(tmod, titem) == code:
+            if self._same_item(mod, item, tmod, titem):
                 return tmod.name
         if len(item.names) != 1:
             return None
@@ -2373,7 +2510,13 @@ class _Porter:
                 renamed = re.sub(
                     rf"(?<![\w]){re.escape(other)}(?![\w])", name, _item_code(tmod, titem), flags=re.IGNORECASE
                 )
-                if _normalized(renamed) == code:
+                if _normalized(renamed) == code and self._same_here(
+                    mod,
+                    mod.token_range(item.code_start, item.end),
+                    tmod,
+                    tmod.token_range(titem.code_start, titem.end),
+                    alias=(key, tkey),
+                ):
                     self.symbol_names[(mod.name.casefold(), key)] = other
                     return tmod.name
         return None
@@ -2397,8 +2540,8 @@ class _Porter:
             return
         self.state_refs[(owner.name, tok.start)] = (role, tok.text)
 
-    def _const_literal(self, mod: _Module, k: int) -> tuple[_Module, _Tok] | None:
-        """The string (or number) a constant used at token ``k`` is set to."""
+    def _const_value(self, mod: _Module, k: int) -> tuple[_Module, list[_Tok]] | None:
+        """The tokens of the expression a constant used at token ``k`` is set to."""
         for ref in self.src.resolve(mod, k):
             item = ref.item
             if item is None or item.names[ref.name].what != "const":
@@ -2408,10 +2551,53 @@ class _Porter:
                 if t.kind == "id" and t.text.casefold() == ref.name:
                     rest = toks[j + 1 :]
                     eq = next((i for i, x in enumerate(rest) if _is_op(x, "=")), None)
-                    if eq is not None and eq + 1 < len(rest) and rest[eq + 1].kind in ("str", "num"):
-                        return ref.module, rest[eq + 1]
-                    return None
+                    if eq is None:
+                        return None
+                    value: list[_Tok] = []
+                    depth = 0
+                    for x in rest[eq + 1 :]:
+                        if x.kind == "nl" or _is_op(x, ":") or (depth == 0 and _is_op(x, ",")):
+                            break
+                        depth += _is_op(x, "(") - _is_op(x, ")")
+                        value.append(x)
+                    return ref.module, value
         return None
+
+    def _const_literal(self, mod: _Module, k: int) -> tuple[_Module, _Tok] | None:
+        """The string (or number) a constant used at token ``k`` is set to, when it is
+        set to that literal alone (``Const N = 1 + 1`` is not the literal 1)."""
+        found = self._const_value(mod, k)
+        if found is None:
+            return None
+        owner, value = found
+        if len(value) == 1 and value[0].kind in ("str", "num"):
+            return owner, value[0]
+        return None
+
+    def _const_integer(self, mod: _Module, k: int, depth: int = 0) -> int | None:
+        """The whole number a constant used at token ``k`` works out to, when its value is
+        integer arithmetic (``+ - * \\``, brackets) on numbers and such constants."""
+        found = self._const_value(mod, k) if depth < 8 else None
+        if found is None:
+            return None
+        owner, value = found
+        pieces: list[int | str] = []
+        for x in value:
+            if x.kind == "num":
+                number = re.fullmatch(r"(\d+)[%&^]?", x.text)
+                if number is None:
+                    return None
+                pieces.append(int(number.group(1)))
+            elif x.kind == "op" and x.text in ("+", "-", "*", "\\", "(", ")"):
+                pieces.append(x.text)
+            elif x.kind == "id":
+                inner = self._const_integer(owner, bisect.bisect_left(owner.starts, x.start), depth + 1)
+                if inner is None:
+                    return None
+                pieces.append(inner)
+            else:
+                return None
+        return _integer_arithmetic(pieces)
 
     def _decide_state_names(self) -> None:
         stem = Path(self.tgt_file).stem
@@ -3230,16 +3416,17 @@ class _Porter:
         if location.name.casefold() in self._source_callbacks():
             # Excel finds a ribbon callback by name in every open workbook: with the source
             # loaded first, this ribbon's onLoad would run the source's procedure of that name,
-            # and the copied code's ribbon start-up would never run.
+            # and the copied code's ribbon start-up would never run. The ribbon gets an onLoad
+            # of its own name that calls the old one; the old one keeps its name, so the code
+            # that calls it (TgtRibbon.OnRibbonLoad r, Application.Run "OnRibbonLoad") still does.
             new = namer.fresh(location.name, force=True)
-            renamed = _model(module)
-            edits = [
-                (t.start, t.end)
-                for t in renamed.toks
-                if t.kind == "id" and t.text.casefold() == location.name.casefold()
-            ]
-            for start, end in sorted(edits, reverse=True):
-                module.body = module.body[:start] + new + module.body[end:]
+            module.body = module.body.rstrip("\n") + (
+                f"\n\n' The ribbon's onLoad: {self.src_file} also has a ribbon callback named "
+                f"{location.name},\n' and Office could run that one instead.\n"
+                f"Public Sub {new}({_parameter_text(item.signature)})\n"
+                f"    {location.name} {first}\n"
+                "End Sub\n"
+            )
             for ribbon in rs.ribbon_parts(draft):
                 top = rs.root_element(ribbon.text or "") if ribbon.editable else None
                 if top is None or ribbon.text is None:
@@ -3250,8 +3437,8 @@ class _Porter:
                 ribbon.text = ribbon.text[: top.start] + tag + ribbon.text[top.open_end :]
             self.plan.renames.append(("ribbon onLoad", location.name, new))
             self.plan.summary.append(
-                f"{location.name} is now {new}: {self.src_file} has a ribbon callback of that name, and "
-                "with both loaded Office could run that one instead"
+                f'onLoad="{new}" on the ribbon, which calls {location.name}: {self.src_file} has a ribbon '
+                "callback of that name, and with both loaded Office could run that one instead"
             )
 
     def _source_callbacks(self) -> set[str]:
@@ -3518,6 +3705,61 @@ class _Porter:
             added.append(library.display())
         if added:
             self.plan.summary.append(f"Library references: {', '.join(added)}")
+
+
+def _integer_arithmetic(pieces: list[int | str]) -> int | None:
+    """The value of whole numbers joined by ``+ - * \\`` and brackets, with VBA's
+    precedence (negation, then ``*``, then ``\\``, then ``+ -``); None when it is not that."""
+    at = 0
+
+    def peek() -> int | str | None:
+        return pieces[at] if at < len(pieces) else None
+
+    def unary() -> int | None:
+        nonlocal at
+        tok = peek()
+        if tok in ("-", "+"):
+            at += 1
+            value = unary()
+            return None if value is None else (-value if tok == "-" else value)
+        if isinstance(tok, int):
+            at += 1
+            return tok
+        if tok == "(":
+            at += 1
+            value = binary(0)
+            if value is None or peek() != ")":
+                return None
+            at += 1
+            return value
+        return None
+
+    levels = (("+", "-"), ("\\",), ("*",))
+
+    def binary(level: int) -> int | None:
+        nonlocal at
+        operand = (lambda: binary(level + 1)) if level + 1 < len(levels) else unary
+        value = operand()
+        while value is not None and peek() in levels[level]:
+            op = peek()
+            at += 1
+            right = operand()
+            if right is None:
+                return None
+            if op == "+":
+                value += right
+            elif op == "-":
+                value -= right
+            elif op == "*":
+                value *= right
+            elif right == 0:
+                return None
+            else:
+                value = abs(value) // abs(right) * (1 if (value < 0) == (right < 0) else -1)
+        return value
+
+    result = binary(0) if pieces else None
+    return result if at == len(pieces) else None
 
 
 def _declare_without_alias(toks: list[_Tok], k: int) -> _Tok | None:

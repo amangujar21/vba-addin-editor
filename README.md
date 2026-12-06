@@ -338,7 +338,9 @@ For files with ribbon XML (`customUI/customUI.xml` or `customUI14.xml`):
   reference follows the renames: calls, `Module.Proc`, control ids in strings
   (`InvalidateControl "btnX"`), and `"'Other.xlam'!Proc"` strings, which then
   name this file. Code this file already has, character for character, is
-  reused rather than copied again. If the code keeps the ribbon in an
+  reused rather than copied again, but only when everything it uses (the
+  constants, procedures and classes it calls) is the same here too, and it
+  keeps no state of its own. If the code keeps the ribbon in an
   `IRibbonUI` variable that no copied `onLoad` sets, a small `RibbonLoaded…`
   Sub that sets it is added and called from this ribbon's `onLoad` (or
   becomes the `onLoad`). Attributes
