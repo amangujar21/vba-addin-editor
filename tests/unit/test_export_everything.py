@@ -542,3 +542,123 @@ def test_everything_between_powerpoint_add_ins(tmp_path: Path, suffix: str):
     assert rs.new_issues(reopened) == []
     assert "Public Sub RunReport_D(control As IRibbonControl)" in _body(reopened, "RibbonCode")
     assert '<tab id="tabSrc" label="Source (Deck)">' in reopened.xml_part_by_path(PART).text
+
+
+# -- strings that only look like ribbon XML -------------------------------------------------------
+
+JOBS = """Option Explicit
+
+Public Function CountInvoiceJobs(ByVal externalDoc As Object) As Long
+    CountInvoiceJobs = externalDoc.SelectNodes({query}).Length
+End Function
+"""
+INVOICE = """
+Public Sub ProcessInvoice({params})
+End Sub
+"""
+REPORTED_QUERY = "\"//job[@onAction='ProcessInvoice']\""
+JOB_XML = '<batch><job onAction="ProcessInvoice"/></batch>'
+
+
+def _query_line(body: str) -> str:
+    return next(line.strip() for line in body.splitlines() if "SelectNodes(" in line)
+
+
+def _matches(query_line: str, xml: str) -> int:
+    """How many elements of ``xml`` the query in ``query_line`` (its strings joined) selects."""
+    import xml.etree.ElementTree as ET
+
+    query = "".join(t.text for t in ps._lex(query_line.replace("Chr(39)", "\"'\"")) if t.kind == "str")
+    assert query.startswith("//"), query
+    return len(ET.fromstring(xml).findall("." + query))
+
+
+@pytest.mark.parametrize("suffix", [".xlam", ".ppam"])
+def test_everything_keeps_an_xpath_query_naming_a_macro(tmp_path: Path, suffix: str):
+    """v0.15.4 read the query's [@onAction='ProcessInvoice'] as a ribbon callback attribute and
+    renamed it with the macro: the copy then matched no job. Only the macro gets the new name."""
+    code = JOBS.format(query=REPORTED_QUERY) + INVOICE.format(params="")
+    powerpoint = suffix == ".ppam"
+    source = _open(_addin(tmp_path / "src" / f"Source{suffix}", {"Jobs": code}, powerpoint=powerpoint))
+    target = _open(_addin(tmp_path / "work" / f"Target{suffix}", {"Mine": "Public Sub X()\nEnd Sub\n"}, powerpoint=powerpoint))
+    assert _matches(_query_line(code), JOB_XML) == 1
+    plan = ps.plan_everything(source, target, suffix="_T", check_references=False)
+    body = _body(_apply_save_reopen(target, plan), "Jobs")
+    assert "Public Sub ProcessInvoice_T()" in body
+    assert "Sub ProcessInvoice()" not in body
+    assert _query_line(body) == f"CountInvoiceJobs_T = externalDoc.SelectNodes({REPORTED_QUERY}).Length"
+    assert _matches(_query_line(body), JOB_XML) == 1
+    assert not any("ProcessInvoice" in w for w in plan.warnings), plan.warnings
+
+
+@pytest.mark.parametrize(
+    ("query", "xml"),
+    [
+        # No "@": the attribute guard does not apply, how the string is used decides.
+        ("\"//job[onAction='ProcessInvoice']\"", "<batch><job><onAction>ProcessInvoice</onAction></job></batch>"),
+        ("\"//job[onAction='\" & \"ProcessInvoice\" & \"']\"", "<batch><job><onAction>ProcessInvoice</onAction></job></batch>"),
+        ("\"//job[@onAction='\" & \"ProcessInvoice\" & \"']\"", JOB_XML),
+        ("\"//job[@onAction=\" & Chr(39) & \"ProcessInvoice\" & Chr(39) & \"]\"", JOB_XML),
+    ],
+)
+def test_a_query_not_joined_into_markup_is_never_renamed(tmp_path: Path, query: str, xml: str):
+    code = JOBS.format(query=query) + INVOICE.format(params="")
+    source = _open(_addin(tmp_path / "src" / "Source.xlam", {"Jobs": code}))
+    target = _open(_addin(tmp_path / "work" / "Target.xlam", {"Mine": "Public Sub X()\nEnd Sub\n"}))
+    assert _matches(_query_line(code), xml) == 1
+    plan = ps.plan_everything(source, target, suffix="_T", check_references=False)
+    assert plan.ok, plan.describe()
+    body = _body(plan.draft, "Jobs")
+    assert "Public Sub ProcessInvoice_T()" in body
+    assert _query_line(body) == f"CountInvoiceJobs_T = externalDoc.SelectNodes({query}).Length"
+    assert _matches(_query_line(body), xml) == 1
+
+
+MIXED_RIBBON = f"""<customUI xmlns="{NS}">
+  <ribbon><tabs><tab id="tabJobs" label="Jobs"><group id="grpJobs" label="Jobs">
+    <dynamicMenu id="dynJobs" label="Jobs" getContent="GetJobsMenu"/>
+  </group></tab></tabs></ribbon>
+</customUI>
+"""
+MENU_STYLES = {
+    # The attribute is a string by itself, joined between the tags.
+    "joined": '''
+Public Sub GetJobsMenu(control As IRibbonControl, ByRef content)
+    content = "<menu xmlns=""{ns}"">" & _
+        "<button id=""jobPick"" label=""Process""" & " onAction=""ProcessInvoice""" & "/></menu>"
+End Sub
+'''.replace("{ns}", NS),
+    # Appended to a variable that holds the markup.
+    "appended": '''
+Public Sub GetJobsMenu(control As IRibbonControl, ByRef content)
+    Dim xml As String
+    xml = "<menu xmlns=""{ns}"">"
+    xml = xml & "<button id=""jobPick"" label=""Process"""
+    xml = xml & " onAction=""ProcessInvoice"""
+    content = xml & "/></menu>"
+End Sub
+'''.replace("{ns}", NS),
+}
+
+
+@pytest.mark.parametrize("style", sorted(MENU_STYLES))
+@pytest.mark.parametrize("suffix", [".xlam", ".ppam"])
+def test_a_query_and_a_menu_in_one_module_each_keep_doing_what_they_did(tmp_path: Path, suffix: str, style: str):
+    """The module reads external XML and builds ribbon XML: the query keeps ProcessInvoice,
+    the menu's button runs the copied macro under its new name."""
+    code = JOBS.format(query=REPORTED_QUERY) + MENU_STYLES[style] + INVOICE.format(params="Optional ByVal control As Object")
+    powerpoint = suffix == ".ppam"
+    source = _open(_addin(tmp_path / "src" / f"Source{suffix}", {"Jobs": code}, ribbon=MIXED_RIBBON, powerpoint=powerpoint))
+    target = _open(_addin(tmp_path / "work" / f"Target{suffix}", {"Mine": "Public Sub X()\nEnd Sub\n"}, powerpoint=powerpoint))
+    plan = ps.plan_everything(source, target, suffix="_T", check_references=False)
+    reopened = _apply_save_reopen(target, plan)
+    body = _body(reopened, "Jobs")
+    assert "Public Sub ProcessInvoice_T(Optional ByVal control As Object)" in body
+    assert "Sub ProcessInvoice(" not in body
+    assert _query_line(body) == f"CountInvoiceJobs_T = externalDoc.SelectNodes({REPORTED_QUERY}).Length"
+    assert _matches(_query_line(body), JOB_XML) == 1
+    assert '" onAction=""ProcessInvoice_T"""' in body
+    assert 'onAction=""ProcessInvoice""' not in body
+    assert "Public Sub GetJobsMenu_T(control As IRibbonControl, ByRef content)" in body
+    assert 'getContent="GetJobsMenu_T"' in reopened.xml_part_by_path(PART).text
+    assert rs.new_issues(reopened) == []

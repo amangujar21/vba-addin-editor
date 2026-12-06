@@ -88,11 +88,14 @@ _MACRO_RUNNERS = frozenset(
     {"run", "ontime", "onkey", "onaction", "macrooptions", "onundo", "onrepeat"}
 )
 # A ribbon callback named in XML a procedure builds (dynamicMenu getContent): onAction="Proc".
+# Never after "@": //job[@onAction='Proc'] is an XPath query, not markup.
 _XML_CALLBACK_RE = re.compile(
-    r"""(?<![\w:])(?P<attr>on[A-Z]\w*|get[A-Z]\w*|loadImage)\s*=\s*(?P<q>["'])(?P<value>[A-Za-z][\w.]*)(?P=q)"""
+    r"""(?<![\w:@])(?P<attr>on[A-Z]\w*|get[A-Z]\w*|loadImage)\s*=\s*(?P<q>["'])(?P<value>[A-Za-z][\w.]*)(?P=q)"""
 )
 # The end of a string that the name of a callback is joined to: '<button onAction="' & name.
-_CALLBACK_ATTR_END_RE = re.compile(r"""(?<![\w:])(?:on[A-Z]\w*|get[A-Z]\w*|loadImage)\s*=\s*["']?$""")
+_CALLBACK_ATTR_END_RE = re.compile(r"""(?<![\w:@])(?:on[A-Z]\w*|get[A-Z]\w*|loadImage)\s*=\s*["']?$""")
+# An element tag in a string: the string is XML markup (what a getContent callback builds).
+_MARKUP_RE = re.compile(r"<[A-Za-z_/]")
 _MACRO_STRING_RE = re.compile(
     r"^(?:(?P<book>'[^']*'|[^'!\s\[\]]+)?!)?"
     r"(?:(?P<mod>[A-Za-z][A-Za-z0-9_]*)\.)?(?P<proc>[A-Za-z][A-Za-z0-9_]*)$"
@@ -1565,6 +1568,9 @@ class _Porter:
         self.xml_strings: dict[tuple[str, int], dict[str, tuple[_Module, str]]] = {}
         self.id_strings: set[tuple[str, int]] = set()
         self.loose_strings: set[tuple[str, str]] = set()
+        # (module, string, procedure key): a callback attribute in a string not seen joined into markup.
+        self.attr_strings: set[tuple[str, str, str]] = set()
+        self._markup_vars: dict[tuple[str, int], set[str]] = {}
         self.notes: list[str] = []
         # Filled while naming / writing.
         self.module_names: dict[str, str] = {}
@@ -2256,8 +2262,12 @@ class _Porter:
         if value.casefold() in self.src_ids:
             self.id_strings.add((mod.name, tok.start))
             return
-        if self._xml_callbacks(mod, tok, add_item):
-            return  # ribbon XML, or just an attribute of it (' onAction="Pick"'), naming a callback
+        if _MARKUP_RE.search(value) or self._joined_into_markup(mod, k):
+            if self._xml_callbacks(mod, tok, add_item):
+                return  # ribbon XML, or just an attribute of it (' onAction="Pick"'), naming a callback
+        else:
+            for _owner, proc_key, _items in self._xml_callback_targets(mod, value).values():
+                self.attr_strings.add((mod.name, value, proc_key))  # e.g. an XPath query: kept as is
         match = _MACRO_STRING_RE.match(value)
         if match is not None and self._after_callback_attr(mod, k) and self._macro_string(mod, tok, match, add_item):
             return  # a callback name joined into built ribbon XML after onAction="
@@ -2279,7 +2289,20 @@ class _Porter:
         """Ribbon XML in a string (what a getContent callback returns): its callbacks come
         along and get new names like every callback; True when it names one."""
         found: dict[str, tuple[_Module, str]] = {}
-        for match in _XML_CALLBACK_RE.finditer(tok.text):
+        for key, (owner, proc_key, items) in self._xml_callback_targets(mod, tok.text).items():
+            for item in items:
+                add_item(owner, item)
+            self.forced.add((owner.name.casefold(), proc_key))
+            found[key] = (owner, proc_key)
+        if found:
+            self.xml_strings[(mod.name, tok.start)] = found
+        return bool(found)
+
+    def _xml_callback_targets(self, mod: _Module, text: str) -> dict[str, tuple[_Module, str, list[_Item]]]:
+        """The source procedures that callback attributes in ``text`` name (onAction="Proc"),
+        by the attribute's value (casefolded)."""
+        found: dict[str, tuple[_Module, str, list[_Item]]] = {}
+        for match in _XML_CALLBACK_RE.finditer(text):
             value = match.group("value")
             mod_name, _dot, proc = value.rpartition(".")
             proc_key = proc.casefold()
@@ -2295,19 +2318,107 @@ class _Porter:
             items = [it for it in items if it.names[proc_key].what == "proc"]
             if owner is None or owner.kind != "standard" or not items:
                 continue
-            for item in items:
-                add_item(owner, item)
-            self.forced.add((owner.name.casefold(), proc_key))
-            found[value.casefold()] = (owner, proc_key)
-        if found:
-            self.xml_strings[(mod.name, tok.start)] = found
-        return bool(found)
+            found[value.casefold()] = (owner, proc_key, items)
+        return found
 
-    @staticmethod
-    def _after_callback_attr(mod: _Module, k: int) -> bool:
+    def _joined_into_markup(self, mod: _Module, k: int) -> bool:
+        """True when the string at token ``k`` becomes part of XML markup its procedure builds.
+
+        It is joined (``&``) with a string holding an element tag, or with (or assigned to) a
+        variable the procedure puts markup in: the VBA string ``' onAction="Pick"'`` between
+        ``"<button"`` and ``"/>"``, or appended with ``xml = xml & ...``. A string used any other way,
+        such as an XPath query passed to ``SelectNodes``, is not markup, whatever it says.
+        """
+        toks = mod.toks
+        lo = k
+        while lo > 0 and toks[lo - 1].kind != "nl" and not _is_op(toks[lo - 1], ":"):
+            lo -= 1
+        hi = k + 1
+        while hi < len(toks) and toks[hi].kind != "nl" and not _is_op(toks[hi], ":"):
+            hi += 1
+        # The operand list around k: up to the enclosing bracket, a "," or an "=".
+        a, depth = k, 0
+        while a > lo:
+            tok = toks[a - 1]
+            if _is_op(tok, ")"):
+                depth += 1
+            elif _is_op(tok, "("):
+                if depth == 0:
+                    break
+                depth -= 1
+            elif depth == 0 and (_is_op(tok, ",") or _is_op(tok, "=") or _is_op(tok, ":=")):
+                break
+            a -= 1
+        b, depth = k + 1, 0
+        while b < hi:
+            tok = toks[b]
+            if _is_op(tok, "("):
+                depth += 1
+            elif _is_op(tok, ")"):
+                if depth == 0:
+                    break
+                depth -= 1
+            elif depth == 0 and (_is_op(tok, ",") or _is_op(tok, "=")):
+                break
+            b += 1
+        # ``[Set|Let] target = <the operands>``
+        head = [t for t in toks[lo:a] if _word(t) not in ("let", "set")]
+        target = head[0].text.casefold() if len(head) == 2 and head[0].kind == "id" and _is_op(head[1], "=") else ""
+        joined = any(_is_op(toks[j], "&") for j in range(a, b))
+        if not joined and not target:
+            return False  # a string by itself: an argument, a comparison
+        if any(toks[j].kind == "str" and _MARKUP_RE.search(toks[j].text) for j in range(a, b)):
+            return True
+        names = {target} if target else set()
+        names |= {
+            toks[j].text.casefold()
+            for j in range(a, b)
+            if toks[j].kind == "id" and not (j + 1 < b and (_is_op(toks[j + 1], "(") or _is_op(toks[j + 1], "$")))
+        }
+        return bool(names & self._markup_variables(mod, toks[k].start))
+
+    def _markup_variables(self, mod: _Module, pos: int) -> set[str]:
+        """Names (casefolded) the procedure at ``pos`` assigns XML markup to: ``xml = "<menu>"``,
+        and, in turn, ``content = xml & "</menu>"``."""
+        item = next((it for it in mod.items if it.start <= pos < it.end), None)
+        if item is None:
+            return set()
+        key = (mod.name, item.index)
+        known = self._markup_vars.get(key)
+        if known is not None:
+            return known
+        assignments: list[tuple[str, list[_Tok]]] = []
+        statement: list[_Tok] = []
+        for k in list(mod.token_range(item.start, item.end)) + [None]:
+            tok = mod.toks[k] if k is not None else None
+            if tok is not None and tok.kind != "nl" and not _is_op(tok, ":"):
+                statement.append(tok)
+                continue
+            words = [t for t in statement if _word(t) not in ("let", "set")] if statement[:1] else []
+            if len(words) > 2 and words[0].kind == "id" and _is_op(words[1], "="):
+                assignments.append((words[0].text.casefold(), words[2:]))
+            statement = []
+        found: set[str] = set()
+        changed = True
+        while changed:
+            changed = False
+            for name, rhs in assignments:
+                if name in found:
+                    continue
+                if any(
+                    (t.kind == "str" and _MARKUP_RE.search(t.text)) or (t.kind == "id" and t.text.casefold() in found)
+                    for t in rhs
+                ):
+                    found.add(name)
+                    changed = True
+        self._markup_vars[key] = found
+        return found
+
+    def _after_callback_attr(self, mod: _Module, k: int) -> bool:
         """True when token ``k`` is joined (``&``) right after a string that ends in a ribbon
         callback attribute (``<button onAction="``), with any ``Chr(34)`` or quote strings
-        between: what ``k`` holds is the name of the callback that XML runs."""
+        between, and that string is markup (see ``_joined_into_markup``): what ``k`` holds is
+        the name of the callback that XML runs. ``"//job[onAction='" & name`` is a query."""
         toks = mod.toks
         j = k - 1
         while j > 0 and _is_op(toks[j], "&"):
@@ -2315,7 +2426,7 @@ class _Porter:
             tok = toks[j]
             if tok.kind == "str":
                 if _CALLBACK_ATTR_END_RE.search(tok.text):
-                    return True
+                    return bool(_MARKUP_RE.search(tok.text)) or self._joined_into_markup(mod, j)
                 if tok.text not in ('"', "'"):
                     return False
                 j -= 1
@@ -2993,6 +3104,12 @@ class _Porter:
                 self.note(
                     f'{mod_name} has the string "{value}", the old name of a renamed macro; if it '
                     "is used to run that macro, change it to the new name."
+                )
+        for mod_name, value, proc_key in sorted(self.attr_strings):
+            if proc_key in renamed_procs:
+                self.note(
+                    f'{mod_name} has the string "{value}", which names a renamed macro the way ribbon '
+                    "XML does; it was kept as it is. If it builds ribbon XML, change it to the new name."
                 )
         for missing in sorted(self.missing_ids):
             self.note(f'The code refers to ribbon control "{missing}", which was not imported.')
