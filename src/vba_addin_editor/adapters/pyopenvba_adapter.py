@@ -20,6 +20,9 @@ Internals used and why (pinned pyopenvba==6.6.0):
   ``_project_root``: a form added by storage copy gets the Microsoft Forms
   reference ``add_form`` gives a first form, and a layout-only save still
   invalidates the compiled cache (Excel refuses an edited form otherwise).
+- ``VBAHostFile._document_names``: a worksheet an export copies gets a code
+  module; naming it here makes pyOpenVBA declare it ``Document=``, as its own
+  Excel writer (and Excel) declares a sheet's module.
 - ``VBAHostFile._open_zip`` / ``_write_container``: overridden so a host opens
   from bytes already in memory and returns what ``save()`` produced instead of
   writing a file. Antivirus scans a freshly written package the first time it
@@ -653,6 +656,8 @@ class PyOpenVBAAdapter:
                         if item.pyopenvba_kind == "standard"
                         else VBAModuleKind.other
                     )
+                    if item.project_item_kind == "document":
+                        host._document_names.add(item.current_name.casefold())
                     if item.form_storage is not None:
                         _write_storage(
                             cfb,
@@ -846,6 +851,7 @@ class PyOpenVBAAdapter:
                     )
             problems.extend(_verify_project_cleanup(cand_host, expected))
             problems.extend(_verify_new_forms_declared(cand_host, expected))
+            problems.extend(_verify_new_documents_declared(cand_host, expected))
             if ref_vba is not None:
                 problems.extend(_verify_references(ref_vba, cand_host, expected))
                 problems.extend(
@@ -1250,6 +1256,27 @@ def _verify_form_storages(ref_cfb: CFB, cand_cfb: CFB, expected: DocumentDraft) 
             problems.append(f"New UserForm layout differs from the draft: {folded!r}")
     for folded in sorted(set(written) - set(cand_storages)):
         problems.append(f"New UserForm layout missing in candidate: {folded!r}")
+    return problems
+
+
+def _verify_new_documents_declared(host: Any, expected: DocumentDraft) -> list[str]:
+    """A sheet module the draft adds is declared Document=, and only those are new documents."""
+    new = [m for m in expected.new_modules() if m.pyopenvba_kind != "standard"]
+    if not new:
+        return []
+    cfb = CFB.from_bytes(host.vba_project_bytes())
+    try:
+        parsed, _lossy = _project_bytes_lossy(cfb.get_stream("PROJECT"), expected.baseline.code_page)
+    except KeyError:
+        return ["Candidate PROJECT stream is missing."]
+    documents = {name.casefold() for name, _id in getattr(parsed, "document_modules", [])}
+    problems: list[str] = []
+    for module in new:
+        declared = module.current_name.casefold() in documents
+        if module.project_item_kind == "document" and not declared:
+            problems.append(f"New sheet module {module.current_name!r} is not declared as a document module.")
+        elif module.project_item_kind != "document" and declared:
+            problems.append(f"New module {module.current_name!r} is declared as a document module.")
     return problems
 
 

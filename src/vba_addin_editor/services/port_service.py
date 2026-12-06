@@ -39,6 +39,7 @@ from typing import TYPE_CHECKING
 
 from vba_addin_editor.adapters.ooxml_package_adapter import open_package
 from vba_addin_editor.adapters.source_codec import fresh_designer_header, replace_vb_name
+from vba_addin_editor.domain.capabilities import DOCUMENT
 from vba_addin_editor.domain.document import (
     DocumentDraft,
     ModuleDisplayKind,
@@ -48,6 +49,7 @@ from vba_addin_editor.domain.document import (
 )
 from vba_addin_editor.services import icon_service
 from vba_addin_editor.services import ribbon_service as rs
+from vba_addin_editor.services import sheet_copy as sc
 from vba_addin_editor.services import starter_service as ss
 from vba_addin_editor.services.validation_service import VBA_RESERVED, validate_module_name
 
@@ -1051,7 +1053,7 @@ class ExportItem:
     standard or class module; ``form``: a whole UserForm. What each needs comes along.
     """
 
-    kind: str  # control | macro | module | form | startup
+    kind: str  # control | macro | module | form | startup | sheet | names
     control: PortableControl | None = None
     where: PortTarget | None = None
     module: str = ""
@@ -1078,11 +1080,25 @@ class ExportItem:
         """What runs when the add-in opens and closes: ThisWorkbook's events, Auto_Open ..."""
         return ExportItem("startup")
 
+    @staticmethod
+    def of_sheet(name: str) -> ExportItem:
+        """A worksheet of an Excel source: its cells, its code module, the names on it."""
+        return ExportItem("sheet", module=name)
+
+    @staticmethod
+    def of_names() -> ExportItem:
+        """Every defined name of an Excel source that can come along."""
+        return ExportItem("names")
+
     def describe(self) -> str:
         if self.control is not None:
             return self.control.describe()
         if self.kind == "startup":
             return "Startup and shutdown code"
+        if self.kind == "sheet":
+            return f"Worksheet {self.module}"
+        if self.kind == "names":
+            return "Defined names"
         if self.kind == "macro":
             return f"Macro {self.module}.{self.procedure}"
         if self.kind == "form":
@@ -1375,7 +1391,60 @@ def everything(source: DocumentDraft, target: DocumentDraft) -> tuple[list[Expor
     items += [ExportItem.of_form(f.name) for f in portable_forms(source) if f.problem != "its layout could not be read"]
     if startup_code(source):
         items.append(ExportItem.of_startup())
+    book = sc.book_of(source)
+    if book is not None:
+        used = [s for s in book.worksheets() if s.name in sheets_in_use(source)]
+        names = [n for n in book.names if not n.placeholder]
+        if (used or names) and sc.book_of(target) is None:
+            notes.append(
+                f"{source.baseline.path.name}'s worksheets and names cannot go into a PowerPoint file; "
+                "they were left out."
+            )
+        elif used or names:
+            items += [ExportItem.of_sheet(s.name) for s in used]
+            items.append(ExportItem.of_names())
+            empty = [s.name for s in book.worksheets() if s not in used]
+            if empty:
+                notes.append(f"Empty worksheet(s) not copied: {', '.join(empty)}.")
     return items, notes
+
+
+def portable_sheets(draft: DocumentDraft) -> list[str]:
+    """The worksheets of an Excel file an export can copy, in the workbook's order."""
+    book = sc.book_of(draft)
+    return [s.name for s in book.worksheets()] if book is not None else []
+
+
+def sheets_in_use(draft: DocumentDraft) -> list[str]:
+    """The worksheets with cells, code or a name on them: what "everything" copies."""
+    book = sc.book_of(draft)
+    return [s.name for s in book.worksheets() if _sheet_in_use(book, s, draft)] if book is not None else []
+
+
+def defined_names(draft: DocumentDraft) -> list[str]:
+    """The defined names of an Excel file an export can copy (not Excel's placeholders)."""
+    book = sc.book_of(draft)
+    return [n.name for n in book.names if not n.placeholder] if book is not None else []
+
+
+def _has_code(body: str) -> bool:
+    return any(
+        line.strip() and not line.lstrip().startswith(("'", "Option ")) for line in body.splitlines()
+    )
+
+
+def _sheet_in_use(book: sc.Book, sheet: sc.Sheet, draft: DocumentDraft) -> bool:
+    """A sheet with cells, code, or a name on it: worth bringing when everything is copied."""
+    if re.search(r"<c\b", book.part_text(sheet.part)):
+        return True
+    module = draft.find_current(sheet.code_name) if sheet.code_name else None
+    if module is not None and _has_code(module.body):
+        return True
+    return any(
+        not n.placeholder
+        and (n.local == sheet.index or (n.local is None and sheet.name.casefold() in sc.scan_formula(n.formula).sheets()))
+        for n in book.names
+    )
 
 
 def plan_everything(
@@ -1493,6 +1562,21 @@ class _Porter:
         self.book_module = ""
         self.book_holder = ""
         self.loader: str | None = None  # the source ribbon's loadImage, raw, when it comes along
+        # Worksheets and defined names (Excel to Excel): what the code, formulas and names use.
+        self.src_book = sc.book_of(source)
+        self.tgt_book = sc.book_of(target)
+        self.sheets: dict[str, sc.Sheet] = {}  # source sheets to copy, by name (casefold)
+        self.sheet_modules: dict[str, sc.Sheet] = {}  # their code modules: source module key -> sheet
+        self._sheet_queue: list[_Module] = []  # code modules of sheets not collected yet
+        self._scanned: set[tuple] = set()
+        self.def_names: dict[tuple[str, int | None], sc.DefinedName] = {}
+        self.all_names = False  # everything: every name comes along
+        # Strings that name a sheet or a name of the source workbook: (module, offset) -> (kind, value).
+        self.book_strings: dict[tuple[str, int], tuple[str, str]] = {}
+        self.sheet_names: dict[str, str] = {}  # source sheet name (casefold) -> its name here
+        self.sheet_codes: dict[str, str] = {}  # source sheet name (casefold) -> its code name here
+        self.name_names: dict[str, str] = {}  # source workbook name (casefold) -> its name here
+        self._said_no_sheets = False
 
     def note(self, text: str) -> None:
         if text not in self.notes:
@@ -1513,6 +1597,15 @@ class _Porter:
                 continue
             if item.kind == "startup":
                 roots += self._startup_roots()
+                continue
+            if item.kind == "sheet":
+                sheet = self.src_book.sheet_named(item.module) if self.src_book is not None else None
+                if sheet is None:
+                    raise PortError(f"{self.src_file} has no worksheet named {item.module}.")
+                self._want_sheet(sheet)
+                continue
+            if item.kind == "names":
+                self.all_names = self.src_book is not None and self.tgt_book is not None
                 continue
             mod = self.src.modules.get(item.module.casefold())
             if mod is None:
@@ -1557,7 +1650,16 @@ class _Porter:
                 mod, key = ref
                 roots += [(mod, it) for it in mod.by_name.get(key, [])]
                 self.forced.add((mod.name.casefold(), key))
-        self._collect(roots, form_roots, class_roots, [self.book] if self.book is not None else [])
+        whole = [self.book] if self.book is not None else []
+        self._collect(roots, form_roots, class_roots, whole + self._take_sheet_queue())
+        while True:
+            # Sheets bring the sheets, names and worksheet functions their formulas use,
+            # and their code modules what that code calls.
+            more = self._sheet_closure()
+            queued = self._take_sheet_queue()
+            if not more and not queued:
+                break
+            self._collect(more, (), (), queued)
         self._decide_names([e for p in self.placed for e in p.subtree])
         draft = clone_draft(self.target)
         if any(p.where.new_ribbon for p in self.placed):
@@ -1565,6 +1667,7 @@ class _Porter:
             self.plan.summary.append(f"A ribbon for this add-in ({part.path})")
         self._write_modules(draft)
         self._write_startup(draft)
+        self._write_sheets(draft)
         for index, placed in enumerate(self.placed):
             self._write_ribbon(draft, placed, callback_refs, index)
         self._hook_ribbon_vars(draft)
@@ -1779,7 +1882,7 @@ class _Porter:
         if ref.item is not None:
             if target.kind == "standard":
                 add_item(target, ref.item)
-            elif target.kind == "document":
+            elif target.kind == "document" and not self._want_sheet_module(target):
                 self.note(
                     f"The code calls {target.name}.{ref.item.names[ref.name].name}, which is "
                     f"in {self.src_file}'s {target.name} and was not copied."
@@ -1789,21 +1892,280 @@ class _Porter:
             add_class(target)
         elif target.kind == "form":
             self._add_form(target)
-        elif target.kind == "document" and target.name.casefold() not in self.tgt.modules:
+        elif (
+            target.kind == "document"
+            and not self._want_sheet_module(target)
+            and target.name.casefold() not in self.tgt.modules
+        ):
             self.note(
                 f"The code uses {target.name} (a sheet of {self.src_file}), which this add-in "
                 "does not have."
             )
 
+    # -- worksheets and names ---------------------------------------------------------------------
+
+    def _want_sheet(self, sheet: sc.Sheet) -> bool:
+        """Copy ``sheet`` and its code module along; False when that cannot be done."""
+        if self.tgt_book is None:
+            if not self._said_no_sheets:
+                self._said_no_sheets = True
+                self.note(
+                    f"The code uses worksheets of {self.src_file}; this file has none, so they "
+                    "were not copied."
+                )
+            return False
+        if sheet.kind != "worksheet" or not sheet.part:
+            self.note(f"{sheet.name} is a {sheet.kind or 'sheet'} of {self.src_file}; only worksheets are copied.")
+            return False
+        key = sheet.name.casefold()
+        if key in self.sheets:
+            return True
+        self.sheets[key] = sheet
+        mod = self.src.modules.get(sheet.code_name.casefold()) if sheet.code_name else None
+        if mod is not None and mod.kind == "document" and not _is_workbook_draft(mod.draft):
+            self.sheet_modules[mod.name.casefold()] = sheet
+            self._sheet_queue.append(mod)
+        return True
+
+    def _want_sheet_module(self, mod: _Module) -> bool:
+        """``mod`` is a sheet's code module: its sheet comes along (True)."""
+        if self.src_book is None or _is_workbook_draft(mod.draft):
+            return False
+        sheet = self.src_book.sheet_coded(mod.name)
+        return sheet is not None and self._want_sheet(sheet)
+
+    def _take_sheet_queue(self) -> list[_Module]:
+        queued, self._sheet_queue = self._sheet_queue, []
+        return queued
+
+    def _book_context(self, mod: _Module, k: int) -> bool:
+        """Token ``k`` (Worksheets, Sheets, Names) is a member of the source workbook itself."""
+        toks = mod.toks
+        if k >= 1 and _is_op(toks[k - 1], "."):
+            obj = toks[k - 2] if k >= 2 else None
+            if _word(obj) == "thisworkbook" or (_word(obj) == "me" and mod is self.book):
+                return True
+            if obj is None or obj.kind == "nl" or (obj.kind == "op" and obj.text not in (")",)):
+                return self._with_book(mod, k)  # .Worksheets(...) inside a With block
+            return False
+        return mod is self.book  # ThisWorkbook's own code: Worksheets(...) is its own
+
+    def _with_book(self, mod: _Module, k: int) -> bool:
+        """The innermost With block around token ``k`` is ``With ThisWorkbook``."""
+        toks = mod.toks
+
+        def statement_start(j: int) -> int:
+            while j > 0 and toks[j - 1].kind != "nl" and not _is_op(toks[j - 1], ":"):
+                j -= 1
+            return j
+
+        depth = 0
+        j = statement_start(k) - 1
+        while j >= 0:
+            start = statement_start(j)
+            first = _word(toks[start])
+            second = _word(toks[start + 1]) if start + 1 < len(toks) else ""
+            if first == "end" and second == "with":
+                depth += 1
+            elif first == "with":
+                if depth == 0:
+                    return any(_word(t) == "thisworkbook" for t in toks[start:j + 1]) or (
+                        mod is self.book and _word(toks[start + 1]) == "me"
+                    )
+                depth -= 1
+            elif first in ("sub", "function", "property") or second in ("sub", "function", "property"):
+                return False
+            j = start - 1
+        return False
+
     def _sheet_check(self, mod: _Module, k: int) -> None:
-        """ThisWorkbook.Worksheets(...) means the source add-in's own sheets."""
-        if k < 2 or _word(mod.toks[k]) not in ("worksheets", "sheets", "names"):
+        """ThisWorkbook.Worksheets("Data") and ThisWorkbook.Names("Rate") are the source's own:
+        that sheet or name comes along, and the string follows it if it is renamed."""
+        word = _word(mod.toks[k])
+        if word not in ("worksheets", "sheets", "names") or not self._book_context(mod, k):
             return
-        if _is_op(mod.toks[k - 1], ".") and _word(mod.toks[k - 2]) == "thisworkbook":
-            self.note(
-                f"{mod.name} reads ThisWorkbook.{mod.toks[k].text}: the sheets or names of "
-                f"{self.src_file} are not copied, so this add-in must have its own."
-            )
+        toks = mod.toks
+        literal: tuple[_Module, _Tok] | None = None
+        if k + 3 < len(toks) and _is_op(toks[k + 1], "(") and _is_op(toks[k + 3], ")"):
+            arg = toks[k + 2]
+            if arg.kind == "str":
+                literal = (mod, arg)
+            elif arg.kind == "id":
+                literal = self._const_literal(mod, k + 2)
+        book = self.src_book
+        if book is None:
+            return
+        if literal is None:
+            if not self.all_names:
+                self.note(
+                    f"{mod.name} reads ThisWorkbook.{toks[k].text} with a name worked out as it runs: "
+                    f"only the sheets and names the code spells out are copied (export everything "
+                    f"from {self.src_file} to bring them all)."
+                )
+            return
+        owner, tok = literal
+        if word == "names":
+            found = next((n for n in book.names if n.local is None and n.name.casefold() == tok.text.casefold()), None)
+            if found is not None and self.tgt_book is not None:
+                self.def_names.setdefault((found.name.casefold(), None), found)
+                self.book_strings[(owner.name, tok.start)] = ("name", tok.text)
+            return
+        sheet = book.sheet_named(tok.text)
+        if sheet is not None and self._want_sheet(sheet):
+            self.book_strings[(owner.name, tok.start)] = ("sheet", tok.text)
+
+    def _sheet_closure(self) -> list[tuple[_Module, _Item]]:
+        """What the copied sheets and names refer to: more sheets and names (taken here)
+        and the worksheet functions their formulas call (returned, to collect)."""
+        roots: list[tuple[_Module, _Item]] = []
+        book = self.src_book
+        if book is None or self.tgt_book is None:
+            return roots
+        changed = True
+        while changed:
+            changed = False
+            for sheet in list(self.sheets.values()):
+                if ("sheet", sheet.name.casefold()) not in self._scanned:
+                    self._scanned.add(("sheet", sheet.name.casefold()))
+                    deps = sc.sheet_dependencies(book.part_text(sheet.part))
+                    changed |= self._take(deps, roots, sheet.index)
+            for key, name in list(self.def_names.items()):
+                if ("name", key) not in self._scanned:
+                    self._scanned.add(("name", key))
+                    changed |= self._take(sc.scan_formula(name.formula), roots, name.local)
+            wanted = set(self.sheets)
+            for name in book.names:
+                key = (name.name.casefold(), name.local)
+                if key in self.def_names or name.placeholder:
+                    continue
+                if name.local is not None:
+                    owner = book.sheets[name.local] if name.local < len(book.sheets) else None
+                    take = owner is not None and owner.name.casefold() in wanted
+                else:
+                    info = sc.scan_formula(name.formula)
+                    refs = info.sheets()
+                    take = not info.external and (self.all_names or bool(refs and refs <= wanted))
+                if take:
+                    self.def_names[key] = name
+                    changed = True
+        return roots
+
+    def _take(self, info: sc.FormulaInfo, roots: list[tuple[_Module, _Item]], local: int | None) -> bool:
+        book = self.src_book
+        assert book is not None
+        changed = False
+        for name in info.sheets():
+            sheet = book.sheet_named(name)
+            if sheet is not None and name not in self.sheets and self._want_sheet(sheet):
+                changed = True
+        for word in info.names():
+            found = next(
+                (n for n in book.names if n.name.casefold() == word and n.local == local and local is not None),
+                None,
+            ) or next((n for n in book.names if n.name.casefold() == word and n.local is None), None)
+            if found is not None and not found.placeholder:
+                key = (found.name.casefold(), found.local)
+                if key not in self.def_names:
+                    self.def_names[key] = found
+                    changed = True
+        for word in info.functions():
+            if ("function", word) in self._scanned:
+                continue
+            self._scanned.add(("function", word))
+            for mod, item in self.src.public.get(word, []):
+                if item.names[word].what == "proc":
+                    roots.append((mod, item))
+        return changed
+
+    def _decide_sheet_names(self, modules: _Namer) -> None:
+        """Names here for the copied sheets, their code names, and the copied names."""
+        if not self.sheets or self.tgt_book is None:
+            return
+        taken = {s.name.casefold() for s in self.tgt_book.sheets}
+        stem = re.sub(r"[\[\]:*?/\\']", "", Path(self.src_file).stem).strip() or "Copy"
+        for sheet in sorted(self.sheets.values(), key=lambda s: s.index):
+            new, n = sheet.name, 1
+            while new.casefold() in taken or sc.valid_sheet_name(new) is not None:
+                tail = f" ({stem})" if n == 1 else f" ({stem} {n})"
+                tail = tail[-(sc.MAX_SHEET_NAME - 1):]
+                new = sheet.name[: sc.MAX_SHEET_NAME - len(tail)].rstrip() + tail
+                n += 1
+            taken.add(new.casefold())
+            self.sheet_names[sheet.name.casefold()] = new
+            if new != sheet.name:
+                self.plan.renames.append(("sheet", sheet.name, new))
+        by_sheet = {s.name.casefold(): key for key, s in self.sheet_modules.items()}
+        for sheet in sorted(self.sheets.values(), key=lambda s: s.index):
+            key = by_sheet.get(sheet.name.casefold())
+            if key is not None:
+                self.sheet_codes[sheet.name.casefold()] = self.module_names[key]
+                continue
+            stem_code = re.sub(r"[^A-Za-z0-9_]", "", sheet.code_name or sheet.name)
+            stem_code = stem_code if stem_code[:1].isalpha() else "Sheet" + stem_code
+            code = modules.fresh(stem_code, limit=MAX_MODULE_NAME)
+            self.sheet_codes[sheet.name.casefold()] = code
+            if code != (sheet.code_name or code):
+                self.plan.renames.append(("sheet code name", sheet.code_name, code))
+        taken_names = {n.name.casefold() for n in self.tgt_book.names if n.local is None}
+        for (key, local), name in list(self.def_names.items()):
+            if local is not None:
+                continue
+            if name.builtin:
+                if key in taken_names:
+                    del self.def_names[(key, local)]  # this workbook's own setting stays
+                continue
+            new, n = name.name, 1
+            while new.casefold() in taken_names:
+                new = f"{name.name}{self.suffix}" if n == 1 else f"{name.name}{self.suffix}{n}"
+                n += 1
+            taken_names.add(new.casefold())
+            if new != name.name:
+                self.name_names[key] = new
+                self.plan.renames.append(("name", name.name, new))
+
+    def _write_sheets(self, draft: DocumentDraft) -> None:
+        if not self.sheets or self.src_book is None:
+            return
+        target_book = sc.book_of(draft)
+        if target_book is None:
+            return
+        by_sheet = {s.name.casefold(): key for key, s in self.sheet_modules.items()}
+        copies: list[sc.SheetCopy] = []
+        for sheet in sorted(self.sheets.values(), key=lambda s: s.index):
+            code = self.sheet_codes[sheet.name.casefold()]
+            key = by_sheet.get(sheet.name.casefold())
+            body, header = "", ""
+            if key is not None:
+                mod = self.src.modules[key]
+                body = self._rewrite(mod, 0, len(mod.body)).lstrip("\n")
+                header = mod.draft.hidden_header or ""
+            if "attribute vb_base" not in header.casefold():
+                header = _SHEET_HEADER
+            module = _new_sheet_module(code, body, replace_vb_name(header, code))
+            draft.modules.append(module)
+            self.new_modules[key or f"sheet:{sheet.name.casefold()}"] = module
+            copies.append(sc.SheetCopy(sheet, self.sheet_names[sheet.name.casefold()], code))
+        names = [
+            (n, self.name_names.get(n.name.casefold(), n.name) if n.local is None else n.name)
+            for n in self.def_names.values()
+        ]
+        functions = {
+            nk: new for (k, nk), new in self.symbol_names.items() if self.src.modules[k].kind == "standard"
+        }
+        try:
+            notes = sc.copy_into(self.src_book, target_book, copies, names, functions=functions)
+        except (sc.SheetCopyError, rs.RibbonEditError) as exc:
+            self.plan.problems.append(str(exc))
+            return
+        for text in notes:
+            self.note(text)
+        for copy in copies:
+            was = f" (from {copy.sheet.name})" if copy.name != copy.sheet.name else ""
+            self.plan.summary.append(f"Worksheet {copy.name}{was}, code module {copy.code_name}")
+        shown = sorted((new for n, new in names if not n.builtin), key=str.casefold)
+        if shown:
+            self.plan.summary.append(f"Defined names: {', '.join(shown)}")
+        self.plan.new_module_ids = [m.id for m in self.new_modules.values()]
 
     def _statement_words(self, mod: _Module, k: int) -> set[str]:
         words: set[str] = set()
@@ -1954,8 +2316,9 @@ class _Porter:
             rs.split_callback_name(entry.callback.name)[1].casefold()
             for entry in rs.ribbon_entries(self.target)
         }
-        modules = _Namer(tgt_modules | tgt_public | tgt_callbacks, self.suffix)
-        for key in [*self.selected, *sorted(self.whole), *sorted(self.forms)]:
+        tgt_codes = {s.code_name.casefold() for s in self.tgt_book.sheets if s.code_name} if self.tgt_book else set()
+        modules = _Namer(tgt_modules | tgt_public | tgt_callbacks | tgt_codes, self.suffix)
+        for key in [*self.selected, *sorted(self.whole), *sorted(self.forms), *sorted(self.sheet_modules)]:
             mod = self.src.modules[key]
             new = modules.fresh(mod.name, limit=MAX_MODULE_NAME)
             for _attempt in range(5):
@@ -1979,6 +2342,7 @@ class _Porter:
                 f"Class module {self.book_class}: {self.src_file}'s {self.book.name} code "
                 "(its workbook events)"
             )
+        self._decide_sheet_names(modules)
 
         # A renamed symbol must not equal anything in the target, any new module, or
         # any name the copied code declares; a forced one not anything in the source either.
@@ -2139,6 +2503,12 @@ class _Porter:
         state = self.state_names.get((mod.name, tok.start))
         if state is not None:
             return state
+        book_ref = self.book_strings.get((mod.name, tok.start))
+        if book_ref is not None:
+            kind, value = book_ref
+            names = self.sheet_names if kind == "sheet" else self.name_names
+            new = names.get(value.casefold())
+            return new if new is not None and new != tok.text else None
         macro = self.macro_strings.get((mod.name, tok.start))
         if macro is not None:
             owner, proc_key, book, mod_name = macro
@@ -3017,6 +3387,37 @@ def _new_module(name: str, body: str, *, standard: bool) -> ModuleDraft:
         can_delete=True,
         can_rename=True,
         project_item_kind="standard" if standard else "class",
+    )
+
+
+_SHEET_HEADER = (
+    'Attribute VB_Name = "Sheet"\nAttribute VB_Base = "0{00020820-0000-0000-C000-000000000046}"\n'
+    "Attribute VB_GlobalNameSpace = False\nAttribute VB_Creatable = False\n"
+    "Attribute VB_PredeclaredId = True\nAttribute VB_Exposed = True\n"
+    "Attribute VB_TemplateDerived = False\nAttribute VB_Customizable = True\n"
+)
+
+
+def _new_sheet_module(name: str, body: str, header: str) -> ModuleDraft:
+    """The code module of a worksheet an export adds: a document module, as Excel writes one.
+
+    It is the sheet's code name, so it is not renamed or deleted on its own.
+    """
+    return ModuleDraft(
+        id=new_module_id(),
+        origin_name=None,
+        current_name=name,
+        body=body,
+        kind=ModuleDisplayKind.AMBIGUOUS,
+        pyopenvba_kind="other",
+        is_new=True,
+        is_deleted=False,
+        destructive_ops_safe=True,
+        can_delete=False,
+        can_rename=False,
+        restriction_reason=DOCUMENT,
+        hidden_header=header,
+        project_item_kind="document",
     )
 
 

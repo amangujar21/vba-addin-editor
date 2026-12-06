@@ -9,8 +9,10 @@ never edits anything. ``wait()`` returns the confirmed plan, or None.
 
 Rows are keyed: ``c:<part>@<start>`` a control, ``m:<module>.<proc>`` a macro,
 ``mod:<module>`` a module, ``f:<form>`` a UserForm, ``s:startup`` the code that
-runs when the add-in opens and closes. "Select Everything" (``select_everything``,
-or ``everything=True``) ticks all of it, each control going where it was. Tests
+runs when the add-in opens and closes, ``w:<sheet>`` a worksheet and ``n:names``
+every defined name (Excel). "Select Everything" (``select_everything``, or
+``everything=True``) ticks all of it, each control going where it was, every
+worksheet that holds something. Tests
 drive it with ``check(key)``, ``set_where(key, index)``, ``refresh()`` and ``confirm()``.
 """
 
@@ -25,6 +27,7 @@ from vba_addin_editor.ui import theme
 
 CHECKED, UNCHECKED, INCLUDED = "☑", "☐", "▣"
 STARTUP = "s:startup"
+NAMES = "n:names"
 
 # Where a control goes unless the user says: where it was, else a new group on the first tab.
 default_target = ps.default_target
@@ -57,6 +60,9 @@ class ExportDialog:
         }
         self.forms = {f"f:{f.name}": f for f in ps.portable_forms(source)}
         self.startup = ps.startup_code(source)
+        self.sheets = {f"w:{name}": name for name in ps.portable_sheets(source)}
+        self.sheets_used = set(ps.sheets_in_use(source))
+        self.names = ps.defined_names(source)
         self.checked: list[str] = []  # in the order ticked
         self.where: dict[str, int] = {}  # control key -> index into its targets
         self._targets: dict[str, list[ps.PortTarget]] = {}
@@ -191,6 +197,15 @@ class ExportDialog:
         if self.startup:
             tree.insert("", "end", iid="sec:startup", text="When the add-in opens and closes", open=True)
             tree.insert("sec:startup", "end", iid=STARTUP, text=f"Startup and shutdown code   ({self.startup})")
+        if self.sheets or self.names:
+            tree.insert("", "end", iid="sec:sheets", text="Worksheets and names", open=False)
+            for key, name in self.sheets.items():
+                note = "" if name in self.sheets_used else "   (empty)"
+                tree.insert("sec:sheets", "end", iid=key, text=name + note)
+            if self.names:
+                shown = ", ".join(n.removeprefix("_xlnm.") for n in self.names[:4])
+                shown += " …" if len(self.names) > 4 else ""
+                tree.insert("sec:sheets", "end", iid=NAMES, text=f"Defined names ({len(self.names)}: {shown})")
         self._labels = {iid: tree.item(iid, "text") for iid in self._all_items()}
         self._paint()
 
@@ -238,7 +253,8 @@ class ExportDialog:
 
     def select_everything(self, *, refresh: bool = True) -> None:
         """Tick all of it: every tab and group (each going where it was), module, form and the
-        startup code. Only one ribbon part's controls when the add-in has two (customUI14.xml)."""
+        startup code, every worksheet that holds something and the defined names. Only one ribbon
+        part's controls when the add-in has two (customUI14.xml)."""
         parts = sorted(
             {c.part_path for c in self.controls.values()},
             key=lambda path: not path.lower().endswith("customui14.xml"),
@@ -246,7 +262,9 @@ class ExportDialog:
         for iid in self.tree.get_children("sec:ribbon") if self.tree.exists("sec:ribbon") else ():
             if self.controls[iid[2:]].part_path == parts[0]:
                 self.check(iid, True, refresh=False)
-        for key in [*self.modules, *self.forms, *([STARTUP] if self.startup else [])]:
+        sheets = [key for key, name in self.sheets.items() if name in self.sheets_used]
+        for key in [*self.modules, *self.forms, *([STARTUP] if self.startup else []), *sheets,
+                    *([NAMES] if self.names else [])]:
             self.check(key, True, refresh=False)
         if refresh:
             self.refresh()
@@ -335,6 +353,10 @@ class ExportDialog:
                 items.append(ps.ExportItem.of_form(self.forms[iid].name))
             elif iid == STARTUP:
                 items.append(ps.ExportItem.of_startup())
+            elif iid.startswith("w:"):
+                items.append(ps.ExportItem.of_sheet(self.sheets[iid]))
+            elif iid == NAMES:
+                items.append(ps.ExportItem.of_names())
         return items
 
     def _schedule(self) -> None:

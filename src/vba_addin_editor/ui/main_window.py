@@ -115,6 +115,10 @@ _T = TypeVar("_T")
 # Save blocks that clear once Office closes or lets go of the file.
 _HOST_WAIT_REASONS = frozenset({"office_running", "file_in_use"})
 QUEUED_SAVE_POLL_MS = 500
+NEW_SHEET_MODULE_MESSAGE = (
+    "This is the code module of a worksheet the export added. Its name is the sheet's code "
+    "name, so it cannot be renamed or deleted on its own: undo the export to take the sheet out."
+)
 MAX_RECENT_FILES = 8
 MIN_CODE_SIZE, MAX_CODE_SIZE = 7, 28
 _FILE_KINDS = {".xlam": "Excel add-in", ".ppam": "PowerPoint add-in", ".pptm": "PowerPoint presentation"}
@@ -1160,7 +1164,9 @@ class MainWindow(TabsMixin):
                 self.proc_button.pack(side="left", after=self.crumb_proc_sep)
             self._update_procedure_crumb()
             note, style = "", "CrumbMuted.TLabel"
-            if mod.is_new:
+            if mod.is_new and mod.project_item_kind == "document":
+                note, style = "New sheet module · not saved yet · goes with its worksheet", "CrumbOk.TLabel"
+            elif mod.is_new:
                 note, style = "New module · not saved yet", "CrumbOk.TLabel"
             elif mod.origin_name and mod.current_name.casefold() != mod.origin_name.casefold():
                 note, style = f"Renamed from {mod.origin_name}", "CrumbInfo.TLabel"
@@ -1707,7 +1713,9 @@ class MainWindow(TabsMixin):
                 label += f"   (was {m.origin_name})"
             elif m.original_body is not None and m.body != m.original_body:
                 badge, tags = "M", ("dirty",)
-            locked = not (m.can_delete or m.can_rename or m.is_new)
+            locked = not (m.can_delete or m.can_rename or m.is_new) or (
+                m.is_new and m.project_item_kind == "document"
+            )
             if locked:
                 tags = tags or ("locked",)
                 badge = badge or "🔒"
@@ -2795,6 +2803,9 @@ class MainWindow(TabsMixin):
         draft = self.draft
         if mod is None or draft is None:
             return
+        if mod.is_new and mod.project_item_kind == "document":
+            messagebox.showwarning(APP_NAME, NEW_SHEET_MODULE_MESSAGE)
+            return
         if mod.is_new:
             name = self._prompt_name("Rename Module", mod.current_name)
             if name:
@@ -2823,6 +2834,9 @@ class MainWindow(TabsMixin):
     def delete_module(self, mod: ModuleDraft | None = None) -> None:
         mod = mod or self._selected_module()
         if mod is None or self.draft is None:
+            return
+        if mod.is_new and mod.project_item_kind == "document":
+            messagebox.showwarning(APP_NAME, NEW_SHEET_MODULE_MESSAGE)
             return
         if not (mod.can_delete or mod.is_new):
             messagebox.showwarning(
@@ -4029,6 +4043,9 @@ class MainWindow(TabsMixin):
                 self._open_module_at(new[0].id, 1)
             changed = len(plan.changed_module_ids)
             what = f"{added} new module(s)" + (f", {changed} changed" if changed else "")
+        sheets = sum(1 for line in plan.summary if line.startswith("Worksheet "))
+        if sheets:
+            what += f" and {sheets} worksheet(s)"
         self.status.config(
             text=f"Copied {what} into {draft.baseline.path.name}. Nothing is written until Save File."
         )

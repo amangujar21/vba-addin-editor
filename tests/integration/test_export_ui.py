@@ -9,12 +9,13 @@ import pytest
 from conftest import build_port_source as build_source
 from conftest import build_xlam, build_xlam_with_ribbon
 from helpers import make_service
+from sheet_builders import build_sheet_source
 
 from vba_addin_editor.services import port_service as ps
 from vba_addin_editor.services import ribbon_service as rs
 from vba_addin_editor.services.document_service import DocumentService
 from vba_addin_editor.ui import main_window as mw
-from vba_addin_editor.ui.export_dialog import CHECKED, INCLUDED, ExportDialog
+from vba_addin_editor.ui.export_dialog import CHECKED, INCLUDED, UNCHECKED, ExportDialog
 
 PART = "customUI/customUI14.xml"
 
@@ -325,3 +326,57 @@ def test_startup_row_copies_workbook_events(window, tmp_path: Path):
     book = dialog.plan.draft.find_current("ThisWorkbook").body
     assert "EventsBook.Workbook_Open" in book
     dialog.win.destroy()
+
+
+def test_worksheet_rows_in_the_copy_dialog(window, tmp_path: Path):
+    source = DocumentService().open(build_sheet_source(tmp_path / "src3" / "Book.xlam"))
+    target = window.tabs[0].draft
+    dialog = _dialog(window, source, target)
+    assert dialog.tree.exists("sec:sheets")
+    rows = [dialog.tree.item(k, "text").removeprefix(UNCHECKED).strip() for k in ("w:Data", "w:Rates", "w:Spare")]
+    assert rows == ["Data", "Rates", "Spare   (empty)"]
+    assert "Print_Area, TaxRate, Unused" in dialog.tree.item("n:names", "text")
+    assert "mod:Sheet2" not in dialog.checked and not dialog.tree.exists("mod:Sheet2")  # goes with its sheet
+    dialog.select_everything()
+    assert {"w:Data", "w:Rates", "n:names", "mod:Pricing"} <= set(dialog.checked)
+    assert "w:Spare" not in dialog.checked
+    plan = dialog.plan
+    assert plan is not None and plan.ok, plan.describe() if plan else ""
+    assert any(line.startswith("Worksheet Data") for line in plan.summary)
+    assert any(line.startswith("Worksheet Rates") for line in plan.summary)
+    assert not any("Spare" in line for line in plan.summary)
+    dialog.win.destroy()
+
+
+def test_copied_sheet_module_goes_with_its_sheet(window, tmp_path: Path, monkeypatch):
+    source = DocumentService().open(build_sheet_source(tmp_path / "src3" / "Book.xlam"))
+    target_tab = window.tabs[0]
+    window.select_tab(target_tab.key)
+    draft = target_tab.draft
+    before = {m.id for m in draft.modules}
+    plan = ps.plan_export(source, draft, [ps.ExportItem.of_sheet("Rates")], suffix="_R", check_references=False)
+    assert plan.ok, plan.describe()
+    assert window.apply_port_plan(plan)
+    assert "1 worksheet(s)" in window.status.cget("text")
+    sheet_module = next(m for m in draft.modules if m.id not in before)
+    assert sheet_module.project_item_kind == "document" and "Worksheet_Activate" in sheet_module.body
+    assert window.tree.item(sheet_module.id, "values")[0] == "A"  # new; rename/delete refused below
+
+    warnings: list[str] = []
+    monkeypatch.setattr(mw.messagebox, "showwarning", lambda _t, msg, **_k: warnings.append(msg))
+    monkeypatch.setattr(window, "_prompt_name", lambda *_a, **_k: pytest.fail("no rename prompt"))
+    window.tree.selection_set(sheet_module.id)
+    name = sheet_module.current_name
+    window.rename_module()
+    window.delete_module()
+    assert warnings == [mw.NEW_SHEET_MODULE_MESSAGE] * 2
+    assert draft.module_by_id(sheet_module.id) is not None and sheet_module.current_name == name
+
+    window.undo()  # one undo step takes the sheet and its module back
+    assert draft.module_by_id(sheet_module.id) is None
+    assert not draft.is_dirty()
+    window.redo()
+    assert make_service().save_addin(draft).kind == "success"
+    reopened = DocumentService().open(draft.baseline.path)
+    module = reopened.find_current(name)
+    assert module is not None and not module.can_delete and not module.can_rename
