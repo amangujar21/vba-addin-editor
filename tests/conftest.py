@@ -2,13 +2,36 @@
 
 from __future__ import annotations
 
+import re
 import shutil
+import time
+import tkinter as tk
 import zipfile
 from pathlib import Path
 
 import pytest
 from pyopenvba import ExcelFile, PowerPointFile
 from pyopenvba.vba import VBAModuleKind
+
+# Under `pytest -n` several workers start Tcl at once, and Windows (antivirus scanning the
+# .tcl scripts) now and then lets one of them fail to read its own init.tcl/auto.tcl.
+# The GUI fixtures turn any TclError from tk.Tk() into a "no display" skip, so the test
+# would silently not run. Retry those startup read errors; anything else raises at once.
+_TCL_STARTUP_ERROR = re.compile(r"init\.tcl|auto\.tcl|tcl_findLibrary|couldn't read file")
+_tk_init = tk.Tk.__init__
+
+
+def _tk_init_retrying(self, *args, **kwargs):
+    for attempt in range(6):
+        try:
+            return _tk_init(self, *args, **kwargs)
+        except tk.TclError as error:
+            if attempt == 5 or not _TCL_STARTUP_ERROR.search(str(error)):
+                raise
+            time.sleep(0.1 * (attempt + 1))
+
+
+tk.Tk.__init__ = _tk_init_retrying
 
 
 def build_xlam(path: Path) -> Path:
@@ -406,6 +429,29 @@ def replace_package_payload():
         temp.replace(path)
 
     return replace
+
+
+@pytest.fixture(autouse=True)
+def _own_session_root(tmp_path, monkeypatch):
+    """Each test gets its own sessions/settings folder, so tests can run in parallel (pytest -n).
+
+    Fixtures that set VBAAE_SESSION_ROOT themselves run later and win.
+    """
+    monkeypatch.setenv("VBAAE_SESSION_ROOT", str(tmp_path / "sessions"))
+
+
+@pytest.fixture(autouse=True)
+def _office_not_running(request, monkeypatch):
+    """Excel/PowerPoint open on the developer's desktop must not block test saves.
+
+    Tests that want "Office running" set `save_service.process_probe` or patch
+    `probe_host_process` themselves; `live` tests see the real processes.
+    """
+    if request.node.get_closest_marker("live"):
+        return
+    from vba_addin_editor.platform import windows_processes as wp
+
+    monkeypatch.setattr(wp, "running_process_names", lambda: set())
 
 
 @pytest.fixture(autouse=True)
