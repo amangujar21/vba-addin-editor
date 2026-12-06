@@ -22,6 +22,7 @@ code name and defined name is called in the target.
 from __future__ import annotations
 
 import re
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from xml.sax.saxutils import escape
@@ -803,6 +804,11 @@ def copy_sheet_xml(source: Book, copy: SheetCopy, context: CopyContext) -> tuple
     text = re.sub(r'(<sheetView\b[^>]*?)\s+tabSelected="(?:1|true)"', r"\1", text)
     root = re.search(r"<worksheet\b[^>]*>", text)
     assert root is not None
+    if _tag_attr(root.group(), "xr:uid") is not None:  # a sheet's own revision id, as Excel's Copy gives
+        tag = rs.set_tag_attr(root.group(), "xr:uid", "{" + str(uuid.uuid4()).upper() + "}")
+        text = text[: root.start()] + tag + text[root.end() :]
+        root = re.search(r"<worksheet\b[^>]*>", text)
+        assert root is not None
     found = re.search(r"<sheetPr\b[^>]*>", text)
     if found is None:
         text = text[: root.end()] + f'<sheetPr codeName="{escape(copy.code_name)}"/>' + text[root.end() :]

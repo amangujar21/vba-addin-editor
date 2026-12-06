@@ -12,7 +12,7 @@ from helpers import make_service
 from pyopenvba import PowerPointFile
 from pyopenvba.cfb import CFB
 from pyopenvba.vba import parse_project_stream
-from sheet_builders import SHEET_BASE, build_sheet_source, build_sheet_target
+from sheet_builders import RATES_UID, SHEET_BASE, build_sheet_source, build_sheet_target
 
 from vba_addin_editor.services import port_service as ps
 from vba_addin_editor.services import sheet_copy as sc
@@ -105,6 +105,9 @@ def test_macro_brings_the_sheets_names_and_functions_it_uses(tmp_path: Path, sou
     assert rates_module is not None and rates_module.project_item_kind == "document"
     assert "Worksheet_Activate" in rates_module.body and SHEET_BASE in rates_module.hidden_header
     assert draft.find_current(data.code_name).project_item_kind == "document"
+    # Its own revision id, not the source's (the target's Rates has that one too).
+    copied_rates = _sheet_part(draft, "Rates (Source)")
+    assert 'xr:uid="{' in copied_rates and RATES_UID not in copied_rates
 
     # The Data sheet: formulas follow; inline strings; formats re-indexed; extras dropped.
     sheet = _sheet_part(draft, "Data")

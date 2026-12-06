@@ -1,19 +1,27 @@
 """Live gate for copying between add-ins open in two tabs.
 
 Two copies of the Office-authored fixture are opened as two tabs. The first
-(the source) gets, through the editor, a module of macros, a class module, and
-a ribbon tab whose buttons run the macros (one with an imageMso, one with a
-custom icon), and is saved. Its whole tab, two plain macros and a whole
-module are then copied into the second tab (the target) with the copy dialog's
-plan, and the target is saved.
+(the source) gets, through the editor, a module of macros, a class module, a
+library reference (Microsoft Scripting Runtime) its code uses, and a ribbon tab
+whose buttons run the macros (one with an imageMso, one with a custom icon). In
+Excel it also gets cells, a formula calling one of its own functions, a defined
+name, code in its sheet's module, and a macro that reads the sheet three ways
+(tab name, defined name, code name). The source is saved. Its whole tab and
+some macros are then copied into the second tab (the target) with the copy
+dialog's plan, and the target is saved.
 
 Real Excel / PowerPoint then load *both* add-ins at once and are asked:
 
 - the copied macros run under their new names, and each add-in keeps its own
   state (the target's counter is not the source's);
 - a macro name the source still uses resolves to the source alone (no clash);
-- both tabs are on the ribbon Office built, and clicking the copied buttons
-  runs the target's macros, the source's buttons the source's.
+- the copied code compiles against the reference the copy added;
+- (Excel) the copied sheet is in the target under "<name> (<source>)", its
+  formula calls the target's renamed function, its code module is bound to it,
+  and the copied macro reads the copied sheet, not the target's own;
+- both tabs are on the ribbon Office built, the copied one labelled
+  "<label> (<target>)", and clicking the copied buttons runs the target's
+  macros, the source's buttons the source's.
 
 Needs ``VBAAE_LIVE_OFFICE=1`` and the fixtures from
 ``scripts/make_office_fixtures.py``. PowerPoint runs one instance, so its test
@@ -23,6 +31,7 @@ skips when PowerPoint is already open.
 from __future__ import annotations
 
 import io
+import re
 import shutil
 import time
 import tkinter as tk
@@ -40,10 +49,17 @@ from test_live_reload_office import (  # shared live helpers (same folder)
     _switch_to,
 )
 
-from vba_addin_editor.domain.document import ModuleDisplayKind, ModuleDraft, new_module_id
+from vba_addin_editor.adapters.pyopenvba_adapter import PyOpenVBAAdapter
+from vba_addin_editor.domain.document import (
+    LibraryReference,
+    ModuleDisplayKind,
+    ModuleDraft,
+    new_module_id,
+)
 from vba_addin_editor.services import icon_service
 from vba_addin_editor.services import port_service as ps
 from vba_addin_editor.services import ribbon_service as rs
+from vba_addin_editor.services import sheet_copy as sc
 from vba_addin_editor.services import starter_service as ss
 from vba_addin_editor.ui import main_window as mw
 from vba_addin_editor.ui.ribbon_dialogs import ButtonSpec
@@ -54,8 +70,12 @@ pytestmark = [
 ]
 
 PART = "customUI/customUI14.xml"
-SOURCE_TAB, COPIED_TAB = "VBAAE Source", "VBAAE Copied"
-MODULE, CLASS = "CopyMacros", "CopyCounter"
+SOURCE_TAB = "VBAAE Source"
+MODULE, CLASS, SHEETS = "CopyMacros", "CopyCounter", "CopySheets"
+SCRIPTING = LibraryReference(
+    "Scripting", "{420B2830-E718-11CF-893D-00A0C9054228}", 1, 0, 0,
+    "C:\\Windows\\System32\\scrrun.dll", "Microsoft Scripting Runtime",
+)
 CODE = """Option Explicit
 
 Public gHits As Long
@@ -83,6 +103,40 @@ End Function
 
 Private Function ThisName() As String
     ThisName = "copied code"
+End Function
+
+Public Function CopyWords() As Long
+    Dim seen As New Scripting.Dictionary
+    seen("a") = 1
+    seen("b") = 2
+    CopyWords = seen.Count
+End Function
+"""
+SHEET_MODULE_CODE = """Public Function CopyWhere() As String
+    CopyWhere = Me.Name
+End Function
+"""
+SHEET_DATA = (
+    '<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Rate</t></is></c><c r="B1"><v>0.2</v></c></row>'
+    '<row r="2"><c r="A2" t="inlineStr"><is><t>Double</t></is></c><c r="B2"><f>CopyDouble(B1)</f><v>0.4</v></c>'
+    "</row></sheetData>"
+)
+
+
+def _sheet_code(tab: str, code_name: str) -> str:
+    """Excel-only macros: a worksheet function and a macro reading the sheet three ways."""
+    return f"""Option Explicit
+
+Public Function CopyDouble(ByVal x As Double) As Double
+    CopyDouble = 2 * x
+End Function
+
+Public Function CopySheetValue() As Double
+    Dim total As Double
+    total = ThisWorkbook.Worksheets("{tab}").Range("B1").Value
+    total = total + ThisWorkbook.Names("CopyRate").RefersToRange.Value
+    total = total + {code_name}.Range("B1").Value
+    CopySheetValue = total
 End Function
 """
 CLASS_CODE = """Option Explicit
@@ -144,11 +198,48 @@ def _save(window: mw.MainWindow, root, shown: list[str]) -> None:
     assert not window.draft.is_dirty()
 
 
-def _make_source(window: mw.MainWindow, root, shown) -> None:
-    """Macros, a class and a ribbon tab with two buttons, added through the editor."""
+def _add_sheet_data(window: mw.MainWindow) -> tuple[str, str]:
+    """Cells, a formula, a defined name and sheet-module code on the first worksheet, and a
+    module of macros that use them, as a user adds them in the Package XML and Code views."""
+    draft = window.draft
+    book = sc.book_of(draft)
+    assert book is not None
+    sheet = book.worksheets()[0]
+    assert sheet.code_name, "the fixture's first sheet has no code name"
+    part, workbook = draft.xml_part_by_path(sheet.part), draft.xml_part_by_path(book.path)
+    module = draft.find_current(sheet.code_name)
+    assert part is not None and workbook is not None and module is not None
+    sheet_text, found = re.subn(r"<sheetData\s*/>|<sheetData\b.*?</sheetData>", SHEET_DATA, part.text or "",
+                                count=1, flags=re.DOTALL)
+    assert found == 1
+    name = f'<definedName name="CopyRate">{sc.sheet_reference((sheet.name,))}$B$1</definedName>'
+    book_text = workbook.text or ""
+    if "</definedNames>" in book_text:
+        book_text = book_text.replace("</definedNames>", name + "</definedNames>", 1)
+    else:
+        book_text = book_text.replace("</sheets>", f"</sheets><definedNames>{name}</definedNames>", 1)
+    macros = _module(SHEETS, _sheet_code(sheet.name, sheet.code_name), standard=True)
+
+    def edit() -> None:
+        part.text = sheet_text
+        workbook.text = book_text
+        kept = module.body.rstrip("\n")
+        module.body = (kept + "\n\n" if kept.strip() else "") + SHEET_MODULE_CODE
+        draft.modules.append(macros)
+
+    window._batch_edit(edit)
+    return sheet.name, sheet.code_name
+
+
+def _make_source(window: mw.MainWindow, root, shown, *, excel: bool) -> None:
+    """Macros, a class, a reference and a ribbon tab with two buttons, added through the editor
+    (and in Excel, worksheet data and the macros that read it)."""
     draft = window.draft
     code, counter = _module(MODULE, CODE, standard=True), _module(CLASS, CLASS_CODE, standard=False)
     window._batch_edit(lambda: draft.modules.extend([code, counter]))
+    window._batch_edit(lambda: draft.added_references.append(SCRIPTING))
+    if excel:
+        _add_sheet_data(window)
     assert window.apply_starter_ribbon(ss.StarterRibbonSpec(SOURCE_TAB, "Copy Tools"))
     for control_id, label, macro in (("btnCopyHello", "Copy Hello", "CopyHello"), ("btnCopyIcon", "Copy Icon", "CopyIcon")):
         part = draft.xml_part_by_path(PART)
@@ -161,13 +252,13 @@ def _make_source(window: mw.MainWindow, root, shown) -> None:
     _save(window, root, shown)
 
 
-def _copy(window: mw.MainWindow, source_tab, target_tab, monkeypatch) -> ps.PortPlan:
-    """Export the whole tab, two plain macros and the class from the source tab into the target."""
+def _copy(window: mw.MainWindow, source_tab, target_tab, monkeypatch, *, excel: bool) -> ps.PortPlan:
+    """Export the whole tab and some macros (and in Excel the sheet macro) into the target."""
     source = source_tab.draft
     tab = next(c for c in ps.portable_controls(source) if c.element == "tab")
     seen: list[ps.PortPlan] = []
 
-    def ask(src, tgt, *, preselect=(), title=""):
+    def ask(src, tgt, *, preselect=(), title="", everything=False):
         assert src is source and tgt is target_tab.draft
         where = ps.port_targets(tgt, tab)[0]
         items = [
@@ -175,7 +266,10 @@ def _copy(window: mw.MainWindow, source_tab, target_tab, monkeypatch) -> ps.Port
             ps.ExportItem.of_macro(MODULE, "CopyPlain"),
             ps.ExportItem.of_macro(MODULE, "CopyHits"),
             ps.ExportItem.of_macro(MODULE, "CopyWho"),
+            ps.ExportItem.of_macro(MODULE, "CopyWords"),
         ]
+        if excel:
+            items.append(ps.ExportItem.of_macro(SHEETS, "CopySheetValue"))
         plan = ps.plan_export(src, tgt, items, suffix=ps.default_suffix(tgt))
         seen.append(plan)
         return plan
@@ -186,9 +280,6 @@ def _copy(window: mw.MainWindow, source_tab, target_tab, monkeypatch) -> ps.Port
     assert window.active_tab is target_tab
     plan = seen[0]
     assert plan.ok, plan.describe()
-    # A second tab with the same label would be ambiguous to find; a user may rename it too.
-    part = target_tab.draft.xml_part_by_path(PART)
-    window._batch_edit(lambda: setattr(part, "text", part.text.replace(f'label="{SOURCE_TAB}"', f'label="{COPIED_TAB}"')))
     return plan
 
 
@@ -211,7 +302,17 @@ def _check_package(path: Path) -> None:
     assert 'imageMso="HappyFace"' in ribbon
 
 
-def _workflow(root, ui, monkeypatch, tmp_path: Path, fixture: Path, extension: str):
+class Copied:
+    """What the workflow copied, for the checks in Office."""
+
+    def __init__(self, source: Path, target: Path, suffix: str, tab_label: str) -> None:
+        self.source, self.target, self.suffix, self.tab_label = source, target, suffix, tab_label
+        self.sheet = self.code_name = ""  # Excel: the copied sheet's tab and code name
+        self.sheet_count = 0
+
+
+def _workflow(root, ui, monkeypatch, tmp_path: Path, fixture: Path, extension: str) -> Copied:
+    excel = extension == ".xlam"
     source_path = tmp_path / f"CopySource{extension}"
     target_path = tmp_path / f"CopyTarget{extension}"
     shutil.copy2(fixture, source_path)
@@ -219,22 +320,51 @@ def _workflow(root, ui, monkeypatch, tmp_path: Path, fixture: Path, extension: s
     window = mw.MainWindow(root)
     assert window.load_path(target_path) and window.load_path(source_path)
     source_tab, target_tab = window.tab_for_path(source_path), window.tab_for_path(target_path)
-    _make_source(window, root, ui)
-    plan = _copy(window, source_tab, target_tab, monkeypatch)
+    _make_source(window, root, ui, excel=excel)
+    plan = _copy(window, source_tab, target_tab, monkeypatch, excel=excel)
     suffix = ps.default_suffix(target_tab.draft)
-    renames = {old: new for _what, old, new in plan.renames}
-    assert renames["CopyHello"] == f"CopyHello{suffix}" and renames["CopyPlain"] == f"CopyPlain{suffix}"
+    macros = {old: new for what, old, new in plan.renames if what == "macro"}
+    assert macros.get("CopyHello") == f"CopyHello{suffix}", plan.renames
+    assert macros.get("CopyPlain") == f"CopyPlain{suffix}" and macros.get("CopyWords") == f"CopyWords{suffix}"
+    draft = target_tab.draft
+    assert [r.guid for r in draft.added_references] == [SCRIPTING.guid], plan.describe()
+    # Both tabs on one ribbon: the copy is labelled with the target's name.
+    copied = Copied(source_path, target_path, suffix, f"{SOURCE_TAB} ({target_path.stem})")
+    assert f'label="{copied.tab_label}"' in draft.xml_part_by_path(PART).text
+    if excel:
+        book = sc.book_of(draft)
+        source_book = sc.book_of(source_tab.draft)
+        assert book is not None and source_book is not None
+        first = source_book.worksheets()[0]
+        copied.sheet = f"{first.name} ({source_path.stem})"  # the target has a sheet of that name
+        sheet = book.sheet_named(copied.sheet)
+        assert sheet is not None, [s.name for s in book.sheets]
+        copied.code_name, copied.sheet_count = sheet.code_name, len(book.worksheets())
+        assert copied.code_name and copied.code_name.casefold() != first.code_name.casefold()
+        assert macros.get("CopyDouble") == f"CopyDouble{suffix}"  # its formula uses it
+        assert f"<f>CopyDouble{suffix}(B1)</f>" in book.part_text(sheet.part)
+        code = draft.find_current(SHEETS).body
+        assert f'ThisWorkbook.Worksheets("{copied.sheet}")' in code
+        assert f"total = total + {copied.code_name}.Range" in code
+        assert "CopyWhere = Me.Name" in draft.find_current(copied.code_name).body
     _save(window, root, ui)
     _check_package(target_path)
     body = target_tab.draft.find_current(MODULE).body
     assert f"Public Sub CopyPlain{suffix}()" in body and "Private Function ThisName" in body
+    assert "Dim seen As New Scripting.Dictionary" in body
     assert target_tab.draft.find_current(CLASS) is not None
-    return source_path, target_path, suffix
+    assert SCRIPTING.guid in {r.guid for r in PyOpenVBAAdapter().declared_references(target_path)}
+    return copied
 
 
-def _assert_in_office(run, src: str, tgt: str, suffix: str, pid: int, hwnd: int) -> None:
+def _assert_in_office(run, src: str, tgt: str, copied: Copied, pid: int, hwnd: int) -> None:
+    suffix = copied.suffix
     # Copied macros run under their new names; each add-in keeps its own state.
     assert _run_until(lambda: run(f"{tgt}!CopyWho{suffix}"), "copied code") == "copied code"
+    # Both compile against Microsoft Scripting Runtime: the source's saved reference, the
+    # target's added by the copy.
+    assert run(f"{src}!{MODULE}.CopyWords") == 2
+    assert run(f"{tgt}!CopyWords{suffix}") == 2
     run(f"{tgt}!CopyPlain{suffix}")
     assert run(f"{tgt}!CopyHits{suffix}") == 10
     assert run(f"{src}!{MODULE}.CopyHits") == 0
@@ -243,20 +373,38 @@ def _assert_in_office(run, src: str, tgt: str, suffix: str, pid: int, hwnd: int)
     assert run(f"{src}!{MODULE}.CopyHits") == 10 and run(f"{tgt}!CopyHits{suffix}") == 10
     # Both tabs are on the ribbon; each add-in's buttons run its own macros.
     _switch_to(hwnd)
-    assert "CLICKED" in (out := _click(pid, COPIED_TAB, "Copy Hello")), out
+    assert "CLICKED" in (out := _click(pid, copied.tab_label, "Copy Hello")), out
     assert _run_until(lambda: run(f"{tgt}!CopyHits{suffix}"), 11) == 11
-    assert "CLICKED" in (out := _click(pid, COPIED_TAB, "Copy Icon")), out
+    assert "CLICKED" in (out := _click(pid, copied.tab_label, "Copy Icon")), out
     assert _run_until(lambda: run(f"{tgt}!CopyHits{suffix}"), 1011) == 1011
     assert "CLICKED" in (out := _click(pid, SOURCE_TAB, "Copy Hello")), out
     assert _run_until(lambda: run(f"{src}!{MODULE}.CopyHits"), 11) == 11
     assert run(f"{tgt}!CopyHits{suffix}") == 1011
 
 
+def _assert_sheets_in_excel(app, copied: Copied) -> None:
+    """The copied sheet, its formula, name and code module work in the target, apart from the source."""
+    src, tgt, suffix = f"'{copied.source.name}'", f"'{copied.target.name}'", copied.suffix
+    # Tab name, defined name and code name all reach the copied sheet (0.2 three times),
+    # not the target's own sheet of the source's name (empty).
+    assert abs(app.Run(f"{tgt}!CopySheetValue{suffix}") - 0.6) < 1e-9
+    assert abs(app.Run(f"{src}!{SHEETS}.CopySheetValue") - 0.6) < 1e-9
+    # The copied code module is the sheet's own: Me is that worksheet.
+    assert app.Run(f"{tgt}!{copied.code_name}.CopyWhere") == copied.sheet
+    book = app.Workbooks(copied.target.name)
+    assert book.Worksheets.Count == copied.sheet_count
+    cell = book.Worksheets(copied.sheet).Range("B2")
+    assert cell.Formula == f"=CopyDouble{suffix}(B1)"
+    cell.Calculate()
+    assert abs(cell.Value - 0.4) < 1e-9  # the target's renamed function, not #NAME?
+
+
 def test_excel_copy_between_two_open_add_ins(root, ui, monkeypatch, tmp_path: Path):
     fixture = FIXTURES / "xlam" / "RealAddin.xlam"
     if not fixture.exists():
         pytest.skip("run scripts/make_office_fixtures.py")
-    source, target, suffix = _workflow(root, ui, monkeypatch, tmp_path, fixture, ".xlam")
+    copied = _workflow(root, ui, monkeypatch, tmp_path, fixture, ".xlam")
+    source, target = copied.source, copied.target
     import pythoncom
     import win32com.client as com
 
@@ -270,8 +418,9 @@ def test_excel_copy_between_two_open_add_ins(root, ui, monkeypatch, tmp_path: Pa
         for path in (source, target):
             assert app.Workbooks.Open(str(path)).IsAddin
         excel = app
+        _assert_sheets_in_excel(excel, copied)
         _assert_in_office(
-            lambda macro: excel.Run(macro), f"'{source.name}'", f"'{target.name}'", suffix,
+            lambda macro: excel.Run(macro), f"'{source.name}'", f"'{target.name}'", copied,
             _pid(int(app.Hwnd)), int(app.Hwnd),
         )
     finally:
@@ -292,7 +441,8 @@ def test_powerpoint_copy_between_two_open_add_ins(root, ui, monkeypatch, tmp_pat
     before = live_pids("POWERPNT.EXE")
     if before:
         pytest.skip("PowerPoint runs one instance: close it before this test")
-    source, target, suffix = _workflow(root, ui, monkeypatch, tmp_path, fixture, ".ppam")
+    copied = _workflow(root, ui, monkeypatch, tmp_path, fixture, ".ppam")
+    source, target = copied.source, copied.target
     import pythoncom
     import win32com.client as com
     import win32gui
@@ -310,7 +460,7 @@ def test_powerpoint_copy_between_two_open_add_ins(root, ui, monkeypatch, tmp_pat
         assert hwnd, "PowerPoint's window was not found"
         powerpoint = app
         _assert_in_office(
-            lambda macro: powerpoint.Run(macro), source.name, target.name, suffix, _pid(hwnd), hwnd
+            lambda macro: powerpoint.Run(macro), source.name, target.name, copied, _pid(hwnd), hwnd
         )
     finally:
         for addin in list(app.AddIns):

@@ -40,8 +40,10 @@ DATA_RELS = f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationship Id="rId4" Type="{R}/printerSettings" Target="../printerSettings/printerSettings1.bin"/>\
 </Relationships>"""
 
+XR = "http://schemas.microsoft.com/office/spreadsheetml/2014/revision"
+RATES_UID = "{6A1B0C2D-0000-4000-8000-000000000002}"
 RATES_SHEET = f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<worksheet xmlns="{MAIN}" xmlns:r="{R}"><sheetPr codeName="Sheet2"/><dimension ref="A1:B3"/><sheetData>\
+<worksheet xmlns="{MAIN}" xmlns:r="{R}" xmlns:xr="{XR}" xr:uid="{RATES_UID}"><sheetPr codeName="Sheet2"/><dimension ref="A1:B3"/><sheetData>\
 <row r="1"><c r="A1" t="s"><v>3</v></c><c r="B1"><v>0.2</v></c></row>\
 <row r="2"><c r="A2" t="s"><v>4</v></c></row><row r="3"><c r="A3" t="s"><v>5</v></c></row></sheetData>\
 <pageMargins left="0.7" right="0.7" top="0.75" bottom="0.75" header="0.3" footer="0.3"/></worksheet>"""
