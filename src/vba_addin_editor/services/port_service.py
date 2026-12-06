@@ -426,7 +426,7 @@ def _parse_items(body: str, toks: list[_Tok]) -> list[_Item]:
             proc_open = not _ends_procedure(line.toks)
             cur.kind = "proc"
             if not cur.signature:
-                cur.signature = body[line.start : line.end].strip()
+                cur.signature = _header(body, line)
             cur.names.setdefault(cls[1].casefold(), _Name(cls[1], cls[2] != "private", "proc"))
         elif kind in ("type_start", "enum_start"):
             block = kind.split("_")[0]
@@ -2256,8 +2256,8 @@ class _Porter:
         if value.casefold() in self.src_ids:
             self.id_strings.add((mod.name, tok.start))
             return
-        if "<" in value and self._xml_callbacks(mod, tok, add_item):
-            return
+        if self._xml_callbacks(mod, tok, add_item):
+            return  # ribbon XML, or just an attribute of it (' onAction="Pick"'), naming a callback
         match = _MACRO_STRING_RE.match(value)
         if match is not None and self._after_callback_attr(mod, k) and self._macro_string(mod, tok, match, add_item):
             return  # a callback name joined into built ribbon XML after onAction="
@@ -3812,12 +3812,9 @@ def _current_container(target: DocumentDraft, text: str, where: PortTarget) -> r
 
 def _is_macro(item: _Item) -> bool:
     """A Sub without required arguments: runnable by name (Alt+F8, Application.Run, OnKey)."""
-    signature = re.sub(r"'.*$", "", item.signature)
-    if not re.match(r"^(?:(?:Public|Private|Friend|Static)\s+)*Sub\b", signature, re.IGNORECASE):
+    if not re.match(r"^(?:(?:Public|Private|Friend|Static)\s+)*Sub\b", item.signature, re.IGNORECASE):
         return False
-    match = re.search(r"\((.*)\)", signature)
-    params = [p.strip() for p in (match.group(1) if match else "").split(",") if p.strip()]
-    return all(re.match(r"(?i)(Optional|ParamArray)\b", p) for p in params)
+    return all(_word(seg[0]) in ("optional", "paramarray") for seg in _parameter_segments(item.signature))
 
 
 _AUTO_MACROS = frozenset({"auto_open", "auto_close", "auto_activate", "auto_deactivate"})
@@ -3859,19 +3856,61 @@ def _event_names(book: _Module) -> list[str]:
     return [name for item in book.items if item.kind == "proc" for name in _event_names_of(item)]
 
 
+_CONTINUATION_RE = re.compile(r"[ \t]+_[ \t]*\r?\n\s*")
+
+
+def _header(body: str, line: _Line) -> str:
+    """The declaration of the procedure that starts on ``line``, on one line.
+
+    Continued lines are joined, and ``Sub X(a): a.Go: End Sub`` gives
+    ``Sub X(a)``: the code after the first top-level ``:`` is not part of it.
+    """
+    end, depth = line.end, 0
+    for i, tok in enumerate(line.toks):
+        if _is_op(tok, "("):
+            depth += 1
+        elif _is_op(tok, ")"):
+            depth -= 1
+        elif _is_op(tok, ":") and depth <= 0:
+            end = line.toks[i - 1].end if i else line.start
+            break
+    return _CONTINUATION_RE.sub(" ", body[line.start : end]).strip()
+
+
+def _parameter_list(signature: str) -> tuple[str, list[_Tok]]:
+    """The text between a declaration's parentheses (continued lines joined), and its tokens."""
+    toks = _lex(signature)
+    open_ = next((i for i, t in enumerate(toks) if _is_op(t, "(")), None)
+    if open_ is None:
+        return "", []
+    depth = 0
+    for j in range(open_, len(toks)):
+        if _is_op(toks[j], "("):
+            depth += 1
+        elif _is_op(toks[j], ")"):
+            depth -= 1
+            if depth == 0:
+                text = _CONTINUATION_RE.sub(" ", signature[toks[open_].end : toks[j].start])
+                return text.strip(), toks[open_ + 1 : j]
+    return "", []
+
+
 def _parameter_text(signature: str) -> str:
-    match = re.search(r"\((.*)\)", re.sub(r"'.*$", "", signature))
-    return match.group(1).strip() if match else ""
+    return _parameter_list(signature)[0]
+
+
+def _parameter_segments(signature: str) -> list[list[_Tok]]:
+    return _segments(_parameter_list(signature)[1])
 
 
 def _parameter_names(signature: str) -> list[str]:
     names = []
-    for part in _parameter_text(signature).split(","):
-        words = [w for w in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", part)]
-        while words and words[0].casefold() in ("optional", "byval", "byref", "paramarray"):
+    for seg in _parameter_segments(signature):
+        words = [t for t in seg if t.kind == "id"]
+        while words and _word(words[0]) in ("optional", "byval", "byref", "paramarray"):
             words.pop(0)
         if words:
-            names.append(words[0])
+            names.append(words[0].text)
     return names
 
 
@@ -3906,9 +3945,8 @@ _SETTING_CALLS = frozenset({"savesetting", "getsetting", "deletesetting", "getal
 
 def _is_routine(item: _Item) -> bool:
     """A Sub or Function (not a Property): Excel can find it by name."""
-    signature = re.sub(r"'.*$", "", item.signature)
     return bool(
-        re.match(r"^(?:(?:Public|Private|Friend|Static|Global)\s+)*(?:Sub|Function)\b", signature, re.IGNORECASE)
+        re.match(r"^(?:(?:Public|Private|Friend|Static|Global)\s+)*(?:Sub|Function)\b", item.signature, re.IGNORECASE)
     )
 
 
@@ -4121,10 +4159,8 @@ def _call_from(model: _Module, item: _Item, line: str) -> str:
 
 
 def _first_parameter(signature: str) -> str:
-    match = re.search(
-        r"\(\s*(?:(?:ByVal|ByRef|Optional)\s+)*([A-Za-z][A-Za-z0-9_]*)", signature, re.IGNORECASE
-    )
-    return match.group(1) if match else ""
+    names = _parameter_names(signature)
+    return names[0] if names else ""
 
 
 def _swap_prefix(xml: str, src: str, tgt: str) -> str:

@@ -9,6 +9,7 @@ from __future__ import annotations
 import zipfile
 from pathlib import Path
 
+import pytest
 from helpers import make_service
 from pyopenvba import ExcelFile, VBAModuleKind
 
@@ -397,3 +398,70 @@ def test_a_callback_name_joined_into_built_xml_follows_its_rename(tmp_path: Path
     assert 'onAction=" & Chr$(34) & "OnMenuPick3_T" & Chr(34)' in body
     assert not any("old name of a renamed macro" in w for w in plan.warnings), plan.warnings
     assert 'onAction=""" & "OnMenuPick_T" & """/>"' in _body(_saved(target, plan), "Rib")
+
+
+ATTRIBUTE_CODE = '''Option Explicit
+
+Public Sub GetMenuContent(control As IRibbonControl, ByRef content)
+    content = "<menu xmlns=""{ns}"">" & _
+        "<button id=""dynPick"" label=""Pick""" & " onAction=""OnMenuPick""" & "/></menu>"
+End Sub
+
+Public Sub OnMenuPick(control As IRibbonControl)
+End Sub
+'''.replace("{ns}", NS)
+
+
+def test_a_whole_callback_attribute_in_a_string_of_its_own_follows_its_rename(tmp_path: Path):
+    """The built menu XML has ' onAction="OnMenuPick"' as a string by itself (no "<" in it):
+    it still names the callback, so it is renamed with its procedure."""
+    source = _open(tmp_path / "Source.xlam", {"Rib": ATTRIBUTE_CODE}, ribbon=DYNAMIC)
+    target = _open(tmp_path / "Target.xlam", {"Mine": "Public Sub X()\nEnd Sub\n"})
+    tab = next(c for c in ps.portable_controls(source) if c.element == "tab")
+    plan = _export(source, target, ps.ExportItem.of_control(tab, ps.port_targets(target, tab)[0]))
+    body = _body(plan.draft, "Rib")
+    assert "Public Sub OnMenuPick_T(control As IRibbonControl)" in body
+    assert '" onAction=""OnMenuPick_T"""' in body
+    assert 'onAction=""OnMenuPick""' not in body
+    assert '" onAction=""OnMenuPick_T"""' in _body(_saved(target, plan), "Rib")
+
+
+@pytest.mark.parametrize(
+    "declaration",
+    [
+        "Public Sub OnRibbonLoad(ByVal ribbon _\n        As IRibbonUI)",
+        "Public Sub OnRibbonLoad( _\n        ByVal ribbon As IRibbonUI _\n    )",
+    ],
+)
+def test_a_target_onload_declared_over_several_lines_keeps_its_parameter(tmp_path: Path, declaration: str):
+    """The wrapper the ribbon now calls declares the same parameter the old onLoad has, so
+    passing it on compiles under Option Explicit."""
+    code = ON_LOAD_CODE.format("Mine").replace("Public Sub OnRibbonLoad(ribbon As IRibbonUI)", declaration)
+    source = _open(tmp_path / "Source.xlam", {"Rib": ON_LOAD_CODE.format("Edge")}, ribbon=ON_LOAD.format("Edge"))
+    target = _open(tmp_path / "Target.xlam", {"Rib": code}, ribbon=ON_LOAD.format("Mine"))
+    tab = next(c for c in ps.portable_controls(source) if c.element == "tab")
+    plan = _export(source, target, ps.ExportItem.of_control(tab, ps.port_targets(target, tab)[0]))
+    own = _body(plan.draft, "Rib")
+    assert f"{declaration}\n    Set gRibbon = ribbon\n    RibbonLoaded" in own
+    assert "Public Sub OnRibbonLoad_T(ByVal ribbon As IRibbonUI)\n    OnRibbonLoad ribbon\nEnd Sub" in own
+    assert 'onLoad="OnRibbonLoad_T"' in plan.draft.xml_part_by_path(PART).text
+    assert "Public Sub OnRibbonLoad_T(ByVal ribbon As IRibbonUI)" in _body(_saved(target, plan), "Rib")
+
+
+def test_a_one_line_target_onload_runs_its_code_once(tmp_path: Path):
+    """Sub OnRibbonLoad(ribbon As IRibbonUI): Call RecordLoad(ribbon): End Sub. The wrapper
+    only calls it: its code is not copied into the wrapper as well, which ran it twice."""
+    code = ON_LOAD_CODE.format("Mine").replace(
+        "Public Sub OnRibbonLoad(ribbon As IRibbonUI)\n    Set gRibbon = ribbon\nEnd Sub",
+        "Public Sub RecordLoad(r As IRibbonUI)\n    Set gRibbon = r\nEnd Sub\n\n"
+        "Public Sub OnRibbonLoad(ribbon As IRibbonUI): Call RecordLoad(ribbon): End Sub",
+    )
+    source = _open(tmp_path / "Source.xlam", {"Rib": ON_LOAD_CODE.format("Edge")}, ribbon=ON_LOAD.format("Edge"))
+    target = _open(tmp_path / "Target.xlam", {"Rib": code}, ribbon=ON_LOAD.format("Mine"))
+    tab = next(c for c in ps.portable_controls(source) if c.element == "tab")
+    plan = _export(source, target, ps.ExportItem.of_control(tab, ps.port_targets(target, tab)[0]))
+    own = _body(plan.draft, "Rib")
+    assert own.count("RecordLoad(ribbon)") == 1, own
+    assert "Public Sub OnRibbonLoad(ribbon As IRibbonUI)\n    Call RecordLoad(ribbon)\n    RibbonLoaded" in own
+    assert "Public Sub OnRibbonLoad_T(ribbon As IRibbonUI)\n    OnRibbonLoad ribbon\nEnd Sub" in own
+    assert _body(_saved(target, plan), "Rib").count("RecordLoad(ribbon)") == 1
