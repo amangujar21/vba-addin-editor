@@ -70,6 +70,6 @@ Layers under `src/vba_addin_editor/`. **Read `docs/architecture.md` before worki
 ## Project state
 
 - `README.md` holds user-facing behavior, the safety model and the release gate. Code comments cite "plan N.N" sections from plans removed from the tree (in git history before this file was added).
-- Last full live-gate pass: 0.15.2 (incl. `test_live_export_edges.py`; PowerPoint needs "Trust access to the VBA project object model" for it); 0.15.3, 0.15.4, 0.15.5, 0.15.6 and 0.16.0 were not run live. Per-version history is in `docs/architecture.md`.
+- Last full live-gate pass: 0.15.2 (incl. `test_live_export_edges.py`; PowerPoint needs "Trust access to the VBA project object model" for it); 0.15.3, 0.15.4, 0.15.5, 0.15.6, 0.16.0 and 0.16.1 were not run live. Per-version history is in `docs/architecture.md`.
 - `-Release` still fails on pre-existing pyright errors (25), so releases are `-Onefile` dev builds from the GitHub workflow.
 - Known bug: a module body starting with a blank line fails candidate verification ("Body mismatch"; `split_attribute_header` drops it on re-read). The save is refused; the original is untouched.
