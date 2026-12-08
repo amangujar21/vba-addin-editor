@@ -149,6 +149,33 @@ def edit_layout(
     return edited
 
 
+def forms_with_caption_line(draft: DocumentDraft) -> list[ModuleDraft]:
+    """Forms Excel shows with their caption as a line of text inside them.
+
+    Earlier versions made every new form (and every form whose caption was
+    edited) this way; ``remove_caption_lines`` repairs them.
+    """
+    found: list[ModuleDraft] = []
+    for module in forms(draft):
+        design = design_of(draft, module)
+        if design is not None and not design.problem and pa.has_record_caption(design):
+            found.append(module)
+    return found
+
+
+def remove_caption_lines(draft: DocumentDraft) -> list[str]:
+    """Drop that line from every form that has it; the names of the forms changed.
+
+    Only the form's own record loses its caption: the title bar keeps it, and
+    nothing else in the layout changes.
+    """
+    fixed: list[str] = []
+    for module in forms_with_caption_line(draft):
+        edit_layout(draft, module, lambda _editor: None)  # every edit drops it
+        fixed.append(module.current_name)
+    return fixed
+
+
 def next_control_name(design: FormDesignSnapshot | None, kind: str) -> str:
     taken = {c.name.casefold() for c in design.walk()} if design is not None else set()
     stem = _NAME_STEMS.get(kind, kind)

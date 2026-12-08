@@ -1583,7 +1583,30 @@ def new_form_storage(name: str, caption: str, code_page: int, *, width: float | 
     cfb = _scratch_cfb()
     header = create_form(cfb, name, caption=caption, width=width, height=height, code_page=code_page)
     cfb = CFB.from_bytes(cfb.to_bytes())
-    return _read_storage(cfb, [name]), to_editor_text(header)
+    # create_form also puts the caption on the form's own record, which Excel
+    # draws as a line of text at the top of the form: an edit drops it.
+    storage = edit_form_storage(_read_storage(cfb, [name]), name, code_page, lambda _editor: None)
+    return storage, to_editor_text(header)
+
+
+def drop_record_caption(form: Any) -> bool:
+    """Clear the caption on the form's own record; True if it had one.
+
+    A form has two captions (pyOpenVBA's ``VBAForm.set_property``): the
+    ``\x03VBFrame`` header's, which is the title bar, and its record's, which
+    Excel draws like a Frame's caption, as a line of text at the top inside
+    the form that pushes its controls down. Forms made in Excel have none;
+    pyOpenVBA writes it on every new form and caption edit. The header's stays.
+    """
+    if form.get("Caption") is None:
+        return False
+    form.set_property("Caption", None)
+    return True
+
+
+def has_record_caption(design: FormDesignSnapshot) -> bool:
+    """True when the form shows a caption line inside it (see ``drop_record_caption``)."""
+    return any(name == "Caption" for name, _value in design.properties)
 
 
 class FormLayoutEditor:
@@ -1612,6 +1635,7 @@ class FormLayoutEditor:
 
     # the form itself
     def set_form_caption(self, text: str) -> None:
+        # Sets the title bar and the record's caption; edit_form_storage drops the latter.
         self._form.set_property("Caption", text)
 
     def set_form_size(self, width: float, height: float) -> None:
@@ -1716,6 +1740,7 @@ def edit_form_storage(storage: FormStorage, name: str, code_page: int, edit) -> 
     except Exception as exc:
         raise AdapterError(f"The layout of {name} could not be read: {exc}") from exc
     edit(FormLayoutEditor(form, code_page))
+    drop_record_caption(form)
     # The designer header's TypeInfoVer names the type information VBA compiled
     # for the form's controls. Left in place after an edit, Excel refuses the
     # form ("The ActiveX Designer's Type Information does not match what was

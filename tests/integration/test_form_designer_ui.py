@@ -7,8 +7,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from conftest import build_form_source, build_xlam
+from conftest import build_form_source, build_xlam, build_xlam_with_caption_line
 
+from vba_addin_editor.services import form_service as fs
 from vba_addin_editor.services.document_service import DocumentService
 from vba_addin_editor.ui import main_window as mw
 from vba_addin_editor.ui.main_window import MainWindow
@@ -173,3 +174,48 @@ def test_font_fields_only_for_controls_that_keep_a_font(window: MainWindow, work
     _commit(designer, "size", "12")
     assert designer.control().font[1] == 12
     assert errors == []
+
+
+def test_open_offers_to_remove_the_caption_line(window: MainWindow, tmp_path: Path, monkeypatch):
+    path = build_xlam_with_caption_line(tmp_path / "work" / "Old.xlam")
+    asked: list[str] = []
+    monkeypatch.setattr(mw.messagebox, "askyesno", lambda _t, msg: asked.append(msg) or True)
+    window.load_path(path)
+    draft = window.draft
+    assert draft is not None
+    assert len(asked) == 1 and "frmOld" in asked[0] and "line of text" in asked[0]
+    assert fs.forms_with_caption_line(draft) == [] and draft.is_dirty()
+    assert "Removed the caption line from frmOld" in window.status.cget("text")
+
+    window.undo()
+    assert [m.current_name for m in fs.forms_with_caption_line(draft)] == ["frmOld"]
+    assert not draft.is_dirty()
+    window.redo()
+    assert fs.forms_with_caption_line(draft) == []
+
+    result = window.save_service.save_addin(draft)
+    assert result.kind == "success", result
+    assert fs.forms_with_caption_line(DocumentService().open(path)) == []
+
+
+def test_declined_repair_stays_on_the_menu(window: MainWindow, tmp_path: Path, monkeypatch):
+    path = build_xlam_with_caption_line(tmp_path / "work" / "Old.xlam")
+    monkeypatch.setattr(mw.messagebox, "askyesno", lambda *_a: False)
+    window.load_path(path)
+    draft = window.draft
+    assert draft is not None and not draft.is_dirty()
+    assert [m.current_name for m in fs.forms_with_caption_line(draft)] == ["frmOld"]
+
+    assert window.remove_form_caption_lines()
+    assert fs.forms_with_caption_line(draft) == []
+    shown: list[str] = []
+    monkeypatch.setattr(mw.messagebox, "showinfo", lambda _t, msg: shown.append(msg))
+    assert not window.remove_form_caption_lines()
+    assert shown == ["No UserForm shows a caption line."]
+
+
+def test_no_offer_for_forms_made_in_excel(window: MainWindow, work_xlam_with_form: Path, monkeypatch):
+    asked: list[str] = []
+    monkeypatch.setattr(mw.messagebox, "askyesno", lambda _t, msg: asked.append(msg) or True)
+    window.load_path(work_xlam_with_form)
+    assert asked == [] and window.draft is not None and not window.draft.is_dirty()

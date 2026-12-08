@@ -14,6 +14,7 @@ from pyopenvba.vba import parse_project_stream
 from vba_addin_editor.adapters.pyopenvba_adapter import (
     AdapterError,
     PyOpenVBAAdapter,
+    has_record_caption,
     vba_entry_for,
 )
 from vba_addin_editor.domain.capabilities import (
@@ -87,7 +88,7 @@ def test_open_reads_form_layout(work_xlam_with_form: Path):
 
     (design,) = draft.baseline.forms
     assert design.name == "EntryForm" and design.problem is None
-    assert dict(design.properties)["Caption"] == "Entry"
+    assert design.caption == "Entry" and not has_record_caption(design)
     assert [c.name for c in design.controls] == ["fraMain", "cmdOK"]
     frame = design.controls[0]
     assert frame.kind == "MSForms.Frame"

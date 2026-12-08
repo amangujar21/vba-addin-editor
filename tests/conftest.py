@@ -65,6 +65,16 @@ def build_xlam_with_class(path: Path, *, stream_name: str | None = None) -> Path
     return path
 
 
+def excel_made_form(form):
+    """``form`` as Excel makes one: its caption is the title bar's alone.
+
+    pyOpenVBA's ``add_form`` also puts it on the form's own record, which
+    Excel draws as a line of text at the top inside the form.
+    """
+    form.set_property("Caption", None)
+    return form
+
+
 def build_xlam_with_form(path: Path) -> Path:
     """Synthetic XLAM with Module1 plus UserForm EntryForm (a frame holding a textbox, a button)."""
     with ExcelFile.create_new(path) as host:
@@ -73,12 +83,23 @@ def build_xlam_with_form(path: Path) -> Path:
             'Public Const TEST_BUILD As String = "ORIGINAL"\r\n'
             "Public Sub Hello()\r\n    EntryForm.Show\r\nEnd Sub\r\n",
         )
-        form = host.add_form("EntryForm", caption="Entry")
+        form = excel_made_form(host.add_form("EntryForm", caption="Entry"))
         form.add_control("Frame", "fraMain")
         form.add_control("TextBox", "txtName", container="fraMain")
         form.add_control("CommandButton", "cmdOK")
         form.control("cmdOK").set_property("Caption", "OK")
         host.set_module("EntryForm", "Private Sub cmdOK_Click()\r\n    Unload Me\r\nEnd Sub\r\n")
+        host.save()
+    return path
+
+
+def build_xlam_with_caption_line(path: Path) -> Path:
+    """Synthetic XLAM with UserForm frmOld as earlier versions made forms: its
+    caption also on its record, which Excel shows as a line inside the form."""
+    build_xlam(path)
+    with ExcelFile(path) as host:
+        form = host.add_form("frmOld", caption="frmOld")
+        form.add_control("CommandButton", "cmdGo", left=12, top=12)
         host.save()
     return path
 
@@ -100,7 +121,7 @@ def build_form_source(path: Path) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     with ExcelFile.create_new(path) as host:
         host.vba_project().add_module("Helpers", FORM_SOURCE_HELPERS)
-        form = host.add_form("EntryForm", caption="Entry")
+        form = excel_made_form(host.add_form("EntryForm", caption="Entry"))
         form.add_control("Frame", "fraMain")
         form.add_control("TextBox", "txtName", container="fraMain")
         form.add_control("CommandButton", "cmdOK", left=120, top=90)
@@ -120,7 +141,7 @@ def build_xlam_with_orphan_form(path: Path) -> Path:
 
     build_xlam_with_form(path)
     with ExcelFile(path) as host:
-        host.add_form("StaleForm", caption="Stale").add_control("CommandButton", "cmdGo")
+        excel_made_form(host.add_form("StaleForm", caption="Stale")).add_control("CommandButton", "cmdGo")
         host.save()
     real = host_mod.form_names
     with ExcelFile(path) as host:
