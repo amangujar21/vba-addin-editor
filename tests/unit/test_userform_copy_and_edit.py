@@ -12,7 +12,9 @@ from conftest import (
     build_port_source,
     build_pptm,
     build_xlam,
+    build_xlam_with_caption_line,
     build_xlam_with_form,
+    excel_made_form,
 )
 from helpers import make_service
 from pyopenvba import ExcelFile
@@ -129,7 +131,7 @@ def test_second_copy_is_renamed_and_reuses_identical_code(tmp_path: Path, source
 def test_ribbon_button_that_shows_a_form_brings_the_form(tmp_path: Path):
     src_path = build_port_source(tmp_path / "src" / "Source.xlam")
     with ExcelFile(src_path) as host:
-        form = host.add_form("ReportForm", caption="Report")
+        form = excel_made_form(host.add_form("ReportForm", caption="Report"))
         form.add_control("Label", "lblInfo")
         host.save()
     source = _open(src_path)
@@ -183,6 +185,55 @@ def test_new_blank_form_saves_as_a_form(tmp_path: Path):
     design = reopened.baseline.form("UserForm1")
     assert design.caption == "Hello"
     assert [c.name for c in design.controls] == ["CommandButton1"]
+
+
+def test_new_form_has_no_caption_line_inside(tmp_path: Path):
+    # Excel draws a caption on the form's own record as a line of text at the
+    # top inside the form; a new form keeps its caption for the title bar only.
+    path = build_xlam(tmp_path / "work" / "Blank.xlam")
+    draft = _open(path)
+    module = fs.add_blank_form(draft, "frmOptions")
+    design = fs.design_of(draft, module)
+    assert design is not None and design.caption == "frmOptions"
+    assert not pa.has_record_caption(design)
+    _save(draft)
+
+    design = _open(path).baseline.form("frmOptions")
+    assert design.caption == "frmOptions" and not pa.has_record_caption(design)
+
+
+def test_caption_edit_changes_the_title_bar_only(tmp_path: Path):
+    draft = _open(build_xlam_with_form(tmp_path / "work" / "Form.xlam"))
+    module = draft.find_current("EntryForm")
+    fs.edit_layout(draft, module, lambda e: e.set_form_caption("Aging Formatter"))
+    design = fs.design_of(draft, module)
+    assert design.caption == "Aging Formatter" and not pa.has_record_caption(design)
+
+
+def test_caption_line_is_found_and_removed(tmp_path: Path):
+    path = build_xlam_with_caption_line(tmp_path / "work" / "Old.xlam")
+    draft = _open(path)
+    assert [m.current_name for m in fs.forms_with_caption_line(draft)] == ["frmOld"]
+    before = draft.baseline.form("frmOld")
+
+    assert fs.remove_caption_lines(draft) == ["frmOld"]
+    assert fs.forms_with_caption_line(draft) == [] and draft.is_dirty()
+    assert fs.remove_caption_lines(draft) == []
+    _save(draft)
+
+    reopened = _open(path)
+    after = reopened.baseline.form("frmOld")
+    assert not pa.has_record_caption(after) and after.caption == "frmOld"
+    assert (after.width, after.height) == (before.width, before.height)
+    assert [(c.name, c.left, c.top, c.width, c.height) for c in after.controls] == [
+        (c.name, c.left, c.top, c.width, c.height) for c in before.controls
+    ]
+    assert fs.forms_with_caption_line(reopened) == []
+
+
+def test_forms_made_in_excel_need_no_repair(tmp_path: Path):
+    draft = _open(build_xlam_with_form(tmp_path / "work" / "Form.xlam"))
+    assert fs.forms_with_caption_line(draft) == []
 
 
 def _excel_style_msforms_reference(path: Path) -> None:

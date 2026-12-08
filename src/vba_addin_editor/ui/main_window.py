@@ -375,6 +375,9 @@ class MainWindow(TabsMixin):
         module_menu.add_command(
             label="Import UserForm from Another Add-in…", command=self.import_userform
         )
+        module_menu.add_command(
+            label="Remove Caption Line from UserForms", command=self.remove_form_caption_lines
+        )
         module_menu.add_command(label="Rename…", command=self.rename_module)
         module_menu.add_command(label="Delete", command=self.delete_module)
         module_menu.add_command(
@@ -1949,6 +1952,7 @@ class MainWindow(TabsMixin):
             self._remember_recent(path)
         self.status.config(text=f"Opened {path.name}")
         self._offer_icon_repair()
+        self._offer_form_caption_repair()
         return True
 
     # -- new file / first ribbon -------------------------------------------------------
@@ -2086,6 +2090,42 @@ class MainWindow(TabsMixin):
             "Repair them now? Nothing is written until you save.",
         ):
             self.repair_ribbon_icons()
+
+    def _offer_form_caption_repair(self) -> None:
+        """Earlier versions made forms that Excel shows with a caption line inside: offer the fix."""
+        if self.draft is None:
+            return
+        names = [m.current_name for m in fs.forms_with_caption_line(self.draft)]
+        if not names:
+            return
+        if messagebox.askyesno(
+            APP_NAME,
+            f"Excel shows {', '.join(names)} with a line of text at the top inside the form "
+            "(an earlier version of this editor wrote the caption there too).\n\n"
+            "Remove that line now? The title bar keeps its caption. "
+            "Nothing is written until you save.",
+        ):
+            self.remove_form_caption_lines()
+
+    def remove_form_caption_lines(self) -> bool:
+        """Drop the caption line Excel draws inside forms an earlier version made."""
+        draft = self.draft
+        if draft is None or self._saving:
+            return False
+        self._flush_all_editors()
+        if not fs.forms_with_caption_line(draft):
+            messagebox.showinfo(APP_NAME, "No UserForm shows a caption line.")
+            return False
+        fixed: list[str] = []
+        try:
+            self._batch_edit(lambda: fixed.extend(fs.remove_caption_lines(draft)))
+        except fs.FormError as exc:
+            self.show_error(str(exc))
+            return False
+        self.status.config(
+            text=f"Removed the caption line from {', '.join(fixed)}. Nothing is written until Save File."
+        )
+        return True
 
     def repair_ribbon_icons(self) -> bool:
         """Relink custom icons an earlier version saved with a type Office ignores."""
