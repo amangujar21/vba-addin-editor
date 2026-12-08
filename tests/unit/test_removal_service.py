@@ -573,3 +573,52 @@ def test_an_onaction_naming_this_workbook_runs_its_macro(blank):
         Utilities="Public Sub Tally()\nEnd Sub\n",
     )
     assert [c.name for c in _plan(blank, "btnA").candidates] == ["ModA", "Utilities"]
+
+
+def test_a_named_macro_argument_runs_only_for_a_runner(blank):
+    _use(
+        blank,
+        _ribbon('<button id="btnA" label="A" onAction="RunA"/>'),
+        ModA=(
+            "Public Sub RunA(control As IRibbonControl)\n"
+            '    LogLabel Macro:="\'Blank.xlam\'!Utilities.Tally"\n'
+            '    LogLabel Procedure:="Deferred.Later"\n'
+            "End Sub\n\n"
+            "Public Sub LogLabel(Optional Macro As String, Optional Procedure As String)\n"
+            "    Debug.Print Macro, Procedure\nEnd Sub\n"
+        ),
+        Utilities="Public Sub Tally()\nEnd Sub\n",
+        Deferred="Public Sub Later()\nEnd Sub\n",
+    )
+    assert [c.name for c in _plan(blank, "btnA").candidates] == ["ModA"]
+    # Given to Run, OnTime or MacroOptions by name, it is the macro run.
+    mod_a = blank.find_current("ModA")
+    mod_a.body = (
+        "Public Sub RunA(control As IRibbonControl)\n"
+        '    x = Application.Run(Macro:="\'Blank.xlam\'!Utilities.Tally")\n'
+        '    Application.OnTime Now + TimeValue("00:00:01"), Procedure:="Deferred.Later"\n'
+        "End Sub\n"
+    )
+    assert [c.name for c in _plan(blank, "btnA").candidates] == ["ModA", "Utilities", "Deferred"]
+
+
+def test_a_variable_named_like_a_module_hides_its_members(blank):
+    _use(
+        blank,
+        _ribbon('<button id="btnA" label="A" onAction="RunA"/>'),
+        ModA=(
+            "Private Totals As New Collection\n\n"
+            "Public Sub RunA(control As IRibbonControl)\n"
+            "    Dim Utilities As New Collection\n"
+            "    Utilities.Add 42\n"
+            "    Totals.Add 1\n"
+            "End Sub\n"
+        ),
+        Utilities="Public Sub Add(n)\nEnd Sub\n",
+        Totals="Public Sub Add(n)\nEnd Sub\n",
+    )
+    assert [c.name for c in _plan(blank, "btnA").candidates] == ["ModA"]
+    # The module itself, qualified by its name, is still meant.
+    mod_a = blank.find_current("ModA")
+    mod_a.body = mod_a.body.replace("    Dim Utilities As New Collection\n", "")
+    assert [c.name for c in _plan(blank, "btnA").candidates] == ["ModA", "Utilities"]

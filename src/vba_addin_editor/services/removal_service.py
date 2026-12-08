@@ -352,8 +352,17 @@ class RemovalPlan:
 # Calls whose argument at this position (counted from 0) is the name of a macro to run:
 # Application.Run "Macro", args; OnTime When, "Macro"; OnKey "^q", "Macro"; ...
 _RUNNER_ARGUMENT = {"run": 0, "ontime": 1, "onkey": 1, "onundo": 1, "onrepeat": 1, "macrooptions": 0}
-# Named arguments (Name:="Macro") that hold the name of a macro to run.
-_RUNNER_NAMED = frozenset({"macro", "procedure", "onaction"})
+# The named argument (Name:="Macro") of each such call that holds the macro to run;
+# MenuItems.Add OnAction:= too. The same name given to any other routine is data.
+_RUNNER_NAMED = {
+    "run": "macro",
+    "macrooptions": "macro",
+    "ontime": "procedure",
+    "onkey": "procedure",
+    "onundo": "procedure",
+    "onrepeat": "procedure",
+    "add": "onaction",
+}
 
 
 def _tok(toks: list[_Tok], j: int) -> _Tok | None:
@@ -392,7 +401,8 @@ def _runs_macro(mod: _Module, k: int, last: int | None = None) -> bool:
         return False  # part of an expression: name & ".Proc"
     prev = _tok(toks, k - 1)
     if _is_op(prev, ":="):
-        return _word(_tok(toks, k - 2)) in _RUNNER_NAMED
+        call = _named_call(toks, k - 2)
+        return call is not None and _RUNNER_NAMED.get(call) == _word(_tok(toks, k - 2))
     if not (prev is not None and (prev.kind == "id" or any(_is_op(prev, op) for op in ("(", ",", "=")))):
         return False
     depth, commas = 0, 0
@@ -414,6 +424,27 @@ def _runs_macro(mod: _Module, k: int, last: int | None = None) -> bool:
                 return _RUNNER_ARGUMENT[_word(tok)] == commas
         j -= 1
     return False
+
+
+def _named_call(toks: list[_Tok], j: int) -> str | None:
+    """The routine (casefolded) whose named argument is token ``j`` (``Name`` of
+    ``Name:=``): the word before the call's parenthesis, or a runner the statement calls
+    without one (Application.OnTime Now, Procedure:="X"). None when it is another
+    routine called without parentheses (LogLabel Macro:="X")."""
+    depth = 0
+    j -= 1
+    while j >= 0 and toks[j].kind != "nl" and not (_is_op(toks[j], ":") and depth == 0):
+        tok = toks[j]
+        if _is_op(tok, ")"):
+            depth += 1
+        elif _is_op(tok, "("):
+            if depth == 0:
+                return _word(_tok(toks, j - 1)) or None
+            depth -= 1
+        elif depth == 0 and _word(tok) in _RUNNER_NAMED and not _is_op(_tok(toks, j + 1), ":="):
+            return _word(tok)
+        j -= 1
+    return None
 
 
 def _loads_form(toks: list[_Tok], j: int) -> bool:
@@ -638,6 +669,23 @@ class _Graph:
         i = bisect.bisect_right(starts, k) - 1
         return i >= 0 and k < scopes[i][1] and mod.toks[k].text.casefold() in scopes[i][2]
 
+    def member_of_variable(self, mod: _Module, k: int) -> bool:
+        """True when identifier token ``k`` is a member of a variable that shares a module's
+        name: ``Dim Utilities As New Collection: Utilities.Add 42`` is not Utilities.Add."""
+        toks = mod.toks
+        if not (_is_op(_tok(toks, k - 1), ".") or _is_op(_tok(toks, k - 1), "!")):
+            return False
+        q = k - 2
+        qual = _tok(toks, q)
+        if qual is None or qual.kind != "id" or _is_op(_tok(toks, q - 1), ".") or _is_op(_tok(toks, q - 1), "!"):
+            return False
+        if self.is_local(mod, q):
+            return True
+        key = qual.text.casefold()
+        return key != mod.name.casefold() and any(
+            it.names[key].what in ("var", "const") for it in mod.by_name.get(key, [])
+        )
+
     def resolve(self, mod: _Module, k: int) -> list[_Ref]:
         """What identifier token ``k`` refers to; as a type (Dim Report As New Report), only
         a class, UserForm, Type or Enum, never a variable that shares the name."""
@@ -690,7 +738,7 @@ class _Graph:
             if tok.kind == "id":
                 if _loads_form(mod.toks, k):
                     self._form_loaded(mod, k, add)
-                if self.is_local(mod, k):
+                if self.is_local(mod, k) or self.member_of_variable(mod, k):
                     continue
                 for ref in self.resolve(mod, k):
                     target = ref.module
