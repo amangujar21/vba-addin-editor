@@ -4128,6 +4128,7 @@ class MainWindow(TabsMixin):
                 APP_NAME, "Select the ribbon control to delete in the Ribbon view first (Ctrl+2)."
             )
             return False
+        self._flush_all_editors()  # the plan is checked against the code when it is applied
         try:
             plan = rms.plan_removal(draft, part.path, [e.start for e in chosen])
         except rms.RemovalError as exc:

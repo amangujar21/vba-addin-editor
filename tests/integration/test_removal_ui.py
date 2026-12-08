@@ -152,3 +152,32 @@ def test_header_menu_has_the_command(window):
         if menu.type(i) == "command"
     }
     assert {"Delete Control with Its Code…", "Delete with Its Code…"} <= labels
+
+
+def test_dialog_lists_property_accessors_once(tmp_path: Path, monkeypatch):
+    # Property Get and Let of one name, both only the deleted button's: one row, not two
+    # rows with the same id (which Tk refuses, so the dialog never opened).
+    from vba_addin_editor.services import removal_service as rm
+
+    draft = DocumentService().open(build_port_source(tmp_path / "Source.xlam"))
+    module = draft.find_current("RibbonCode")
+    module.body = module.body.replace(
+        "Sub Unrelated(control As IRibbonControl)\n",
+        "Sub Unrelated(control As IRibbonControl)\n    Limit = Limit + 1\n",
+    ) + "\nPublic Property Get Limit() As Long\nEnd Property\n\nPublic Property Let Limit(ByVal v As Long)\nEnd Property\n"
+    text = draft.xml_part_by_path(PART).text
+    start = next(e.start for e in rs.element_tree(text) if e.attr("id") == "btnOther")
+    plan = rm.plan_removal(draft, PART, [start])
+    assert "p:ribboncode.limit" in plan.default_ticks()
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        pytest.skip("no display")
+    root.withdraw()
+    try:
+        dialog = rmd.RemovalDialog(root, plan)
+        assert dialog.tree.exists("p:ribboncode.limit")
+        dialog.confirm()
+        assert dialog.result == frozenset(plan.default_ticks())
+    finally:
+        root.destroy()

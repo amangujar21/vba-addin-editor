@@ -289,3 +289,155 @@ def test_a_stale_plan_changes_nothing(source):
 )
 def test_cut_spans_leaves_tidy_code(body, span, expected):
     assert rm.cut_spans(body, [span]) == expected
+
+
+# -- review of 0.16.0: nothing unseen goes, nothing unrelated is picked ----------------------
+
+
+def _two_buttons(blank, run_a: str, run_b: str = "    MsgBox 1\n", **modules: str):
+    return _use(
+        blank,
+        _ribbon('<button id="btnA" label="A" onAction="RunA"/>', '<button id="btnB" label="B" onAction="RunB"/>'),
+        ModA=f"Public Sub RunA(control As IRibbonControl)\n{run_a}End Sub\n",
+        ModB=f"Public Sub RunB(control As IRibbonControl)\n{run_b}End Sub\n",
+        **modules,
+    )
+
+
+def test_a_procedure_in_an_if_block_shows_the_block(blank):
+    _two_buttons(
+        blank,
+        "    Exports.ExportOne\n",
+        "    Exports.Keep\n",
+        Exports=(
+            "Public Sub Keep()\nEnd Sub\n\n"
+            "#If VBA7 Then\nPublic Sub ExportOne()\nEnd Sub\n\nPublic Sub ExportTwo()\nEnd Sub\n#End If\n"
+        ),
+    )
+    plan = _plan(blank, "btnA")
+    exports = plan.candidate("Exports")
+    assert exports.shared and exports.used == ("ExportOne",)
+    assert set(exports.unrelated) == {"Keep", "ExportTwo"}
+    (orphan,) = exports.orphans
+    assert orphan.label == "Exports.ExportOne" and orphan.together == ("ExportTwo",)
+    assert "ExportTwo" in orphan.display
+    assert orphan.key not in plan.default_ticks()  # never without the user's own tick
+    assert plan.doubts({orphan.key}) == {orphan.key: ["ExportTwo in the same #If block goes with it"]}
+    rm.apply_removal(blank, plan, {"moda", orphan.key})
+    body = blank.find_current("Exports").body
+    assert "Sub Keep" in body and "ExportOne" not in body and "ExportTwo" not in body
+
+
+def test_locals_and_parameters_hide_project_names(blank):
+    _use(
+        blank,
+        _ribbon('<button id="btnA" label="A" onAction="RunA"/>'),
+        ModA=(
+            "Public Sub RunA(control As IRibbonControl)\n"
+            "    Dim Totals As Long: Static Count As Long\n"
+            "    Totals = 5: Count = Count + 1\n"
+            "    Inner Totals\n"
+            "End Sub\n\n"
+            "Private Sub Inner(ByVal Scale As Long)\n    Debug.Print Scale\nEnd Sub\n"
+        ),
+        MathTools="Public Function Totals() As Long\nEnd Function\n",
+        Counters="Public Count As Long\n",
+        Geometry="Public Function Scale() As Long\nEnd Function\n",
+    )
+    plan = _plan(blank, "btnA")
+    assert [c.name for c in plan.candidates] == ["ModA"]
+    # Qualified, the module's own name is still meant.
+    mod_a = blank.find_current("ModA")
+    mod_a.body = mod_a.body.replace("    Inner Totals\n", "    Inner MathTools.Totals\n")
+    assert [c.name for c in _plan(blank, "btnA").candidates] == ["ModA", "MathTools"]
+
+
+def test_only_the_macro_argument_of_run_names_a_macro(blank):
+    _use(
+        blank,
+        _ribbon('<button id="btnA" label="A" onAction="RunA"/>'),
+        ModA=(
+            "Public Sub RunA(control As IRibbonControl)\n"
+            '    Application.Run "ProcessTag", "Tally"\n'
+            '    x = Application.Run("Tags.Lookup", "Recount")\n'
+            '    Application.Run "\'Other.xlam\'!Utilities.Tidy"\n'
+            '    Application.OnTime Now + TimeValue("00:00:01"), "Later"\n'
+            "End Sub\n"
+        ),
+        Tags="Public Sub ProcessTag(name As String)\nEnd Sub\n\nPublic Function Lookup(n)\nEnd Function\n",
+        Counts="Public Sub Tally()\nEnd Sub\n\nPublic Sub Recount()\nEnd Sub\n",
+        Utilities="Public Sub Tidy()\nEnd Sub\n",
+        Deferred="Public Sub Later()\nEnd Sub\n",
+    )
+    plan = _plan(blank, "btnA")
+    assert [c.name for c in plan.candidates] == ["ModA", "Tags", "Deferred"]
+    # This workbook's own name is this workbook.
+    mod_a = blank.find_current("ModA")
+    mod_a.body = mod_a.body.replace("Other.xlam", "Blank.xlam")
+    assert "Utilities" in [c.name for c in _plan(blank, "btnA").candidates]
+
+
+def test_a_form_loaded_by_name_keeps_it(blank):
+    _two_buttons(blank, "    EntryForm.Show\n", '    UserForms.Add("EntryForm").Show\n')
+    _add_module(blank, "EntryForm", "Option Explicit\n", kind="userform")
+    plan = _plan(blank, "btnA")
+    form = plan.candidate("EntryForm")
+    assert form is not None and form.kind == "form"
+    assert [u.chain for u in form.users] == [("ModB.RunB", "EntryForm")]
+    assert plan.default_ticks() == {"moda"}
+    assert plan.kept_references({"moda", "entryform"}) == {"entryform": ["ModB.RunB"]}
+
+
+def test_an_ambiguous_callback_ticks_nothing_it_alone_reaches(blank):
+    _use(
+        blank,
+        _ribbon('<button id="btnA" label="A" onAction="ShowReport"/>'),
+        Reports="Public Sub ShowReport(control As IRibbonControl)\n    Lib.Build\nEnd Sub\n",
+        Lib="Public Sub Build()\nEnd Sub\n",
+        Admin="Private Sub ShowReport()\nEnd Sub\n\nPublic Sub Purge()\nEnd Sub\n",
+    )
+    plan = _plan(blank, "btnA")
+    assert {c.name for c in plan.candidates} == {"Reports", "Lib", "Admin"}
+    assert all(c.uncertain for c in plan.candidates)
+    assert plan.default_ticks() == set()
+    doubts = plan.doubts({"admin"})
+    assert "Reports.ShowReport or Admin.ShowReport" in doubts["admin"][0]
+    assert "Check these are the controls' code" in plan.describe({"admin"})
+
+
+def test_property_accessors_are_one_row(blank):
+    _use(
+        blank,
+        _ribbon('<button id="btnA" label="A" onAction="RunA"/>', on_load="OnLoadRibbon"),
+        Settings=(
+            "Public Sub OnLoadRibbon(ribbon As IRibbonUI)\nEnd Sub\n\n"
+            "Public Sub RunA(control As IRibbonControl)\n    Limit = Limit + 1\nEnd Sub\n\n"
+            "Public Property Get Limit() As Long\nEnd Property\n\n"
+            "Public Property Let Limit(ByVal value As Long)\nEnd Property\n"
+        ),
+    )
+    plan = _plan(blank, "btnA")
+    orphans = plan.candidate("Settings").orphans
+    assert [o.label for o in orphans] == ["Settings.RunA", "Settings.Limit"]
+    assert len(orphans[1].indexes) == 2 and len({o.key for o in orphans}) == 2
+    rm.apply_removal(blank, plan, plan.default_ticks())
+    body = blank.find_current("Settings").body
+    assert "OnLoadRibbon" in body and "Limit" not in body and "RunA" not in body
+
+
+def test_a_plan_made_on_other_text_changes_nothing(source):
+    plan = _plan(source, "btnOther")
+    part = source.xml_part_by_path(PART)
+    part.text = part.text.replace('id="btnOther"', 'id="btnOTHER"')  # same length
+    before = part.text
+    with pytest.raises(rm.RemovalError):
+        rm.apply_removal(source, plan, plan.default_ticks())
+    assert part.text == before
+
+    plan = _plan(source, "btnOTHER")
+    module = source.find_current("RibbonCode")
+    module.body += "\n' a note\n"
+    before = part.text
+    with pytest.raises(rm.RemovalError):
+        rm.apply_removal(source, plan, plan.default_ticks())
+    assert part.text == before and "Sub Unrelated" in module.body

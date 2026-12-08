@@ -39,9 +39,11 @@ it inside ``_batch_edit``, so one Ctrl+Z brings everything back.
 
 from __future__ import annotations
 
+import bisect
 import re
 from collections import deque
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from vba_addin_editor.domain.capabilities import RESTRICTION_MESSAGES
 from vba_addin_editor.domain.document import DocumentDraft, ModuleDraft
@@ -50,14 +52,18 @@ from vba_addin_editor.services import ribbon_service as rs
 from vba_addin_editor.services import sheet_copy as sc
 from vba_addin_editor.services.port_service import (
     _AUTO_MACROS,
-    _MACRO_RUNNERS,
     _MACRO_STRING_RE,
     _XML_CALLBACK_RE,
+    _classify,
+    _ends_procedure,
     _is_op,
     _Item,
     _model,
     _Module,
     _Project,
+    _segments,
+    _Tok,
+    _word,
 )
 
 # A node of the reference graph: (module key, item index). The index is None for a
@@ -87,17 +93,30 @@ class Use:
 
 @dataclass(frozen=True)
 class Orphan:
-    """A procedure in a module that stays, which only the deleted controls reach."""
+    """A procedure in a module that stays, which only the deleted controls reach.
+
+    Property Get/Let/Set of one name are one orphan (``indexes`` holds each). A
+    procedure inside a ``#If`` block goes with the whole block: the block's other
+    procedures are in ``together``, and such an orphan is never ticked by default.
+    """
 
     module_key: str
     module_id: str
-    index: int  # its item index in the module's code as planned
+    indexes: tuple[int, ...]  # item indexes in the module's code as planned
     name: str  # the procedure
     label: str  # Module.Proc
+    together: tuple[str, ...] = ()  # other procedures of its #If block, cut with it
+    uncertain: str = ""  # why it may not be the macro's at all (an ambiguous callback)
 
     @property
     def key(self) -> str:
         return proc_key(self.label)
+
+    @property
+    def display(self) -> str:
+        if not self.together:
+            return self.label
+        return f"{self.label} (with {', '.join(self.together)}: same #If block)"
 
 
 def proc_key(label: str) -> str:
@@ -121,6 +140,9 @@ class Candidate:
     # When the module itself stays (used elsewhere, or locked): its procedures only the
     # deleted controls reach, which can go on their own.
     orphans: tuple[Orphan, ...] = ()
+    # Set when only an ambiguous callback reaches it: several procedures answer to the
+    # callback's name, so this may not be what the control runs.
+    uncertain: str = ""
 
     @property
     def key(self) -> str:
@@ -165,6 +187,8 @@ class RemovalPlan:
     # Module key -> (referring module key, Module.Proc label) of code anywhere that
     # refers to it directly (calls, types, constants, macro strings it runs).
     referrers: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
+    # The draft's code and XML when planned: apply_removal refuses a plan made on other text.
+    state: tuple = ()
 
     def candidate(self, key: str) -> Candidate | None:
         return next((c for c in self.candidates if c.key == key.casefold()), None)
@@ -193,8 +217,14 @@ class RemovalPlan:
         """What starts ticked: every deletable module nothing else uses, the procedures
         only the deleted controls use in modules that stay, and of those only what no
         code staying behind refers to."""
-        ticked = {c.key for c in self.candidates if c.deletable and not c.shared}
-        ticked |= {o.key for c in self.candidates if c.key not in ticked for o in c.orphans}
+        ticked = {c.key for c in self.candidates if c.deletable and not c.shared and not c.uncertain}
+        ticked |= {
+            o.key
+            for c in self.candidates
+            if c.key not in ticked
+            for o in c.orphans
+            if not o.together and not o.uncertain
+        }
         while True:
             kept = self.kept_references(ticked)
             if not kept:
@@ -217,12 +247,32 @@ class RemovalPlan:
                     out[key] = lines
         return out
 
+    def doubts(self, ticked: set[str] | frozenset[str]) -> dict[str, list[str]]:
+        """Key -> why a ticked module or procedure may not be the controls' code to delete:
+        an ambiguous callback reaches it, or a #If block takes other procedures with it."""
+        chosen = {k.casefold() for k in ticked}
+        out: dict[str, list[str]] = {}
+        for c in self.candidates:
+            if c.key in chosen and c.uncertain:
+                out[c.key] = [c.uncertain]
+            for o in c.orphans:
+                if o.key not in chosen or c.key in chosen:
+                    continue
+                lines = [o.uncertain] if o.uncertain else []
+                if o.together:
+                    lines.append(f"{', '.join(o.together)} in the same #If block goes with it")
+                if lines:
+                    out[o.key] = lines
+        return out
+
     def why_kept(self, candidate: Candidate, ticked: set[str] | frozenset[str]) -> str:
         """Why ``candidate`` is not deleted with ``ticked`` (for the dialog)."""
         if candidate.blocked:
             return candidate.blocked
         if candidate.shared:
             return "used elsewhere"
+        if candidate.uncertain:
+            return "only an ambiguous callback reaches it"
         chosen = {k.casefold() for k in ticked}
         kept = self.kept_references(chosen | {candidate.key}).get(candidate.key)
         if kept:
@@ -256,7 +306,15 @@ class RemovalPlan:
         if procs:
             lines.append("")
             lines.append("Procedures removed from modules that stay (only these controls use them):")
-            lines += [f"  • {o.label}" for o in procs]
+            lines += [f"  • {o.display}" for o in procs]
+        doubts = self.doubts(chosen)
+        if doubts:
+            lines.append("")
+            lines.append("⚠ Check these are the controls' code:")
+            for c in self.candidates:
+                for key, name in [(c.key, c.name)] + [(o.key, o.label) for o in c.orphans]:
+                    for line in doubts.get(key, []):
+                        lines.append(f"  • {name}: {line}")
         warnings = self.warnings(chosen)
         if warnings:
             lines.append("")
@@ -286,22 +344,147 @@ class RemovalPlan:
 # -- the reference graph ----------------------------------------------------------------------
 
 
-def _statement_words(mod: _Module, k: int) -> set[str]:
-    words: set[str] = set()
+# Calls whose argument at this position (counted from 0) is the name of a macro to run:
+# Application.Run "Macro", args; OnTime When, "Macro"; OnKey "^q", "Macro"; ...
+_RUNNER_ARGUMENT = {"run": 0, "ontime": 1, "onkey": 1, "onundo": 1, "onrepeat": 1, "macrooptions": 0}
+# Named arguments (Name:="Macro") that hold the name of a macro to run.
+_RUNNER_NAMED = frozenset({"macro", "procedure", "onaction"})
+
+
+def _tok(toks: list[_Tok], j: int) -> _Tok | None:
+    return toks[j] if 0 <= j < len(toks) else None
+
+
+def _runs_macro(mod: _Module, k: int) -> bool:
+    """True when string token ``k`` is, whole, the argument of a call that names the macro
+    to run (``Application.Run "X", "arg"``: only "X"), or is assigned to ``.OnAction``."""
+    toks = mod.toks
+    nxt = _tok(toks, k + 1)
+    if not (nxt is None or nxt.kind == "nl" or any(_is_op(nxt, op) for op in (",", ")", ":"))):
+        return False  # part of an expression: "Mod" & ".Proc"
+    prev = _tok(toks, k - 1)
+    if _is_op(prev, ":="):
+        return _word(_tok(toks, k - 2)) in _RUNNER_NAMED
+    if not (prev is not None and (prev.kind == "id" or any(_is_op(prev, op) for op in ("(", ",", "=")))):
+        return False
+    depth, commas = 0, 0
     j = k - 1
-    while j >= 0 and mod.toks[j].kind != "nl" and not _is_op(mod.toks[j], ":"):
-        if mod.toks[j].kind == "id":
-            words.add(mod.toks[j].text.casefold())
+    while j >= 0 and toks[j].kind != "nl" and not (_is_op(toks[j], ":") and depth == 0):
+        tok = toks[j]
+        if _is_op(tok, ")"):
+            depth += 1
+        elif _is_op(tok, "("):
+            if depth == 0:  # the string is an argument of the call before this parenthesis
+                return _RUNNER_ARGUMENT.get(_word(_tok(toks, j - 1))) == commas
+            depth -= 1
+        elif depth == 0:
+            if _is_op(tok, ","):
+                commas += 1
+            elif _word(tok) == "onaction":
+                return commas == 0 and _is_op(_tok(toks, j + 1), "=") and j + 2 == k
+            elif _word(tok) in _RUNNER_ARGUMENT:
+                return _RUNNER_ARGUMENT[_word(tok)] == commas
         j -= 1
-    return words
+    return False
+
+
+def _form_by_name(mod: _Module, k: int) -> bool:
+    """True when string token ``k`` names the UserForm to load: UserForms.Add("Form")."""
+    toks = mod.toks
+    j = k - 1
+    if _is_op(_tok(toks, j), "("):
+        j -= 1
+    return (
+        _word(_tok(toks, j)) == "add"
+        and _is_op(_tok(toks, j - 1), ".")
+        and _word(_tok(toks, j - 2)) == "userforms"
+    )
+
+
+def _proc_names(item: _Item) -> list[str]:
+    """The procedures an item holds (more than one only in a #If block)."""
+    return [n.name for n in item.names.values() if n.what == "proc"]
 
 
 def _item_name(item: _Item) -> str:
-    procs = [n.name for n in item.names.values() if n.what == "proc"]
+    procs = _proc_names(item)
     if procs:
         return procs[0]
     names = [n.name for n in item.names.values()]
     return names[0] if names else "(declarations)"
+
+
+def _declared_names(toks: list[_Tok]) -> set[str]:
+    """Names a Dim/Static/Const list declares (``toks`` after the keyword)."""
+    names: set[str] = set()
+    for seg in _segments(toks):
+        words = [t for t in seg if t.kind == "id"]
+        while words and _word(words[0]) in ("withevents", "optional", "byval", "byref", "paramarray"):
+            words.pop(0)
+        if words and seg[0].kind == "id":
+            names.add(words[0].text.casefold())
+    return names
+
+
+def _parameters(header: list[_Tok]) -> set[str]:
+    """Parameter names of a procedure's header statement."""
+    open_ = next((i for i, t in enumerate(header) if _is_op(t, "(")), None)
+    if open_ is None:
+        return set()
+    depth = 0
+    for j in range(open_, len(header)):
+        if _is_op(header[j], "("):
+            depth += 1
+        elif _is_op(header[j], ")"):
+            depth -= 1
+            if depth == 0:
+                return _declared_names(header[open_ + 1 : j])
+    return set()
+
+
+def _statements(line: list[_Tok]) -> list[list[_Tok]]:
+    out: list[list[_Tok]] = [[]]
+    depth = 0
+    for tok in line:
+        if _is_op(tok, "("):
+            depth += 1
+        elif _is_op(tok, ")"):
+            depth -= 1
+        elif _is_op(tok, ":") and depth <= 0:
+            out.append([])
+            continue
+        out[-1].append(tok)
+    return [st for st in out if st]
+
+
+def _procedure_scopes(mod: _Module) -> list[tuple[int, int, frozenset[str]]]:
+    """(first token, end token, local names) of each procedure of ``mod``: its parameters
+    and what it declares with Dim, Static or Const. These hide module and project names."""
+    toks = mod.toks
+    scopes: list[tuple[int, int, frozenset[str]]] = []
+    begin: int | None = None
+    names: set[str] = set()
+    a = 0
+    for b in range(len(toks) + 1):
+        if b < len(toks) and toks[b].kind != "nl":
+            continue
+        line = toks[a:b]
+        kind = _classify(line)[0]
+        statements = _statements(line)
+        if begin is None and kind == "proc_start":
+            begin, names = a, _parameters(statements[0]) if statements else set()
+            statements = statements[1:]
+        if begin is not None:
+            for st in statements:
+                if _word(st[0]) in ("dim", "static", "const"):
+                    names |= _declared_names(st[1:])
+            if kind == "proc_end" or _ends_procedure(line):
+                scopes.append((begin, b, frozenset(names)))
+                begin, names = None, set()
+        a = b + 1
+    if begin is not None:
+        scopes.append((begin, len(toks), frozenset(names)))
+    return scopes
 
 
 class _Graph:
@@ -316,8 +499,13 @@ class _Graph:
         )
         # node -> [(target, sure)]: sure False for a string that only looks like a macro name.
         self._edges: dict[Node, list[tuple[Node, bool]]] = {}
+        # node -> target -> the names (casefolded) it uses the target by, over sure edges.
+        self._names: dict[Node, dict[Node, set[str]]] = {}
         self._sheets: dict[Node, set[str]] = {}
+        self._scopes: dict[str, tuple[list[int], list[tuple[int, int, frozenset[str]]]]] = {}
         self.index = rs.procedure_index(draft)
+        path = getattr(draft.baseline, "path", None)
+        self.file_name = Path(path).name.casefold() if path else ""
 
     # nodes
 
@@ -352,16 +540,36 @@ class _Graph:
         return [self.node_of(mod, it) for it in items]
 
     def callback_nodes(self, value: str) -> tuple[list[Node], str]:
-        """The procedures a ribbon callback attribute runs, and a note when it runs none here."""
+        """The procedures a ribbon callback attribute runs, and a note when it runs none here
+        (or could run several)."""
         resolution = rs.resolve(self.index, value)
         nodes: list[Node] = []
         for match in resolution.matches:
             mod = self.project.modules.get(match.module_name.casefold())
             if mod is not None and mod.kind in ("standard", "document"):
-                nodes += self.proc_nodes(mod, match.name)
+                nodes += [n for n in self.proc_nodes(mod, match.name) if n not in nodes]
         if resolution.status == rs.STATUS_OK:
             return nodes, ""
         return nodes, resolution.message or ""
+
+    def edge_names(self, node: Node, target: Node) -> set[str]:
+        """The names (casefolded) by which ``node`` surely uses ``target``."""
+        self.edges(node)
+        return self._names[node].get(target, set())
+
+    def is_local(self, mod: _Module, k: int) -> bool:
+        """True when identifier token ``k`` is a parameter or local of its procedure, which
+        hides any module or project name it shares (Dim Totals As Long)."""
+        prev = _tok(mod.toks, k - 1)
+        if _is_op(prev, ".") or _is_op(prev, "!"):
+            return False
+        key = mod.name.casefold()
+        if key not in self._scopes:
+            scopes = _procedure_scopes(mod)
+            self._scopes[key] = ([s[0] for s in scopes], scopes)
+        starts, scopes = self._scopes[key]
+        i = bisect.bisect_right(starts, k) - 1
+        return i >= 0 and k < scopes[i][1] and mod.toks[k].text.casefold() in scopes[i][2]
 
     # edges
 
@@ -378,11 +586,14 @@ class _Graph:
     def _scan(self, node: Node) -> None:
         mod = self.module(node)
         out: dict[Node, bool] = {}
+        names: dict[Node, set[str]] = {}
         sheets: set[str] = set()
 
-        def add(target: Node, sure: bool) -> None:
+        def add(target: Node, sure: bool, name: str = "") -> None:
             if target != node:
                 out[target] = out.get(target, False) or sure
+                if sure and name:
+                    names.setdefault(target, set()).add(name.casefold())
 
         if node[1] is None:
             span = range(len(mod.toks))
@@ -392,12 +603,14 @@ class _Graph:
         for k in span:
             tok = mod.toks[k]
             if tok.kind == "id":
+                if self.is_local(mod, k):
+                    continue
                 for ref in self.project.resolve(mod, k):
                     target = ref.module
                     if target.kind in ("class", "form"):
                         add((target.name.casefold(), None), True)
                     elif ref.item is not None:
-                        add((target.name.casefold(), ref.item.index), True)
+                        add((target.name.casefold(), ref.item.index), True, ref.name)
                     elif target.kind == "document":
                         sheet = self.book.sheet_coded(target.name) if self.book is not None else None
                         if sheet is not None:
@@ -405,6 +618,7 @@ class _Graph:
             elif tok.kind == "str" and tok.text:
                 self._string(mod, k, add, sheets)
         self._edges[node] = list(out.items())
+        self._names[node] = names
         self._sheets[node] = sheets
 
     def _string(self, mod: _Module, k: int, add, sheets: set[str]) -> None:
@@ -415,13 +629,19 @@ class _Graph:
         for match in _XML_CALLBACK_RE.finditer(value):  # ribbon XML the code builds
             owner, _dot, proc = match.group("value").rpartition(".")
             for target in self._named_procs(mod, owner or None, proc):
-                add(target, True)
+                add(target, True, proc)
+        form = self.project.modules.get(value.casefold())
+        if form is not None and form.kind == "form":  # UserForms.Add("EntryForm")
+            add((form.name.casefold(), None), _form_by_name(mod, k))
         match = _MACRO_STRING_RE.match(value)
         if match is None:
             return
-        sure = match.group("book") is not None or bool(_statement_words(mod, k) & _MACRO_RUNNERS)
+        book = match.group("book")
+        if book is not None and book.strip("'").casefold() != self.file_name:
+            return  # a macro of another workbook: 'Other.xlam'!Utilities.Tally
+        sure = book is not None or _runs_macro(mod, k)
         for target in self._named_procs(mod, match.group("mod"), match.group("proc")):
-            add(target, sure)
+            add(target, sure, match.group("proc"))
 
     def _named_procs(self, mod: _Module, owner: str | None, proc: str) -> list[Node]:
         """The procedures a macro name in a string runs (Module.Proc or Proc)."""
@@ -579,8 +799,13 @@ def plan_removal(draft: DocumentDraft, part_path: str, starts: list[int]) -> Rem
     entries, going = _ribbon_entries(graph, part_path, outer)
     notes: list[str] = []
 
-    # 1. What the chosen controls' callbacks reach.
+    # 1. What the chosen controls' callbacks reach. A callback that several procedures
+    # answer to (in different modules) may run any of them: what only it reaches is
+    # offered, but never ticked by default.
     roots: list[Node] = []
+    certain: list[Node] = []
+    ambiguous: list[str] = []
+    used_names: dict[Node, set[str]] = {}
     callbacks: list[str] = []
     for attr, value in going:
         label = f"{attr}={value}"
@@ -590,7 +815,23 @@ def plan_removal(draft: DocumentDraft, part_path: str, starts: list[int]) -> Rem
         if note and note not in notes:
             notes.append(note)
         roots += [n for n in nodes if n not in roots]
+        if len({n[0] for n in nodes}) > 1:
+            where = " or ".join(dict.fromkeys(graph.label(n) for n in nodes))
+            ambiguous.append(f"{label} could run {where}")
+        else:
+            certain += [n for n in nodes if n not in certain]
+        for n in nodes:
+            used_names.setdefault(n, set()).add(rs.split_callback_name(value)[1].casefold())
     mine = graph.reach(roots, sure_only=True)
+    surely_mine = graph.reach(certain, sure_only=True) if ambiguous else mine
+    doubt = (
+        "only " + "; ".join(ambiguous) + ", so it may not be what the control runs; "
+        "tick it only if it is"
+    )
+    for node in mine:
+        for target, sure in graph.edges(node):
+            if sure and target in mine:
+                used_names.setdefault(target, set()).update(graph.edge_names(node, target))
 
     reached_modules: dict[str, Node] = {}  # module key -> first node reached in it
     for node in mine:
@@ -627,21 +868,53 @@ def plan_removal(draft: DocumentDraft, part_path: str, starts: list[int]) -> Rem
             )
             continue
         used_items = {n[1] for n in mine if n[0] == key}
+
+        def split(item: _Item, key: str = key) -> tuple[list[str], list[str]]:
+            """The procedures of a reached item the macro uses, and the others in it."""
+            procs = _proc_names(item)
+            names = used_names.get((key, item.index), set())
+            used = [p for p in procs if p.casefold() in names] or procs[:1]
+            return used, [p for p in procs if p not in used]
+
         if mod.kind == "standard":
-            used = tuple(_item_name(it) for it in mod.items if it.index in used_items and it.kind == "proc")
-            unrelated = tuple(
-                _item_name(it) for it in mod.items if it.kind == "proc" and it.index not in used_items
-            )
+            used_l: list[str] = []
+            unrelated_l: list[str] = []
+            for it in mod.items:
+                if it.kind != "proc":
+                    continue
+                if it.index in used_items:
+                    u, rest = split(it)
+                    used_l += u
+                    unrelated_l += rest
+                else:
+                    unrelated_l += _proc_names(it)
+            used, unrelated = tuple(dict.fromkeys(used_l)), tuple(dict.fromkeys(unrelated_l))
         else:
             used, unrelated = (), ()
         blocked = _blocked(mod.draft)
         orphans: tuple[Orphan, ...] = ()
         if mod.kind == "standard" and (blocked or key in users):
-            orphans = tuple(
-                Orphan(key, mod.draft.id, it.index, _item_name(it), f"{mod.name}.{_item_name(it)}")
-                for it in mod.items
-                if it.kind == "proc" and it.index in used_items and (key, it.index) not in others
-            )
+            grouped: dict[str, Orphan] = {}
+            for it in mod.items:
+                if it.kind != "proc" or it.index not in used_items or (key, it.index) in others:
+                    continue
+                u, rest = split(it)
+                label = f"{mod.name}.{u[0]}"
+                together = tuple(dict.fromkeys(u[1:] + rest))
+                found = grouped.get(label.casefold())
+                if found is not None:  # Property Get and Let of one name: one row
+                    together = tuple(dict.fromkeys(found.together + together))
+                    grouped[label.casefold()] = Orphan(
+                        key, mod.draft.id, found.indexes + (it.index,), found.name, found.label, together,
+                        found.uncertain and ("" if (key, it.index) in surely_mine else doubt),
+                    )
+                    continue
+                grouped[label.casefold()] = Orphan(
+                    key, mod.draft.id, (it.index,), u[0], label, together,
+                    "" if (key, it.index) in surely_mine else doubt,
+                )
+            orphans = tuple(grouped.values())
+        uncertain = "" if any(n[0] == key for n in surely_mine) else doubt
         candidates.append(
             Candidate(
                 name=mod.name,
@@ -654,6 +927,7 @@ def plan_removal(draft: DocumentDraft, part_path: str, starts: list[int]) -> Rem
                 unrelated=unrelated,
                 users=users.get(key, []),
                 orphans=orphans,
+                uncertain=uncertain,
             )
         )
     order = {m.current_name.casefold(): i for i, m in enumerate(draft.modules)}
@@ -661,7 +935,9 @@ def plan_removal(draft: DocumentDraft, part_path: str, starts: list[int]) -> Rem
 
     # 4. Code anywhere that refers to a candidate (or an orphan procedure) directly.
     wanted = {c.key for c in candidates}
-    orphan_nodes: dict[Node, str] = {(o.module_key, o.index): o.key for c in candidates for o in c.orphans}
+    orphan_nodes: dict[Node, str] = {
+        (o.module_key, index): o.key for c in candidates for o in c.orphans for index in o.indexes
+    }
     referrers: dict[str, list[tuple[str, str]]] = {}
     for node in graph.all_nodes():
         for target, sure in graph.edges(node):
@@ -712,7 +988,14 @@ def plan_removal(draft: DocumentDraft, part_path: str, starts: list[int]) -> Rem
         notes=notes,
         images=images,
         referrers=referrers,
+        state=_state(draft),
     )
+
+
+def _state(draft: DocumentDraft) -> tuple:
+    """What a plan depends on: every module's code and every XML part's text."""
+    modules = tuple((m.id, m.current_name, m.is_deleted, m.body) for m in draft.modules)
+    return modules, tuple((p.path, p.text) for p in draft.xml_parts)
 
 
 # -- doing it -----------------------------------------------------------------------------------
@@ -725,6 +1008,8 @@ def apply_removal(draft: DocumentDraft, plan: RemovalPlan, ticked: set[str] | fr
     part = draft.xml_part_by_path(plan.part_path)
     if part is None or part.text is None or not part.editable:
         raise RemovalError(f"{plan.part_path} cannot be edited.")
+    if plan.draft is not draft or _state(draft) != plan.state:
+        raise RemovalError("The code or the ribbon XML changed since this was worked out; try again.")
     chosen = {k.casefold() for k in ticked}
     doomed: list[ModuleDraft] = []
     for c in plan.candidates:
@@ -734,13 +1019,13 @@ def apply_removal(draft: DocumentDraft, plan: RemovalPlan, ticked: set[str] | fr
         if not c.deletable or module is None or module.is_deleted:
             raise RemovalError(f"{c.name} cannot be deleted.")
         doomed.append(module)
+    # Work everything out first: nothing in the draft changes unless all of it can.
     text = part.text
     for control in sorted(plan.controls, key=lambda c: c.start, reverse=True):
         element = rs.element_by_start(text, control.start)
         if element is None or element.end != control.end:
             raise RemovalError("The ribbon XML changed; try again.")
         text = rs.delete_element(text, element)
-    part.text = text
     cuts: dict[str, list[Orphan]] = {}
     for c in plan.candidates:
         if c.key in chosen:
@@ -756,10 +1041,11 @@ def apply_removal(draft: DocumentDraft, plan: RemovalPlan, ticked: set[str] | fr
         model = _model(module)
         spans: list[tuple[int, int]] = []
         for orphan in orphans:
-            item = next((it for it in model.items if it.index == orphan.index), None)
-            if item is None or _item_name(item).casefold() != orphan.name.casefold():
-                raise RemovalError(f"The code of {orphan.label} changed; try again.")
-            spans.append((item.start, item.end))
+            for index in orphan.indexes:
+                item = next((it for it in model.items if it.index == index), None)
+                if item is None or orphan.name.casefold() not in {n.casefold() for n in _proc_names(item)}:
+                    raise RemovalError(f"The code of {orphan.label} changed; try again.")
+                spans.append((item.start, item.end))
         bodies[module_id] = cut_spans(module.body, spans)
     part.text = text
     for module in doomed:

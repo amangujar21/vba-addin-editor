@@ -210,6 +210,20 @@ def test_caption_edit_changes_the_title_bar_only(tmp_path: Path):
     assert design.caption == "Aging Formatter" and not pa.has_record_caption(design)
 
 
+def test_caption_line_repair_changes_no_form_when_one_cannot_be_read(tmp_path: Path, monkeypatch):
+    import dataclasses
+
+    draft = _open(build_xlam_with_caption_line(tmp_path / "work" / "Old.xlam"))
+    readable = draft.find_current("frmOld")
+    broken = dataclasses.replace(readable, id="broken", current_name="frmBroken")
+    monkeypatch.setattr(fs, "forms_with_caption_line", lambda _draft: [readable, broken])
+    storage_of = draft.form_storage_of
+    monkeypatch.setattr(draft, "form_storage_of", lambda m: None if m is broken else storage_of(m))
+    with pytest.raises(fs.FormError):
+        fs.remove_caption_lines(draft)
+    assert readable.form_storage is None and not draft.is_dirty()
+
+
 def test_caption_line_is_found_and_removed(tmp_path: Path):
     path = build_xlam_with_caption_line(tmp_path / "work" / "Old.xlam")
     draft = _open(path)

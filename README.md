@@ -279,9 +279,16 @@ For files with ribbon XML (`customUI/customUI.xml` or `customUI14.xml`):
     stop compiling. When a module stays because something else uses it (for
     example the module of ribbon callbacks that also holds the onLoad), the
     procedures in it that only the deleted controls use are listed under it.
-    They start ticked and are removed on their own. The details pane names
-    what else a module holds, since a deleted module takes all of it. Delete
-    asks before going ahead when something ticked is still needed elsewhere.
+    They start ticked and are removed on their own (a property's Get, Let
+    and Set are one row). A procedure inside a `#If` block can only go with
+    the whole block: its row names the block's other procedures and starts
+    unticked. When several procedures share a callback's name (Office cannot
+    tell which one runs), what only that callback reaches starts unticked
+    and is marked ⚠ too. The details pane names what else a module holds,
+    since a deleted module takes all of it. Delete asks before going ahead
+    when something ticked is still needed elsewhere, or may not be these
+    controls' code. If the code or the ribbon XML changes while the dialog
+    is open, nothing is deleted.
     Icons only the deleted controls showed go too. Document modules
     (ThisWorkbook, sheets) are never offered, and locked modules show 🔒.
     It is one Undo step, and nothing is written until Save File.

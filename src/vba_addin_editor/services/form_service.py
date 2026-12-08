@@ -169,11 +169,14 @@ def remove_caption_lines(draft: DocumentDraft) -> list[str]:
     Only the form's own record loses its caption: the title bar keeps it, and
     nothing else in the layout changes.
     """
-    fixed: list[str] = []
-    for module in forms_with_caption_line(draft):
-        edit_layout(draft, module, lambda _editor: None)  # every edit drops it
-        fixed.append(module.current_name)
-    return fixed
+    # Every layout first: a form that cannot be read leaves all of them as they were.
+    edited = [
+        (module, edited_layout(draft, module, lambda _editor: None))  # every edit drops it
+        for module in forms_with_caption_line(draft)
+    ]
+    for module, storage in edited:
+        set_layout(draft, module, storage)
+    return [module.current_name for module, _storage in edited]
 
 
 def next_control_name(design: FormDesignSnapshot | None, kind: str) -> str:

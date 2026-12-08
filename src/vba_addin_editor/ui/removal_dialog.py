@@ -4,8 +4,9 @@ Shows a ``removal_service.RemovalPlan``: the controls that are deleted (always),
 the modules, class modules and UserForms their code reaches (ticked unless
 something else uses them), the procedures only these controls use inside
 modules that stay, and the worksheets the code uses (listed only). A ticked row
-that other code still needs is marked ⚠; Delete asks before going ahead with
-one. The dialog never edits anything: ``wait()`` returns the ticked keys, or
+that other code still needs, or that may not be these controls' code (an
+ambiguous callback, a #If block holding other procedures), is marked ⚠; Delete
+asks before going ahead with one. The dialog never edits anything: ``wait()`` returns the ticked keys, or
 None.
 
 Row keys: ``ctl:<n>`` a deleted control, ``<module>`` (casefolded) a module,
@@ -106,7 +107,7 @@ class RemovalDialog:
         for c in plan.candidates:
             tree.insert("sec:code", "end", iid=c.key, text=c.name, open=True)
             for o in c.orphans:
-                tree.insert(c.key, "end", iid=o.key, text=o.label)
+                tree.insert(c.key, "end", iid=o.key, text=o.display)
         if plan.sheets:
             tree.insert("", "end", iid="sec:sheets", text="Worksheets the code uses (not deleted)", open=True)
             for key, sheet in self._sheets.items():
@@ -125,6 +126,7 @@ class RemovalDialog:
 
     def _paint(self) -> None:
         warnings = self.plan.warnings(self.ticked)
+        doubts = self.plan.doubts(self.ticked)
         for c in self.plan.candidates:
             if not c.deletable:
                 mark, note = LOCKED, "   (can't be deleted)"
@@ -133,6 +135,8 @@ class RemovalDialog:
                 note = ""
             if c.key in warnings:
                 note += "   ⚠ breaks other code"
+            elif c.uncertain:
+                note += "   ⚠ its callback is ambiguous"
             elif c.shared:
                 note += "   ⚠ used elsewhere"
             elif c.deletable and c.key not in self.ticked and "refers to it" in self.plan.why_kept(c, self.ticked):
@@ -144,8 +148,15 @@ class RemovalDialog:
                     mark, onote = INCLUDED, "   (goes with its module)"
                 else:
                     mark = CHECKED if o.key in self.ticked else UNCHECKED
-                    onote = "   ⚠ breaks other code" if o.key in warnings else "   only these controls use it"
-                self.tree.item(o.key, text=f"{mark}  {o.label}{onote}", tags=("warn",) if "⚠" in onote else ())
+                    if o.key in warnings:
+                        onote = "   ⚠ breaks other code"
+                    elif o.uncertain:
+                        onote = "   ⚠ its callback is ambiguous"
+                    elif o.together or o.key in doubts:
+                        onote = "   ⚠ takes its #If block with it"
+                    else:
+                        onote = "   only these controls use it"
+                self.tree.item(o.key, text=f"{mark}  {o.display}{onote}", tags=("warn",) if "⚠" in onote else ())
 
     def check(self, key: str, on: bool = True) -> None:
         key = key.casefold() if not key.startswith(("ctl:", "w:")) else key
@@ -206,6 +217,8 @@ class RemovalDialog:
                 out.append(("Also in it, and deleted with it: " + ", ".join(c.unrelated), ""))
             if c.blocked:
                 out.append((f"Can't be deleted: {c.blocked}", "warn"))
+            if c.uncertain:
+                out.append((f"⚠ Reached {c.uncertain}.", "warn"))
             if c.users:
                 out.append(("⚠ Also used by:", "warn"))
                 out += [(f"   • {u.describe()}", "warn") for u in c.users]
@@ -223,6 +236,10 @@ class RemovalDialog:
                 "so it can be removed from it on its own."
             )
             out.append((note, ""))
+            if o.together:
+                out.append((f"⚠ It is in a #If block with {', '.join(o.together)}, which goes with it.", "warn"))
+            if o.uncertain:
+                out.append((f"⚠ Reached {o.uncertain}.", "warn"))
             out += [(f"⚠ {line}", "warn") for line in warnings.get(key, [])]
         elif key in self._sheets:
             sheet = self._sheets[key]
@@ -253,15 +270,19 @@ class RemovalDialog:
         self.count_label.config(text=" and ".join(parts) + " ticked")
 
     def confirm(self) -> None:
-        warnings = self.plan.warnings(self.ticked)
-        if warnings:
-            names = {c.key: c.name for c in self.plan.candidates}
-            names.update({o.key: o.label for o in self.plan.orphans()})
-            lines = [f"• {names[k]}: {line}" for k, found in warnings.items() for line in found]
+        names = {c.key: c.name for c in self.plan.candidates}
+        names.update({o.key: o.label for o in self.plan.orphans()})
+        for found, question in (
+            (self.plan.warnings(self.ticked), "Other code still needs what is ticked"),
+            (self.plan.doubts(self.ticked), "What is ticked may not be these controls' code"),
+        ):
+            if not found:
+                continue
+            lines = [f"• {names[k]}: {line}" for k, why in found.items() for line in why]
             shown = "\n".join(lines[:12]) + ("\n…" if len(lines) > 12 else "")
             if not messagebox.askyesno(
                 APP_NAME,
-                f"Other code still needs what is ticked:\n\n{shown}\n\nDelete it anyway?",
+                f"{question}:\n\n{shown}\n\nDelete it anyway?",
                 icon="warning",
                 parent=self.win,
             ):
