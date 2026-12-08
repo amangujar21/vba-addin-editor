@@ -230,6 +230,17 @@ def _release_image(draft: DocumentDraft, ribbon_path: str, rid: str) -> None:
         _drop_unused_link(draft, link, linked_image_paths(draft))
 
 
+def release_images(draft: DocumentDraft, ribbon_path: str, rids: list[str]) -> None:
+    """After controls showing ``rids`` were deleted: drop the images no control shows now.
+
+    Images other controls still show, and those of a signed package, stay.
+    """
+    if draft.baseline.package_safety.opc_signature_present:
+        return
+    for rid in rids:
+        _release_image(draft, ribbon_path, rid)
+
+
 IMAGE_CONTENT_TYPES = {
     "png": PNG_CONTENT_TYPE,
     "jpg": "image/jpeg",

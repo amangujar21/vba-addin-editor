@@ -34,6 +34,7 @@ from vba_addin_editor.platform.settings import load_settings, save_settings
 from vba_addin_editor.services import form_service as fs
 from vba_addin_editor.services import icon_service
 from vba_addin_editor.services import port_service as ps
+from vba_addin_editor.services import removal_service as rms
 from vba_addin_editor.services import ribbon_service as rs
 from vba_addin_editor.services import starter_service as ss
 from vba_addin_editor.services.backup_service import BackupService
@@ -72,6 +73,7 @@ from vba_addin_editor.ui.conflict_dialog import ConflictDialog
 from vba_addin_editor.ui.document_tabs import TabsMixin
 from vba_addin_editor.ui.export_dialog import ExportDialog
 from vba_addin_editor.ui.form_designer import FormDesigner
+from vba_addin_editor.ui.removal_dialog import RemovalDialog
 from vba_addin_editor.ui.review_dialog import REVERT, SAVE, ReviewView, ask_review, entry_from_item
 from vba_addin_editor.ui.ribbon_designer import RibbonDesigner
 from vba_addin_editor.ui.ribbon_dialogs import (
@@ -403,6 +405,9 @@ class MainWindow(TabsMixin):
         )
         ribbon_menu.add_command(
             label="Export Everything to Another Add-in…", command=lambda: self.export_everything()
+        )
+        ribbon_menu.add_command(
+            label="Delete Control with Its Code…", command=lambda: self.delete_ribbon_with_code()
         )
         ribbon_menu.add_separator()
         ribbon_menu.add_command(
@@ -4055,6 +4060,74 @@ class MainWindow(TabsMixin):
                 "Imported. Nothing is written until Save File. Please check:\n\n"
                 + "\n".join(f"• {w}" for w in plan.warnings),
             )
+        return True
+
+    # -- deleting a control with its code ----------------------------------------------
+
+    def ask_removal(self, plan: rms.RemovalPlan) -> frozenset[str] | None:
+        """The tick-what-goes dialog; the ticked keys, or None (cancelled). Tests patch this."""
+        return RemovalDialog(self.root, plan).wait()
+
+    def delete_ribbon_with_code(self, elements: list[rs.RibbonElement] | None = None) -> bool:
+        """Delete the selected ribbon controls (or ``elements``) together with the modules,
+        class modules, UserForms and procedures only they use, as one undoable edit."""
+        draft = self.draft
+        designer = self.ribbon_designer
+        if draft is None or self._saving:
+            return False
+        designer.inspector.commit_pending()
+        part = designer._editable_part()
+        if part is None:
+            if self.draft is not None and not self._saving and not rs.ribbon_parts(draft):
+                messagebox.showinfo(APP_NAME, "This file has no ribbon.")
+            return False
+        designer.refresh()
+        chosen = designer.selected_elements() if elements is None else elements
+        if not chosen:
+            messagebox.showinfo(
+                APP_NAME, "Select the ribbon control to delete in the Ribbon view first (Ctrl+2)."
+            )
+            return False
+        try:
+            plan = rms.plan_removal(draft, part.path, [e.start for e in chosen])
+        except rms.RemovalError as exc:
+            messagebox.showinfo(APP_NAME, str(exc))
+            return False
+        ticked = self.ask_removal(plan)
+        if ticked is None:
+            return False
+        deleted: list[str] = []
+        error: list[str] = []
+
+        def mutate() -> None:
+            try:
+                deleted.extend(rms.apply_removal(draft, plan, ticked))
+            except rms.RemovalError as exc:
+                error.append(str(exc))
+                return
+            current = draft.module_by_id(self.current_module_id) if self.current_module_id else None
+            if self.current_module_id and (current is None or current.is_deleted):
+                self.editor.set_text("")
+                self.current_module_id = None
+
+        self._batch_edit(mutate)
+        if error:
+            messagebox.showerror(APP_NAME, error[0])
+            return False
+        procs = sum(
+            1 for c in plan.candidates if c.key not in ticked for o in c.orphans if o.key in ticked
+        )
+        what = plan.controls[0].display if len(plan.controls) == 1 else f"{len(plan.controls)} controls"
+        extra = []
+        if deleted:
+            extra.append(f"{len(deleted)} module(s) ({', '.join(deleted)})")
+        if procs:
+            extra.append(f"{procs} procedure(s)")
+        self.status.config(
+            text=f"Deleted {what}"
+            + (" with " + " and ".join(extra) if extra else "")
+            + ". Ctrl+Z brings it back. Nothing is written until Save File."
+        )
         return True
 
     # -- copying between add-ins (open tabs or files) ---------------------------------

@@ -1,0 +1,291 @@
+"""Deleting a ribbon control together with the code behind it (removal_service)."""
+
+from __future__ import annotations
+
+import zipfile
+from pathlib import Path
+
+import pytest
+from conftest import build_port_source, build_xlam_with_ribbon
+from helpers import make_service
+from sheet_builders import build_sheet_source
+
+from vba_addin_editor.domain.document import ModuleDisplayKind, ModuleDraft, new_module_id
+from vba_addin_editor.services import removal_service as rm
+from vba_addin_editor.services import ribbon_service as rs
+from vba_addin_editor.services.document_service import DocumentService
+
+PART = "customUI/customUI14.xml"
+NS = "http://schemas.microsoft.com/office/2009/07/customui"
+
+
+def _add_module(draft, name: str, body: str, *, kind: str = "standard") -> ModuleDraft:
+    standard = kind == "standard"
+    mod = ModuleDraft(
+        id=new_module_id(),
+        origin_name=None,
+        current_name=name,
+        body=body,
+        kind=ModuleDisplayKind.STANDARD if standard else ModuleDisplayKind.CLASS,
+        pyopenvba_kind="standard" if standard else "other",
+        is_new=True,
+        is_deleted=False,
+        destructive_ops_safe=True,
+        can_delete=True,
+        can_rename=True,
+        project_item_kind=kind,
+    )
+    draft.modules.append(mod)
+    return mod
+
+
+def _ribbon(*buttons: str, on_load: str = "") -> str:
+    load = f' onLoad="{on_load}"' if on_load else ""
+    rows = "\n".join(f"          {b}" for b in buttons)
+    return (
+        f'<customUI xmlns="{NS}"{load}>\n  <ribbon>\n    <tabs>\n      <tab id="tabT" label="Tools">\n'
+        f'        <group id="grpG" label="Main">\n{rows}\n        </group>\n'
+        "      </tab>\n    </tabs>\n  </ribbon>\n</customUI>\n"
+    )
+
+
+def _start(draft, control_id: str, part: str = PART) -> int:
+    text = draft.xml_part_by_path(part).text
+    return next(e.start for e in rs.element_tree(text) if e.attr("id") == control_id)
+
+
+def _plan(draft, control_id: str) -> rm.RemovalPlan:
+    return rm.plan_removal(draft, PART, [_start(draft, control_id)])
+
+
+@pytest.fixture()
+def source(tmp_path: Path):
+    return DocumentService().open(build_port_source(tmp_path / "Source.xlam"))
+
+
+@pytest.fixture()
+def blank(tmp_path: Path):
+    """An add-in with a ribbon part whose XML each test writes, and modules it adds."""
+    return DocumentService().open(build_xlam_with_ribbon(tmp_path / "Blank.xlam"))
+
+
+def _use(blank, xml: str, **modules: str):
+    blank.xml_part_by_path(PART).text = xml
+    for name, body in modules.items():
+        _add_module(blank, name, body)
+    return blank
+
+
+# -- what the macro reaches and what else uses it ---------------------------------------------
+
+
+def test_a_shared_callback_keeps_everything(source):
+    # btnReport's RunReport is also the menu item's callback: nothing of it may go.
+    plan = _plan(source, "btnReport")
+    assert [c.name for c in plan.candidates] == ["RibbonCode", "Helpers", "Counter"]
+    assert plan.default_ticks() == set()
+    helpers = plan.candidate("Helpers")
+    assert helpers is not None and helpers.shared
+    assert any("In menu" in u.who and u.chain == ("RibbonCode.RunReport", "Helpers.BuildReport") for u in helpers.users)
+    assert plan.candidate("Counter").users[0].chain[-1] == "Counter"
+    assert plan.images == ["rIdImg1"]
+    warnings = plan.warnings({"helpers"})
+    assert any("In menu" in line for line in warnings["helpers"])
+
+
+def test_a_whole_group_takes_its_modules_and_leaves_the_onload(source):
+    plan = _plan(source, "grpReports")
+    ribbon_code = plan.candidate("RibbonCode")
+    assert ribbon_code is not None and ribbon_code.shared  # the ribbon's onLoad lives there
+    assert [u.who for u in ribbon_code.users] == ["the ribbon's onLoad (OnLoadRibbon)"]
+    assert {o.label for o in ribbon_code.orphans} == {
+        "RibbonCode.RunReport", "RibbonCode.AfterReport", "RibbonCode.Unrelated"
+    }
+    ticks = plan.default_ticks()
+    assert ticks == {
+        "helpers", "counter", "p:ribboncode.runreport", "p:ribboncode.afterreport", "p:ribboncode.unrelated"
+    }
+    assert plan.candidate("Helpers").unrelated == ("NotNeeded",)
+    assert plan.warnings(ticks) == {}
+
+    deleted = rm.apply_removal(source, plan, ticks)
+    assert deleted == ["Helpers", "Counter"]
+    text = source.xml_part_by_path(PART).text
+    assert "grpReports" not in text and "tabSrc" in text
+    gone = {m.current_name for m in source.modules if m.is_deleted}
+    assert gone == {"Helpers", "Counter"} and source.find_current("Helpers") is None
+    body = source.find_current("RibbonCode").body
+    assert "OnLoadRibbon" in body and "RunReport" not in body and "AfterReport" not in body
+    assert "Sub Unrelated" not in body and not body.startswith("\n") and "\n\n\n" not in body
+    assert source.removed_member_paths() == ["customUI/images/report.png"]
+
+
+def test_removing_a_group_saves_and_reopens(source, tmp_path):
+    plan = _plan(source, "grpReports")
+    rm.apply_removal(source, plan, plan.default_ticks())
+    result = make_service().save_addin(source)
+    assert result.kind == "success", result
+    reopened = DocumentService().open(source.baseline.path)
+    names = {m.current_name for m in reopened.modules}
+    assert "Helpers" not in names and "Counter" not in names and "RibbonCode" in names
+    with zipfile.ZipFile(source.baseline.path) as package:
+        assert "customUI/images/report.png" not in package.namelist()
+        assert "grpReports" not in package.read(PART).decode()
+
+
+def test_only_the_callback_goes_when_its_module_is_shared(source):
+    plan = _plan(source, "btnOther")
+    assert plan.default_ticks() == {"p:ribboncode.unrelated"}
+    assert plan.images == []
+    rm.apply_removal(source, plan, plan.default_ticks())
+    assert not any(m.is_deleted for m in source.modules)
+    assert "Sub Unrelated" not in source.find_current("RibbonCode").body
+    assert "btnOther" not in source.xml_part_by_path(PART).text
+
+
+def test_a_module_shared_through_a_chain_is_found(blank):
+    _use(
+        blank,
+        _ribbon('<button id="btnA" label="A" onAction="RunA"/>', '<button id="btnB" label="B" onAction="RunB"/>'),
+        ModA="Public Sub RunA(control As IRibbonControl)\n    Shared.Work\nEnd Sub\n",
+        ModB="Public Sub RunB(control As IRibbonControl)\n    Middle\nEnd Sub\n",
+        Mid="Public Sub Middle()\n    Work\nEnd Sub\n",
+        Shared="Public Sub Work()\n    MsgBox 1\nEnd Sub\n",
+    )
+    plan = _plan(blank, "btnA")
+    assert [c.name for c in plan.candidates] == ["ModA", "Shared"]
+    assert plan.default_ticks() == {"moda"}
+    (use,) = plan.candidate("Shared").users
+    assert use.kind == "ribbon" and use.who == "Tools › Main › B (onAction=RunB)"
+    assert use.chain == ("ModB.RunB", "Mid.Middle", "Shared.Work")
+    assert "Mid.Middle" in use.describe()
+
+
+def test_code_that_stays_and_calls_a_module_keeps_it(blank):
+    _use(
+        blank,
+        _ribbon('<button id="btnA" label="A" onAction="RunA"/>'),
+        ModA="Public Sub RunA(control As IRibbonControl)\n    Helper\nEnd Sub\n",
+        Lib="Public Sub Helper()\nEnd Sub\n",
+        Other="Public Sub ByHand()\n    Lib.Helper\nEnd Sub\n",
+    )
+    plan = _plan(blank, "btnA")
+    assert not plan.candidate("Lib").shared  # nothing *runs* ByHand from the ribbon ...
+    assert plan.default_ticks() == {"moda"}  # ... but deleting Lib would break it
+    assert plan.kept_references({"moda", "lib"}) == {"lib": ["Other.ByHand"]}
+    assert plan.warnings({"moda", "lib"}) == {"lib": ["still referred to by Other.ByHand, which stays"]}
+    assert "Other.ByHand" in plan.why_kept(plan.candidate("Lib"), {"moda"})
+
+
+def test_startup_code_and_macro_strings_count(blank):
+    _use(
+        blank,
+        _ribbon('<button id="btnA" label="A" onAction="RunA"/>'),
+        ModA=(
+            "Public Sub RunA(control As IRibbonControl)\n"
+            '    Application.Run "Later"\n'
+            '    Application.OnTime Now, "Timer.Tick"\n'
+            "End Sub\n"
+        ),
+        Deferred="Public Sub Later()\nEnd Sub\n",
+        Timer="Public Sub Tick()\nEnd Sub\n",
+        Boot="Public Sub Auto_Open()\n    Timer.Tick\nEnd Sub\n",
+        Chatty='Public Sub Talk()\n    MsgBox "Later"\nEnd Sub\n',
+    )
+    plan = _plan(blank, "btnA")
+    assert [c.name for c in plan.candidates] == ["ModA", "Deferred", "Timer"]
+    timer = plan.candidate("Timer")
+    assert timer.reached == ("ModA.RunA", "Timer.Tick")
+    assert [(u.kind, u.chain) for u in timer.users] == [("startup", ("Boot.Auto_Open", "Timer.Tick"))]
+    # "Later" in a MsgBox only looks like a macro name: it does not keep Deferred from
+    # going, and is not code that would stop compiling.
+    assert plan.default_ticks() == {"moda", "deferred"}
+
+
+def test_class_modules_and_locked_modules(blank):
+    _use(
+        blank,
+        _ribbon('<button id="btnA" label="A" onAction="RunA"/>'),
+        ModA="Public Sub RunA(control As IRibbonControl)\n    Dim t As New Tally\n    t.Add\n    OrdinaryClass.X\nEnd Sub\n",
+    )
+    _add_module(blank, "Tally", "Public Sub Add()\nEnd Sub\n", kind="class")
+    plan = _plan(blank, "btnA")
+    tally = plan.candidate("Tally")
+    assert tally is not None and tally.kind_label == "class module" and tally.deletable
+    assert "moda" in plan.default_ticks() and "tally" in plan.default_ticks()
+    locked = blank.find_current("ModA")
+    locked.can_delete, locked.is_new, locked.restriction_reason = False, False, "unknown"
+    plan = _plan(blank, "btnA")
+    mod_a = plan.candidate("ModA")
+    assert not mod_a.deletable and "could not be verified" in mod_a.blocked
+    assert [o.label for o in mod_a.orphans] == ["ModA.RunA"]
+    assert "moda" not in plan.default_ticks() and "p:moda.runa" in plan.default_ticks()
+    with pytest.raises(rm.RemovalError):
+        rm.apply_removal(blank, plan, {"moda"})
+
+
+def test_worksheets_are_listed_and_formulas_keep_their_functions(tmp_path):
+    path = build_sheet_source(tmp_path / "Sheets.xlam")
+    with zipfile.ZipFile(path, "a") as package:
+        package.writestr(PART, _ribbon('<button id="btnRates" label="Rates" onAction="RatesClick"/>'))
+    draft = DocumentService().open(path)
+    _add_module(
+        draft, "RatesButton",
+        "Public Sub RatesClick(control As IRibbonControl)\n    ShowRates\n    MsgBox AddTax(1)\nEnd Sub\n",
+    )
+    plan = _plan(draft, "btnRates")
+    assert {s.name for s in plan.sheets} == {"Rates", "Data"}
+    pricing = plan.candidate("Pricing")
+    assert any(u.kind == "formula" and "sheet Data" in u.who for u in pricing.users)
+    assert {o.label for o in pricing.orphans} == {"Pricing.ShowRates"}
+    assert plan.default_ticks() == {"ratesbutton", "p:pricing.showrates"}
+    text = plan.describe(plan.default_ticks())
+    assert "Worksheets the code uses (not deleted):" in text and "Rates" in text
+
+
+def test_the_other_ribbon_part_keeps_its_code(source):
+    from vba_addin_editor.domain.document import XmlPartDraft
+
+    xml = source.xml_part_by_path(PART).text
+    source.xml_parts.append(
+        XmlPartDraft(
+            path="customUI/customUI.xml", text=xml, original_text=xml, encoding="utf-8", bom=b"",
+            newline="\n", is_relationships_part=False, is_content_types_part=False,
+        )
+    )
+    plan = _plan(source, "btnOther")
+    users = plan.candidate("RibbonCode").users
+    assert any(u.who == "customUI.xml: Source › Reports › Other (onAction=Unrelated)" for u in users)
+    assert plan.default_ticks() == set()  # the 2007 ribbon still runs Unrelated
+
+
+def test_nothing_to_delete_outside_the_skeleton(source):
+    text = source.xml_part_by_path(PART).text
+    tabs = next(e for e in rs.element_tree(text) if rs.local_name(e.name) == "tabs")
+    with pytest.raises(rm.RemovalError, match="skeleton"):
+        rm.plan_removal(source, PART, [tabs.start])
+    with pytest.raises(rm.RemovalError):
+        rm.plan_removal(source, PART, [])
+
+
+def test_a_stale_plan_changes_nothing(source):
+    plan = _plan(source, "grpReports")
+    part = source.xml_part_by_path(PART)
+    part.text = part.text.replace('label="Reports"', 'label="Reports!"')
+    before = part.text
+    with pytest.raises(rm.RemovalError):
+        rm.apply_removal(source, plan, plan.default_ticks())
+    assert part.text == before and not any(m.is_deleted for m in source.modules)
+
+
+@pytest.mark.parametrize(
+    ("body", "span", "expected"),
+    [
+        ("Sub A()\nEnd Sub\n\nSub B()\nEnd Sub\n", (0, 16), "Sub B()\nEnd Sub\n"),
+        ("Sub A()\nEnd Sub\n\nSub B()\nEnd Sub\n", (17, 33), "Sub A()\nEnd Sub\n"),
+        ("Sub A()\nEnd Sub\n\nSub B()\nEnd Sub\n\nSub C()\nEnd Sub\n", (17, 33), "Sub A()\nEnd Sub\n\nSub C()\nEnd Sub\n"),
+        ("Option Explicit\nSub B()\nEnd Sub\n", (16, 32), "Option Explicit\n"),
+    ],
+)
+def test_cut_spans_leaves_tidy_code(body, span, expected):
+    assert rm.cut_spans(body, [span]) == expected

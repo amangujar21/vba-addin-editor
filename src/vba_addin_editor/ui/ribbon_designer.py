@@ -676,6 +676,7 @@ class RibbonDesigner(ttk.Frame):
         )
         menu.add_command(label="Edit XML", command=self.show_xml)
         menu.add_command(label="Delete", accelerator="Del", command=self.delete_selected)
+        menu.add_command(label="Delete with Its Code…", command=self.delete_with_code)
         app._menus.extend([add, menu, self.part_menu, group_add])
 
     def apply_palette(self) -> None:
@@ -1412,6 +1413,10 @@ class RibbonDesigner(ttk.Frame):
         )
         return True
 
+    def delete_with_code(self) -> bool:
+        """Delete the selection and the code only it uses (asks what goes)."""
+        return self.app.delete_ribbon_with_code()
+
     def _neighbour(self, element: rs.RibbonElement) -> rs.RibbonElement | None:
         """What to select once ``element`` is gone: the row above it, else its parent."""
         iid = f"e{element.index}"
@@ -1881,6 +1886,7 @@ class RibbonDesigner(ttk.Frame):
             "Paste Icon from Clipboard": single is not None and rs.local_name(single.name) in rs.IMAGE_ELEMENTS,
             "Icon from File…": single is not None and rs.local_name(single.name) in rs.IMAGE_ELEMENTS,
             "Delete": bool(chosen),
+            "Delete with Its Code…": bool(chosen),
             "Export Macro to Another Add-in…": bool(chosen),
         }
         menu = self.context_menu

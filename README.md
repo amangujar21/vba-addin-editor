@@ -265,6 +265,26 @@ For files with ribbon XML (`customUI/customUI.xml` or `customUI14.xml`):
     before, after or into another control (only where the ribbon schema
     allows it). Select several controls to delete them or group them into a
     menu.
+  - **Delete with Its Code…** (right-click a button, menu, group or tab, or
+    **Ribbon → Delete Control with Its Code…**) deletes the control together
+    with the VBA behind it. A dialog lists the code its callbacks reach,
+    directly or through a chain of calls: whole standard modules, class
+    modules and UserForms, plus the worksheets that code uses. Worksheets are
+    only listed, never deleted. Tick what to delete. Anything that something
+    else still uses starts unticked and is marked ⚠, with the path that uses
+    it: another ribbon control (`Other button → Report.Run → Helpers.Format`),
+    the ribbon's onLoad, startup and event code (Auto_Open, ThisWorkbook,
+    sheet modules), or a function used in a worksheet formula. A module that
+    code you are keeping still calls is marked ⚠ too, because that code would
+    stop compiling. When a module stays because something else uses it (for
+    example the module of ribbon callbacks that also holds the onLoad), the
+    procedures in it that only the deleted controls use are listed under it.
+    They start ticked and are removed on their own. The details pane names
+    what else a module holds, since a deleted module takes all of it. Delete
+    asks before going ahead when something ticked is still needed elsewhere.
+    Icons only the deleted controls showed go too. Document modules
+    (ThisWorkbook, sheets) are never offered, and locked modules show 🔒.
+    It is one Undo step, and nothing is written until Save File.
   - Every change is an ordinary text edit of the ribbon XML: one Undo step
     each, untouched XML stays byte-identical, and **Edit XML** shows the
     control in the Package XML view. A ribbon part shown there has a
