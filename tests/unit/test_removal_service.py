@@ -441,3 +441,135 @@ def test_a_plan_made_on_other_text_changes_nothing(source):
     with pytest.raises(rm.RemovalError):
         rm.apply_removal(source, plan, plan.default_ticks())
     assert part.text == before and "Sub Unrelated" in module.body
+
+
+def test_a_local_named_like_its_class_still_uses_the_class(blank):
+    # Dim Report As New Report: the variable hides the class's name, but not after As/New.
+    _two_buttons(
+        blank,
+        "    Dim r As New Report\n    r.Run\n",
+        "    Dim Report As New Report\n    Report.Run\n",
+    )
+    _add_module(blank, "Report", "Public Sub Run()\nEnd Sub\n", kind="class")
+    plan = _plan(blank, "btnA")
+    report = plan.candidate("Report")
+    assert report is not None and [u.chain for u in report.users] == [("ModB.RunB", "Report")]
+    assert plan.default_ticks() == {"moda"}
+    assert plan.kept_references({"moda", "report"}) == {"report": ["ModB.RunB"]}
+    # Set x = New Report and a typed parameter count too.
+    mod_b = blank.find_current("ModB")
+    mod_b.body = (
+        "Public Sub RunB(control As IRibbonControl)\n    Dim Report As Object\n"
+        "    Set Report = New Report\nEnd Sub\n\n"
+        "Private Sub Show(Report As Report)\nEnd Sub\n"
+    )
+    plan = _plan(blank, "btnA")
+    assert plan.candidate("Report").shared and plan.default_ticks() == {"moda"}
+
+
+def test_a_form_name_built_from_strings_keeps_it(blank):
+    _two_buttons(blank, "    EntryForm.Show\n", '    UserForms.Add("Entry" & "Form").Show\n')
+    _add_module(blank, "EntryForm", "Option Explicit\n", kind="userform")
+    _add_module(blank, "OtherForm", "Option Explicit\n", kind="userform")
+    plan = _plan(blank, "btnA")
+    form = plan.candidate("EntryForm")
+    assert [u.chain for u in form.users] == [("ModB.RunB", "EntryForm")]
+    assert plan.default_ticks() == {"moda"}
+    assert plan.kept_references({"moda", "entryform"}) == {"entryform": ["ModB.RunB"]}
+
+
+def test_a_form_name_only_known_when_it_runs_keeps_every_form(blank):
+    _two_buttons(blank, "    EntryForm.Show\n", '    Dim n As String\n    n = "Entry"\n    UserForms.Add(n & "Form").Show\n')
+    _add_module(blank, "EntryForm", "Option Explicit\n", kind="userform")
+    plan = _plan(blank, "btnA")
+    form = plan.candidate("EntryForm")
+    assert form.shared and plan.default_ticks() == {"moda"}
+    assert "ModB.RunB" in form.users[0].describe()
+
+
+def test_a_macro_name_built_from_strings_is_the_macro_run(blank):
+    _two_buttons(
+        blank,
+        "    Utilities.Tally\n",
+        '    Application.Run "Util" & "ities.Tally"\n',
+        Utilities="Public Sub Tally()\nEnd Sub\n",
+    )
+    plan = _plan(blank, "btnA")
+    assert plan.candidate("Utilities").shared and plan.default_ticks() == {"moda"}
+    # The button's own Run of a built name is followed too.
+    _two_buttons_b = blank.find_current("ModB")
+    _two_buttons_b.body = "Public Sub RunB(control As IRibbonControl)\n    MsgBox 1\nEnd Sub\n"
+    mod_a = blank.find_current("ModA")
+    mod_a.body = 'Public Sub RunA(control As IRibbonControl)\n    Application.Run "Utilities" & ".Tally"\nEnd Sub\n'
+    assert [c.name for c in _plan(blank, "btnA").candidates] == ["ModA", "Utilities"]
+
+
+def test_a_workbook_macro_name_passed_as_data_is_not_run(blank):
+    _use(
+        blank,
+        _ribbon('<button id="btnA" label="A" onAction="RunA"/>'),
+        ModA=(
+            "Public Sub RunA(control As IRibbonControl)\n"
+            '    Application.Run "LogLabel", "\'Blank.xlam\'!Utilities.Tally"\n'
+            "End Sub\n\n"
+            "Public Sub LogLabel(s As String)\n    Debug.Print s\nEnd Sub\n"
+        ),
+        Utilities="Public Sub Tally()\nEnd Sub\n",
+    )
+    plan = _plan(blank, "btnA")
+    assert [c.name for c in plan.candidates] == ["ModA"]
+    # As the macro argument it is this workbook's macro.
+    mod_a = blank.find_current("ModA")
+    mod_a.body = mod_a.body.replace('"LogLabel", ', "")
+    assert "Utilities" in [c.name for c in _plan(blank, "btnA").candidates]
+
+
+def test_a_workbook_macro_name_passed_as_data_still_counts_for_other_buttons(blank):
+    _two_buttons(
+        blank,
+        "    Utilities.Tally\n",
+        '    Debug.Print "\'Blank.xlam\'!Utilities.Tally"\n',
+        Utilities="Public Sub Tally()\nEnd Sub\n",
+    )
+    plan = _plan(blank, "btnA")
+    # It only looks like a macro name: other code's use of it warns but does not block.
+    assert plan.candidate("Utilities").shared
+
+
+def test_a_module_variable_named_like_its_class_still_uses_the_class(blank):
+    _two_buttons(blank, "    Dim r As New Report\n    r.Run\n", "    Report.Run\n")
+    mod_b = blank.find_current("ModB")
+    mod_b.body = "Private Report As New Report\n\n" + mod_b.body
+    _add_module(blank, "Report", "Public Sub Run()\nEnd Sub\n", kind="class")
+    plan = _plan(blank, "btnA")
+    assert plan.candidate("Report").shared and plan.default_ticks() == {"moda"}
+    assert plan.kept_references({"moda", "report"}) == {"report": ["ModB.Report"]}
+
+
+def test_a_macro_name_ending_a_built_string_counts_for_other_buttons(blank):
+    _two_buttons(
+        blank,
+        "    Utilities.Tally\n",
+        "    With CommandBars(\"Cell\").Controls.Add\n"
+        "        .OnAction = \"'\" & ThisWorkbook.Name & \"'!Utilities.Tally\"\n"
+        "    End With\n",
+        Utilities="Public Sub Tally()\nEnd Sub\n",
+    )
+    plan = _plan(blank, "btnA")
+    assert plan.candidate("Utilities").shared and plan.default_ticks() == {"moda"}
+
+
+def test_an_onaction_naming_this_workbook_runs_its_macro(blank):
+    _use(
+        blank,
+        _ribbon('<button id="btnA" label="A" onAction="RunA"/>'),
+        ModA=(
+            "Public Sub RunA(control As IRibbonControl)\n"
+            "    With CommandBars(\"Cell\").Controls.Add\n"
+            "        .OnAction = \"'Blank.xlam'!Utilities.Tally\"\n"
+            "    End With\n"
+            "End Sub\n"
+        ),
+        Utilities="Public Sub Tally()\nEnd Sub\n",
+    )
+    assert [c.name for c in _plan(blank, "btnA").candidates] == ["ModA", "Utilities"]

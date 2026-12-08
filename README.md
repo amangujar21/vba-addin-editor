@@ -276,8 +276,12 @@ For files with ribbon XML (`customUI/customUI.xml` or `customUI14.xml`):
     the ribbon's onLoad, startup and event code (Auto_Open, ThisWorkbook,
     sheet modules), or a function used in a worksheet formula. A module that
     code you are keeping still calls is marked ⚠ too, because that code would
-    stop compiling. When a module stays because something else uses it (for
-    example the module of ribbon callbacks that also holds the onLoad), the
+    stop compiling. Code that loads a UserForm by a name it only builds when
+    it runs (`UserForms.Add(name)`) counts as using every UserForm, and a
+    macro name in a string counts as run only where the string is the macro
+    to run (`Application.Run "Macro", "data"`: only "Macro"). When a module
+    stays because something else uses it (for example the module of ribbon
+    callbacks that also holds the onLoad), the
     procedures in it that only the deleted controls use are listed under it.
     They start ticked and are removed on their own (a property's Get, Let
     and Set are one row). A procedure inside a `#If` block can only go with

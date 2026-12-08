@@ -19,11 +19,15 @@ What else keeps using a module decides whether it starts ticked:
   each time with ``RemovalPlan.kept_references(ticked)``.
 
 The macro's own reach follows only references the code makes for sure: names
-it uses, and macro names in strings it hands to Application.Run, OnTime, OnKey,
-OnAction and the like (or that name a workbook, ``'Book.xlam'!Macro``), or that
-ribbon XML it builds names as a callback. What *else* uses a module also counts
-any string that only looks like a procedure name, so the warning errs on the
-side of caution.
+it uses (a type after As or New even where a local shares its name), macro names
+in strings it hands, whole, as the macro to Application.Run, OnTime, OnKey,
+OnAction and the like (``'Book.xlam'!Macro`` too, but only there: passed as a
+value it is data), forms named in UserForms.Add, and callbacks in ribbon XML it
+builds. String literals joined with & count as one string. What *else* uses a
+module also counts any string that only looks like a procedure name, the end of
+a macro name built when the code runs ("'!Mod.Proc"), and every UserForm when
+UserForms.Add's argument is only known then, so the warning errs on the side of
+caution.
 
 A module that stays because something else uses it (typically the module of
 ribbon callbacks, which also holds the ribbon's onLoad) still holds the deleted
@@ -61,6 +65,7 @@ from vba_addin_editor.services.port_service import (
     _model,
     _Module,
     _Project,
+    _Ref,
     _segments,
     _Tok,
     _word,
@@ -355,13 +360,36 @@ def _tok(toks: list[_Tok], j: int) -> _Tok | None:
     return toks[j] if 0 <= j < len(toks) else None
 
 
-def _runs_macro(mod: _Module, k: int) -> bool:
-    """True when string token ``k`` is, whole, the argument of a call that names the macro
-    to run (``Application.Run "X", "arg"``: only "X"), or is assigned to ``.OnAction``."""
+_CONCAT = ("&", "+")
+
+
+def _is_concat(tok: _Tok | None) -> bool:
+    return any(_is_op(tok, op) for op in _CONCAT)
+
+
+def _string_run(toks: list[_Tok], k: int) -> tuple[int, int]:
+    """First and last token of the string literals joined to string token ``k``:
+    ``"Entry" & "Form"`` is one run."""
+    first = last = k
+    while _is_concat(_tok(toks, first - 1)) and getattr(_tok(toks, first - 2), "kind", "") == "str":
+        first -= 2
+    while _is_concat(_tok(toks, last + 1)) and getattr(_tok(toks, last + 2), "kind", "") == "str":
+        last += 2
+    return first, last
+
+
+def _ends_argument(tok: _Tok | None) -> bool:
+    return tok is None or tok.kind == "nl" or any(_is_op(tok, op) for op in (",", ")", ":"))
+
+
+def _runs_macro(mod: _Module, k: int, last: int | None = None) -> bool:
+    """True when the string at tokens ``k``..``last`` (one literal, or literals joined
+    with &) is, whole, the argument of a call that names the macro to run
+    (``Application.Run "X", "arg"``: only "X"), or is assigned to ``.OnAction``."""
     toks = mod.toks
-    nxt = _tok(toks, k + 1)
-    if not (nxt is None or nxt.kind == "nl" or any(_is_op(nxt, op) for op in (",", ")", ":"))):
-        return False  # part of an expression: "Mod" & ".Proc"
+    last = k if last is None else last
+    if not _ends_argument(_tok(toks, last + 1)):
+        return False  # part of an expression: name & ".Proc"
     prev = _tok(toks, k - 1)
     if _is_op(prev, ":="):
         return _word(_tok(toks, k - 2)) in _RUNNER_NAMED
@@ -388,17 +416,56 @@ def _runs_macro(mod: _Module, k: int) -> bool:
     return False
 
 
-def _form_by_name(mod: _Module, k: int) -> bool:
-    """True when string token ``k`` names the UserForm to load: UserForms.Add("Form")."""
+def _loads_form(toks: list[_Tok], j: int) -> bool:
+    """True when token ``j`` is the Add of UserForms.Add."""
+    return _word(_tok(toks, j)) == "add" and _is_op(_tok(toks, j - 1), ".") and _word(_tok(toks, j - 2)) == "userforms"
+
+
+def _form_argument(toks: list[_Tok], j: int) -> tuple[int, int]:
+    """The argument tokens [start, end) of UserForms.Add at token ``j``."""
+    start = j + 1
+    if _is_op(_tok(toks, start), "("):
+        depth = 0
+        for end in range(start, len(toks)):
+            if _is_op(toks[end], "("):
+                depth += 1
+            elif _is_op(toks[end], ")"):
+                depth -= 1
+                if depth == 0:
+                    return start + 1, end
+            elif toks[end].kind == "nl":
+                break
+        return start + 1, start + 1
+    end = start
+    while end < len(toks) and toks[end].kind != "nl" and not _is_op(toks[end], ":"):
+        end += 1
+    return start, end
+
+
+def _form_by_name(mod: _Module, k: int, last: int) -> bool:
+    """True when the string at tokens ``k``..``last`` is, whole, the name of the UserForm
+    to load: UserForms.Add("Form"), UserForms.Add("Entry" & "Form")."""
     toks = mod.toks
     j = k - 1
     if _is_op(_tok(toks, j), "("):
         j -= 1
-    return (
-        _word(_tok(toks, j)) == "add"
-        and _is_op(_tok(toks, j - 1), ".")
-        and _word(_tok(toks, j - 2)) == "userforms"
-    )
+    return _loads_form(toks, j) and _form_argument(toks, j) == (k, last + 1)
+
+
+def _type_position(toks: list[_Tok], k: int) -> bool:
+    """True when identifier token ``k`` can only be a type: after As or New, Implements,
+    or TypeOf ... Is. A variable of the same name does not hide it there."""
+    word = _word(_tok(toks, k - 1))
+    if word in ("as", "new", "implements"):
+        return True
+    if word != "is":
+        return False
+    j = k - 2
+    while j >= 0 and toks[j].kind != "nl" and not _is_op(toks[j], ":"):
+        if _word(toks[j]) == "typeof":
+            return True
+        j -= 1
+    return False
 
 
 def _proc_names(item: _Item) -> list[str]:
@@ -561,7 +628,7 @@ class _Graph:
         """True when identifier token ``k`` is a parameter or local of its procedure, which
         hides any module or project name it shares (Dim Totals As Long)."""
         prev = _tok(mod.toks, k - 1)
-        if _is_op(prev, ".") or _is_op(prev, "!"):
+        if _is_op(prev, ".") or _is_op(prev, "!") or _type_position(mod.toks, k):
             return False
         key = mod.name.casefold()
         if key not in self._scopes:
@@ -570,6 +637,24 @@ class _Graph:
         starts, scopes = self._scopes[key]
         i = bisect.bisect_right(starts, k) - 1
         return i >= 0 and k < scopes[i][1] and mod.toks[k].text.casefold() in scopes[i][2]
+
+    def resolve(self, mod: _Module, k: int) -> list[_Ref]:
+        """What identifier token ``k`` refers to; as a type (Dim Report As New Report), only
+        a class, UserForm, Type or Enum, never a variable that shares the name."""
+        if not _type_position(mod.toks, k) or _is_op(_tok(mod.toks, k + 1), "."):
+            return self.project.resolve(mod, k)
+        key = mod.toks[k].text.casefold()
+        types = ("type", "enum")
+        own = [_Ref(mod, it, key) for it in mod.by_name.get(key, []) if it.names[key].what in types]
+        if own:
+            return own
+        public = [
+            _Ref(m, it, key) for m, it in self.project.public.get(key, []) if m is not mod and it.names[key].what in types
+        ]
+        if public:
+            return public
+        other = self.project.modules.get(key)
+        return [_Ref(other, None, key)] if other is not None and other.kind in ("class", "form") else []
 
     # edges
 
@@ -603,9 +688,11 @@ class _Graph:
         for k in span:
             tok = mod.toks[k]
             if tok.kind == "id":
+                if _loads_form(mod.toks, k):
+                    self._form_loaded(mod, k, add)
                 if self.is_local(mod, k):
                     continue
-                for ref in self.project.resolve(mod, k):
+                for ref in self.resolve(mod, k):
                     target = ref.module
                     if target.kind in ("class", "form"):
                         add((target.name.casefold(), None), True)
@@ -615,31 +702,56 @@ class _Graph:
                         sheet = self.book.sheet_coded(target.name) if self.book is not None else None
                         if sheet is not None:
                             sheets.add(sheet.name)
-            elif tok.kind == "str" and tok.text:
-                self._string(mod, k, add, sheets)
+            elif tok.kind == "str":
+                first, last = _string_run(mod.toks, k)
+                if k == first:
+                    self._string(mod, first, last, add, sheets)
         self._edges[node] = list(out.items())
         self._names[node] = names
         self._sheets[node] = sheets
 
-    def _string(self, mod: _Module, k: int, add, sheets: set[str]) -> None:
-        value = mod.toks[k].text
-        sheet = self.sheet_names.get(value.casefold())
-        if sheet is not None:
-            sheets.add(sheet)
+    def _form_loaded(self, mod: _Module, k: int, add) -> None:
+        """UserForms.Add at token ``k``: a form named by a string is that form (see
+        ``_string``); one named only when the code runs may be any form."""
+        start, end = _form_argument(mod.toks, k)
+        if end > start and mod.toks[start].kind == "str" and _string_run(mod.toks, start) == (start, end - 1):
+            return
+        for other in self.project.modules.values():
+            if other.kind == "form":
+                add((other.name.casefold(), None), False)
+
+    def _string(self, mod: _Module, k: int, last: int, add, sheets: set[str]) -> None:
+        """String literal tokens ``k``..``last`` (joined with &): their text, whole."""
+        toks = mod.toks
+        value = "".join(toks[j].text for j in range(k, last + 1, 2))
+        if not value:
+            return
+        joined = _is_concat(_tok(toks, k - 1)) or _is_concat(_tok(toks, last + 1))
+        for text in {value, *(toks[j].text for j in range(k, last + 1, 2))}:
+            sheet = self.sheet_names.get(text.casefold())
+            if sheet is not None:
+                sheets.add(sheet)
         for match in _XML_CALLBACK_RE.finditer(value):  # ribbon XML the code builds
             owner, _dot, proc = match.group("value").rpartition(".")
             for target in self._named_procs(mod, owner or None, proc):
                 add(target, True, proc)
         form = self.project.modules.get(value.casefold())
         if form is not None and form.kind == "form":  # UserForms.Add("EntryForm")
-            add((form.name.casefold(), None), _form_by_name(mod, k))
+            add((form.name.casefold(), None), not joined and _form_by_name(mod, k, last))
         match = _MACRO_STRING_RE.match(value)
+        if match is None and joined and not _is_concat(_tok(toks, last + 1)):
+            # The end of a name built when the code runs: "'" & ThisWorkbook.Name & "'!Mod.Proc",
+            # module & ".Proc". It may be this file's macro.
+            tail = re.sub(r"^(?:'?!|\.)", "", value)
+            match = _MACRO_STRING_RE.match(tail) if tail != value else None
         if match is None:
             return
         book = match.group("book")
         if book is not None and book.strip("'").casefold() != self.file_name:
             return  # a macro of another workbook: 'Other.xlam'!Utilities.Tally
-        sure = book is not None or _runs_macro(mod, k)
+        # Only as the macro argument of its call is it surely run; anywhere else (a value
+        # passed to a macro, a label) it only looks like a macro name.
+        sure = not joined and _runs_macro(mod, k, last)
         for target in self._named_procs(mod, match.group("mod"), match.group("proc")):
             add(target, sure, match.group("proc"))
 
