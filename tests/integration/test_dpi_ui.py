@@ -50,10 +50,14 @@ def root(monkeypatch):
     except tk.TclError:
         pytest.skip("no display")
     root.withdraw()
+    # Tk keeps its scaling per display, not per interpreter: every later
+    # tk.Tk() in this process would start at 150 % unless it is put back.
+    before = root.tk.call("tk", "scaling")
     root.tk.call("tk", "scaling", POINTS_TO_PIXELS)
     try:
         yield root
     finally:
+        root.tk.call("tk", "scaling", before)
         root.destroy()
 
 
