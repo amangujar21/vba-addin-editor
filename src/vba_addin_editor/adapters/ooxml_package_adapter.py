@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import struct
 import zipfile
 from pathlib import Path
 
@@ -166,6 +167,56 @@ class OoxmlPackageAdapter:
         parts.sort(key=lambda p: p.path.lower())
         return tuple(parts)
 
+    def snapshot_xml_parts_incremental(
+        self,
+        source: PackageSource,
+        baseline_parts: tuple[XmlPartSnapshot, ...],
+        *,
+        changed_paths: frozenset[str],
+        added_paths: frozenset[str],
+        removed_paths: frozenset[str],
+    ) -> tuple[XmlPartSnapshot, ...]:
+        """Update ``baseline_parts`` by re-reading only changed/added XML entries."""
+        refresh_paths = changed_paths | added_paths
+        kept = [
+            p for p in baseline_parts
+            if p.path not in removed_paths and p.path not in refresh_paths
+        ]
+        if not refresh_paths:
+            kept.sort(key=lambda p: p.path.lower())
+            return tuple(kept)
+        with open_package(source) as zf:
+            by_name = {info.filename: info for info in zf.infolist() if not info.is_dir()}
+            for path in refresh_paths:
+                info = by_name.get(path)
+                if info is None or not _is_editable_xml_part(info.filename):
+                    continue
+                raw = zf.read(info.filename)
+                try:
+                    decoded = decode_xml(raw)
+                except XmlCodecError as exc:
+                    decoded = None
+                    problems: tuple[str, ...] = (f"{info.filename}: {exc}",)
+                else:
+                    problems = validate_xml_bytes(raw, part_path=info.filename)
+                lowered = info.filename.lower()
+                kept.append(
+                    XmlPartSnapshot(
+                        path=info.filename,
+                        text=decoded.text if decoded is not None else None,
+                        encoding=decoded.encoding if decoded is not None else None,
+                        bom=decoded.bom if decoded is not None else b"",
+                        newline=decoded.newline if decoded is not None else "\n",
+                        original_sha256=hashlib.sha256(raw).hexdigest(),
+                        original_size=len(raw),
+                        is_relationships_part=lowered.endswith(".rels"),
+                        is_content_types_part=lowered == CONTENT_TYPES_NAME.lower(),
+                        open_problem="; ".join(problems) if problems else None,
+                    )
+                )
+        kept.sort(key=lambda p: p.path.lower())
+        return tuple(kept)
+
     # -- signature inspection ------------------------------------------------
 
     def inspect_package_signature(self, source: PackageSource) -> PackageSafetyInfo:
@@ -210,6 +261,8 @@ class OoxmlPackageAdapter:
         source: PackageSource,
         replacements: dict[str, bytes | None],
         additions: dict[str, bytes] | None = None,
+        *,
+        verify: bool = True,
     ) -> bytes:
         """The package with the given members replaced (None drops one), in memory.
 
@@ -241,6 +294,8 @@ class OoxmlPackageAdapter:
                         data = replacements[info.filename]
                         if data is None:
                             continue
+                    elif _copy_raw_zip_entry(src, dst, info):
+                        continue
                     else:
                         data = src.read(info.filename)
                     new_info = zipfile.ZipInfo(info.filename, date_time=info.date_time)
@@ -258,12 +313,13 @@ class OoxmlPackageAdapter:
                     new_info.create_system = 0  # MS-DOS, as Office writes it
                     dst.writestr(new_info, additions[name])
         built = out.getvalue()
-        with open_package(built) as check:
-            bad = check.testzip()
-            if bad is not None:
-                raise PackageError(
-                    f"The edited package failed its integrity check at entry {bad!r}."
-                )
+        if verify:
+            with open_package(built) as check:
+                bad = check.testzip()
+                if bad is not None:
+                    raise PackageError(
+                        f"The edited package failed its integrity check at entry {bad!r}."
+                    )
         return built
 
     def replace_members(self, path: Path, replacements: dict[str, bytes]) -> None:
@@ -358,6 +414,8 @@ class OoxmlPackageAdapter:
         candidate_path: PackageSource,
         draft: DocumentDraft,
         signature_edits: dict[str, bytes | None] | None = None,
+        *,
+        skip_testzip: bool = False,
     ) -> CandidateVerificationResult:
         """``signature_edits``: package edits of an approved VBA signature drop
         (None = part removed); each must match exactly and nothing else may differ."""
@@ -373,7 +431,7 @@ class OoxmlPackageAdapter:
             with open_package(reference_path) as ref, open_package(candidate_path) as cand:
                 _check_duplicates(ref)
                 _check_duplicates(cand)
-                if cand.testzip() is not None:
+                if not skip_testzip and cand.testzip() is not None:
                     problems.append("Candidate ZIP has a corrupt entry.")
                 all_ref_names = set(ref.namelist())
                 missing = sorted(dropped - all_ref_names)
@@ -440,3 +498,68 @@ class OoxmlPackageAdapter:
         except (zipfile.BadZipFile, OSError) as exc:
             problems.append(f"Package comparison failed: {exc!r}")
         return CandidateVerificationResult(not problems, tuple(problems))
+
+
+_LFH_SIZE = 30
+_LFH_SIG = b"PK\x03\x04"
+
+
+def _copy_raw_zip_entry(
+    src: zipfile.ZipFile,
+    dst: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+) -> bool:
+    """Copy an untouched ZIP entry's already-compressed bytes without recompressing.
+
+    Returns False to fall back to standard decompress+recompress for directories,
+    encrypted entries, or ZIP64 archives.
+    """
+    if info.is_dir() or (info.flag_bits & 0x1):
+        return False
+    src_fp = src.fp
+    dst_fp = dst.fp
+    if src_fp is None or dst_fp is None:
+        return False
+    limit = zipfile.ZIP64_LIMIT
+    dst_offset = dst.start_dir
+    if (
+        info.compress_size >= limit
+        or info.file_size >= limit
+        or info.header_offset >= limit
+        or dst_offset >= limit
+    ):
+        return False
+    src_fp.seek(info.header_offset)
+    lfh = src_fp.read(_LFH_SIZE)
+    if len(lfh) != _LFH_SIZE or lfh[:4] != _LFH_SIG:
+        return False
+    fname_len, extra_len = struct.unpack("<HH", lfh[26:30])
+    src_fp.seek(info.header_offset + _LFH_SIZE + fname_len + extra_len)
+    raw = src_fp.read(info.compress_size)
+    if len(raw) != info.compress_size:
+        return False
+
+    new_info = zipfile.ZipInfo(info.filename, date_time=info.date_time)
+    new_info.compress_type = info.compress_type
+    new_info.comment = info.comment
+    new_info.extra = info.extra
+    new_info.internal_attr = info.internal_attr
+    new_info.external_attr = info.external_attr
+    new_info.create_system = info.create_system
+    new_info.create_version = info.create_version
+    new_info.extract_version = info.extract_version
+    # Sizes and CRC come from the central directory and go straight into the local header.
+    new_info.flag_bits = info.flag_bits & ~0x08
+    new_info.CRC = info.CRC
+    new_info.compress_size = info.compress_size
+    new_info.file_size = info.file_size
+    new_info.header_offset = dst_offset
+
+    dst_fp.seek(dst_offset)
+    dst_fp.write(new_info.FileHeader(zip64=False))
+    dst_fp.write(raw)
+    dst.start_dir = dst_fp.tell()
+    dst.filelist.append(new_info)
+    dst.NameToInfo[new_info.filename] = new_info
+    dst._didModify = True  # type: ignore[attr-defined]
+    return True

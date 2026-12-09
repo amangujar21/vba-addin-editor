@@ -59,6 +59,7 @@ from vba_addin_editor.services.review_service import ReviewService
 from vba_addin_editor.services.save_service import SaveService
 from vba_addin_editor.services.search_service import SearchService, parse_procedures
 from vba_addin_editor.services.session_service import SessionService
+from vba_addin_editor.services.speculative_stager import SpeculativeStager
 from vba_addin_editor.services.validation_service import validate_module_name
 from vba_addin_editor.ui import theme
 from vba_addin_editor.ui.code_editor import CodeEditor
@@ -204,6 +205,7 @@ class MainWindow(TabsMixin):
         self._prescan = Prescan()
         self._prescan_after = None
         self._prescan_holds_gc = False
+        self._stager = SpeculativeStager()
         self._gc_holds = 0
         self._gc_was_enabled = False
         self._last_vba_text = ""
@@ -2465,11 +2467,12 @@ class MainWindow(TabsMixin):
         """
         draft = self.draft
         assert draft is not None
+        staged = self._stager.take(draft)
         if live is None:
-            result = self.save_service.save_addin(draft)
+            result = self.save_service.save_addin(draft, staged=staged)
         else:
             with office_live.HostSwap(draft.baseline.path, discard_unsaved=live.unsaved) as swap:
-                result = self.save_service.save_addin(draft, swap=swap)
+                result = self.save_service.save_addin(draft, swap=swap, staged=staged)
         published = None
         if result.kind == "success" and self.session is not None:
             saved = Path(str(result.details.get("saved") or draft.baseline.path))
@@ -2484,8 +2487,12 @@ class MainWindow(TabsMixin):
         kind = result.kind
         live_host = result.details.get("live_host") if kind == "success" else None
         if kind == "success":
-            if self.draft is not None and not result.details.get("live_reloaded"):
-                # A reloaded add-in was just read by Office: the scan is spent.
+            if (
+                self.draft is not None
+                and not result.details.get("live_reloaded")
+                and not result.details.get("staged_hit")
+            ):
+                # A reloaded or pre-staged add-in was already scanned: the scan is spent.
                 self._start_prescan(
                     Path(str(result.details.get("saved") or self.draft.baseline.path))
                 )
@@ -2552,8 +2559,11 @@ class MainWindow(TabsMixin):
                     )
                 else:
                     self.toast.show(f"Saved {name}", kept + " The antivirus check runs in the status bar.")
+                timings = result.details.get("timings_ms") or {}
+                elapsed_ms = timings.get("total")
+                elapsed = f" ({elapsed_ms / 1000.0:.2f}s)" if isinstance(elapsed_ms, (int, float)) else ""
                 self.status.config(
-                    text=f"Saved {name} · "
+                    text=f"Saved {name}{elapsed} · "
                     + ("backup kept" if result.backup_path else "no backup")
                     + (f" · reloaded in {live_host}" if live_host else "")
                 )
@@ -3343,6 +3353,18 @@ class MainWindow(TabsMixin):
             if self._recovery_warning.startswith("Draft recovery"):
                 self._recovery_warning = ""
             self.status.config(text=f"Draft recovery saved {time.strftime('%H:%M:%S')}")
+        self._maybe_stage_speculative()
+
+    def _maybe_stage_speculative(self) -> None:
+        """Pre-build and pre-scan the dirty draft in the background while idle."""
+        if (
+            self.draft is None
+            or self._saving
+            or os.environ.get("PYTEST_CURRENT_TEST")
+            or os.environ.get("VBAAE_DISABLE_STAGER") == "1"
+        ):
+            return
+        self._stager.stage(self.draft, self.save_service)
 
     def _record_rename(self, module_id: str, old: str, new: str) -> None:
         if self.session is None or old == new:
@@ -4901,6 +4923,7 @@ class MainWindow(TabsMixin):
             self._cancel_afters()
 
     def _cancel_afters(self) -> None:
+        self._stager.discard()
         self._release_prescan_gc()
         for attr in (
             "_idle_after", "_max_after", "_poll_after", "_recovery_after", "_prescan_after",

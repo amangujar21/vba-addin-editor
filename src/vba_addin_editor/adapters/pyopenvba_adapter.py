@@ -735,6 +735,7 @@ class PyOpenVBAAdapter:
         allowed_non_vba_changes: frozenset[str] = frozenset(),
         added_members: frozenset[str] = frozenset(),
         removed_members: frozenset[str] = frozenset(),
+        vba_unchanged: bool = False,
     ) -> CandidateVerificationResult:
         """Verify the candidate against a reference package.
 
@@ -799,17 +800,23 @@ class PyOpenVBAAdapter:
                 for name in sorted(ref_names & cand_names):
                     if name == entry or name in allowed_non_vba_changes or name in sig_edits:
                         continue
-                    if (
-                        hashlib.sha256(ref.read(name)).digest()
-                        != hashlib.sha256(cand.read(name)).digest()
-                    ):
+                    if ref.read(name) != cand.read(name):
                         differing.append(name)
                 if differing:
                     problems.append(f"Non-VBA package payload changed: {differing}")
+                if vba_unchanged:
+                    cand_vba = cand.read(entry) if entry in cand_names else None
+                    if cand_vba != ref_vba:
+                        problems.append("VBA payload changed during an XML-only save.")
         except zipfile.BadZipFile as exc:
             return CandidateVerificationResult(
                 False, ("Candidate is not a valid Office package.", {"exception": repr(exc)})
             )
+
+        if vba_unchanged:
+            details["module_count"] = len(expected.baseline.modules)
+            details["vba_unchanged_fast_path"] = True
+            return CandidateVerificationResult(not problems, tuple(problems), details)
 
         expected_final = {m.current_name.casefold(): m for m in expected.final_module_state()}
         try:

@@ -50,6 +50,7 @@ BUSY_WAIT_SECONDS = 15.0
 
 _XL_AUTO_OPEN = 1
 _XL_AUTO_CLOSE = 2
+_XL_CALCULATION_MANUAL = -4135
 
 
 class LiveHostError(Exception):
@@ -271,6 +272,7 @@ class HostSwap:
         self.seconds_unloaded = 0.0
         self._app: Any = None
         self._ppam_flags: tuple[bool, bool] | None = None
+        self._excel_ui_state: tuple[bool | None, int | None] | None = None
         self._started = 0.0
         self._com = False
 
@@ -284,6 +286,7 @@ class HostSwap:
         return self
 
     def __exit__(self, *_exc) -> None:
+        self._restore_excel_ui()
         self._app = None
         if self._com:
             import pythoncom
@@ -321,6 +324,52 @@ class HostSwap:
 
     # Excel
 
+    def _suspend_excel_ui(self, app: Any) -> None:
+        """Pause ScreenUpdating and automatic calculation across unload/reload.
+
+        With a heavy workbook open, closing and reopening an add-in otherwise
+        triggers full recalculation and screen repaints. Restored in
+        ``_restore_excel_ui`` (after reload, on unload error, or on ``__exit__``).
+        """
+        if self._excel_ui_state is not None:
+            return
+        prev_screen: bool | None = None
+        prev_calc: int | None = None
+        try:
+            prev_screen = bool(app.ScreenUpdating)
+            if prev_screen:
+                app.ScreenUpdating = False
+        except Exception:  # noqa: BLE001 - best-effort speed optimization
+            prev_screen = None
+        try:
+            if int(app.Workbooks.Count) > 0:
+                calc = int(app.Calculation)
+                if calc != _XL_CALCULATION_MANUAL:
+                    app.Calculation = _XL_CALCULATION_MANUAL
+                    prev_calc = calc
+        except Exception:  # noqa: BLE001 - Excel rejects Calculation with no visible workbooks
+            prev_calc = None
+        if prev_screen is not None or prev_calc is not None:
+            self._excel_ui_state = (prev_screen, prev_calc)
+
+    def _restore_excel_ui(self) -> None:
+        state = self._excel_ui_state
+        app = self._app
+        self._excel_ui_state = None
+        if state is None or app is None:
+            return
+        prev_screen, prev_calc = state
+        if prev_calc is not None:
+            try:
+                app.Calculation = prev_calc
+            except Exception:  # noqa: BLE001, S110 - Excel may have closed or have no workbooks
+                pass
+        if prev_screen is not None:
+            try:
+                app.ScreenUpdating = prev_screen
+            except Exception:  # noqa: BLE001, S110
+                pass
+
     def _unload_excel(self) -> bool:
         book = _excel_workbook(self.path)
         if book is None:
@@ -333,11 +382,18 @@ class HostSwap:
                 "editor?). Save or discard them in Excel first."
             )
         self._app = _retry(lambda: book.Application, what="report on the add-in", label=label)
-        # Auto_Close runs when Excel unloads an add-in, not on Workbook.Close from COM.
-        _retry(lambda: book.RunAutoMacros(_XL_AUTO_CLOSE), what="run Auto_Close", label=label)
-        _retry(lambda: book.Close(False), what=f"close {self.path.name}", label=label)
-        if _excel_workbook(self.path) is not None:
-            raise LiveHostError(f"Excel kept {self.path.name} open (its BeforeClose cancelled the close).")
+        self._suspend_excel_ui(self._app)
+        try:
+            # Auto_Close runs when Excel unloads an add-in, not on Workbook.Close from COM.
+            _retry(lambda: book.RunAutoMacros(_XL_AUTO_CLOSE), what="run Auto_Close", label=label)
+            _retry(lambda: book.Close(False), what=f"close {self.path.name}", label=label)
+            if _excel_workbook(self.path) is not None:
+                raise LiveHostError(
+                    f"Excel kept {self.path.name} open (its BeforeClose cancelled the close)."
+                )
+        except Exception:
+            self._restore_excel_ui()
+            raise
         return True
 
     def _reload_excel(self) -> None:
@@ -345,16 +401,19 @@ class HostSwap:
         label = self.label
         if app is None:
             raise LiveHostError("Excel is no longer running.")
-        book = _retry(
-            lambda: app.Workbooks.Open(str(self.path), UpdateLinks=0, AddToMru=False),
-            what=f"reopen {self.path.name}",
-            label=label,
-        )
-        _retry(lambda: book.RunAutoMacros(_XL_AUTO_OPEN), what="run Auto_Open", label=label)
-        # Opening it recompiled the VBA (the save invalidated the compiled cache)
-        # and Auto_Open may have written to it: Excel now calls it changed, and
-        # the next save would ask to discard "unsaved changes" nobody made.
-        _mark_clean(book, True)
+        try:
+            book = _retry(
+                lambda: app.Workbooks.Open(str(self.path), UpdateLinks=0, AddToMru=False),
+                what=f"reopen {self.path.name}",
+                label=label,
+            )
+            _retry(lambda: book.RunAutoMacros(_XL_AUTO_OPEN), what="run Auto_Open", label=label)
+            # Opening it recompiled the VBA (the save invalidated the compiled cache)
+            # and Auto_Open may have written to it: Excel now calls it changed, and
+            # the next save would ask to discard "unsaved changes" nobody made.
+            _mark_clean(book, True)
+        finally:
+            self._restore_excel_ui()
 
     # PowerPoint
 

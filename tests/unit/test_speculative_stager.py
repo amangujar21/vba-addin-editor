@@ -1,0 +1,130 @@
+"""Tests for idle-time speculative pre-build, pre-scan, and incremental XML snapshots."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from conftest import build_xlam_with_ribbon
+from helpers import edit_module1, make_service
+
+from vba_addin_editor.adapters.ooxml_package_adapter import OoxmlPackageAdapter
+from vba_addin_editor.services.document_service import DocumentService
+from vba_addin_editor.services.speculative_stager import SpeculativeStager
+
+
+class _FakeSwap:
+    label = "Excel"
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.calls: list[str] = []
+
+    def unload(self) -> bool:
+        self.calls.append("unload")
+        return True
+
+    def reload(self) -> None:
+        self.calls.append("reload")
+
+
+def test_speculative_stager_hits_on_ribbon_live_save(tmp_path: Path):
+    xlam = tmp_path / "RibbonStaged.xlam"
+    build_xlam_with_ribbon(xlam)
+    draft = DocumentService().open(xlam)
+    ribbon = next(p for p in draft.xml_parts if "customui" in p.path.lower())
+    assert ribbon.text is not None
+    ribbon.text = ribbon.text + "\n<!-- staged-ribbon -->"
+
+    scanned: list[Path] = []
+    stager = SpeculativeStager(opener=lambda p: (scanned.append(p), True)[1])
+    service = make_service(process_probe=lambda p: True)
+
+    stager.stage(draft, service)
+    stager.wait_idle()
+    assert len(scanned) == 1
+
+    staged = stager.take(draft)
+    assert staged is not None
+    assert staged.prescan_done.is_set()
+
+    swap = _FakeSwap(xlam)
+    result = service.save_addin(draft, swap=swap, staged=staged)
+    assert result.kind == "success", result
+    assert result.details["staged_hit"] is True
+    assert swap.calls == ["unload", "reload"]
+    timings = result.details["timings_ms"]
+    assert timings["build"] == 0.0
+    assert timings["verify"] == 0.0
+    assert timings["write"] == 0.0
+    assert not list(tmp_path.glob(".*candidate*"))
+
+    reopened = DocumentService().open(xlam)
+    reopened_ribbon = next(p for p in reopened.xml_parts if "customui" in p.path.lower())
+    assert reopened_ribbon.text is not None and "staged-ribbon" in reopened_ribbon.text
+
+
+def test_speculative_stager_hits_on_vba_live_save(work_xlam: Path):
+    draft = DocumentService().open(work_xlam)
+    edit_module1(draft)
+
+    stager = SpeculativeStager(opener=lambda _p: True)
+    service = make_service(process_probe=lambda p: True)
+    stager.stage(draft, service)
+    stager.wait_idle()
+
+    staged = stager.take(draft)
+    assert staged is not None
+    swap = _FakeSwap(work_xlam)
+    result = service.save_addin(draft, swap=swap, staged=staged)
+    assert result.kind == "success", result
+    assert result.details["staged_hit"] is True
+    assert result.details["timings_ms"]["build"] == 0.0
+    reopened = DocumentService().open(work_xlam)
+    mod1 = next(m for m in reopened.modules if m.current_name == "Module1")
+    assert "V2" in mod1.body
+
+
+def test_speculative_stager_invalidates_when_draft_changes(work_xlam: Path):
+    draft = DocumentService().open(work_xlam)
+    edit_module1(draft)
+
+    stager = SpeculativeStager(opener=lambda _p: True)
+    service = make_service()
+    stager.stage(draft, service)
+    stager.wait_idle()
+    assert stager.ready_key is not None
+
+    # User keeps typing after staging: stale candidate is rejected and deleted.
+    mod1 = next(m for m in draft.modules if m.current_name == "Module1")
+    mod1.body += "\n' extra edit"
+    assert stager.take(draft) is None
+    assert not list(work_xlam.parent.glob(".*candidate*"))
+
+
+def test_speculative_stager_discard_cleans_up_file(work_xlam: Path):
+    draft = DocumentService().open(work_xlam)
+    edit_module1(draft)
+
+    stager = SpeculativeStager(opener=lambda _p: True)
+    stager.stage(draft, make_service())
+    stager.wait_idle()
+    assert list(work_xlam.parent.glob(".*candidate*"))
+
+    stager.discard()
+    assert not list(work_xlam.parent.glob(".*candidate*"))
+
+
+def test_incremental_xml_snapshot_matches_full_snapshot(tmp_path: Path):
+    xlam = tmp_path / "IncSnap.xlam"
+    build_xlam_with_ribbon(xlam)
+    draft = DocumentService().open(xlam)
+    ribbon = next(p for p in draft.xml_parts if "customui" in p.path.lower())
+    assert ribbon.text is not None
+    ribbon.text = ribbon.text + "\n<!-- inc -->"
+
+    service = make_service()
+    result = service.save_addin(draft)
+    assert result.kind == "success", result
+
+    full = OoxmlPackageAdapter().snapshot_xml_parts(xlam.read_bytes())
+    assert draft.baseline.xml_parts == full

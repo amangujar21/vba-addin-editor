@@ -14,11 +14,13 @@ macro package on its first open for read, which costs seconds per save.
 
 from __future__ import annotations
 
+import threading
+import time
 import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from vba_addin_editor.adapters.ooxml_package_adapter import (
     XML_EDITABLE_EXTENSIONS,
@@ -34,9 +36,13 @@ from vba_addin_editor.domain.changes import ChangeSet, compute_changes
 from vba_addin_editor.domain.document import DocumentDraft, DocumentSnapshot, draft_from_snapshot
 from vba_addin_editor.domain.results import SaveResult
 from vba_addin_editor.platform import paths
+from vba_addin_editor.platform import prescan as prescan_mod
 from vba_addin_editor.platform import windows_file_ops as wfo
 from vba_addin_editor.platform import windows_processes as wp
 from vba_addin_editor.platform.session_store import sessions_root
+
+if TYPE_CHECKING:
+    from vba_addin_editor.services.speculative_stager import StagedCandidate
 
 CommitFn = Callable[[Path, Path, Path | None], None]
 
@@ -124,15 +130,57 @@ class SaveService:
             return None
         return wfo.commit_replace(replaced, replacement, backup)
 
-    def _snapshot_of_written(self, path: Path, data: bytes):
+    def _snapshot_of_written(
+        self,
+        path: Path,
+        data: bytes,
+        *,
+        unchanged_vba_baseline: DocumentSnapshot | None = None,
+        changes: ChangeSet | None = None,
+        baseline_snapshot: DocumentSnapshot | None = None,
+    ):
         """VBA + XML state of bytes this save just committed to ``path`` (XML plan 12.13)."""
         fp = paths.written_fingerprint(data, path)
-        snapshot = self.adapter.open_snapshot(path, fp, host_process_running=False, data=data)
+        if unchanged_vba_baseline is not None:
+            snapshot = replace(
+                unchanged_vba_baseline,
+                path=path,
+                file_fingerprint=fp,
+                safety=replace(unchanged_vba_baseline.safety, host_process_running=False),
+                package_bytes=data,
+            )
+        else:
+            snapshot = self.adapter.open_snapshot(path, fp, host_process_running=False, data=data)
         if path.suffix.lower() in XML_EDITABLE_EXTENSIONS:
+            if changes is not None and baseline_snapshot is not None:
+                changed_xml = frozenset(c.path for c in changes.xml_modified)
+                added_xml = frozenset(c.path for c in changes.parts_added)
+                removed_xml = frozenset(c.path for c in changes.parts_removed)
+                xml_parts = self.package_adapter.snapshot_xml_parts_incremental(
+                    data,
+                    baseline_snapshot.xml_parts,
+                    changed_paths=changed_xml,
+                    added_paths=added_xml,
+                    removed_paths=removed_xml,
+                )
+                sig_touched = any(
+                    p.lower().endswith(".rels")
+                    or p.lower() == "[content_types].xml"
+                    or p.lower().startswith("_xmlsignatures/")
+                    for p in (changed_xml | added_xml | removed_xml)
+                )
+                pkg_safety = (
+                    self.package_adapter.inspect_package_signature(data)
+                    if sig_touched
+                    else baseline_snapshot.package_safety
+                )
+            else:
+                xml_parts = self.package_adapter.snapshot_xml_parts(data)
+                pkg_safety = self.package_adapter.inspect_package_signature(data)
             snapshot = replace(
                 snapshot,
-                xml_parts=self.package_adapter.snapshot_xml_parts(data),
-                package_safety=self.package_adapter.inspect_package_signature(data),
+                xml_parts=xml_parts,
+                package_safety=pkg_safety,
             )
         return snapshot
 
@@ -233,7 +281,9 @@ class SaveService:
                     added_members=added,
                 )
             self._report("Building edited XML package")
-            return self.package_adapter.build_package(reference, replacements, added)
+            return self.package_adapter.build_package(
+                reference, replacements, added, verify=False
+            )
         except AdapterError as exc:
             reason = (
                 "unsupported_component_operation"
@@ -264,6 +314,7 @@ class SaveService:
             allowed_non_vba_changes=allowed_xml,
             added_members=frozenset(c.path for c in changes.parts_added),
             removed_members=frozenset(c.path for c in changes.parts_removed),
+            vba_unchanged=not changes.has_vba_changes,
         )
         problems.extend(vba_verification.problems)
         # XML layer only applies to editable packages; skip for pure .xlam saves.
@@ -273,6 +324,7 @@ class SaveService:
                 candidate_path=candidate,
                 draft=draft,
                 signature_edits=self.adapter.signature_removal_edits(reference, draft),
+                skip_testzip=True,
             )
             problems.extend(xml_verification.problems)
         return not problems, tuple(problems)
@@ -361,96 +413,212 @@ class SaveService:
         self._report("Checking the original file")
         return self._fingerprint_block(original, draft, stage="preflight")
 
-    def save_addin(self, draft: DocumentDraft, *, swap: HostSwap | None = None) -> SaveResult:
+    def save_addin(
+        self,
+        draft: DocumentDraft,
+        *,
+        swap: HostSwap | None = None,
+        staged: StagedCandidate | None = None,
+    ) -> SaveResult:
         """Verify, write and commit the draft.
 
         ``swap``: save while Office runs. The add-in is closed in Office right
         before the commit (after the candidate is built and verified, so it is
         gone for as short a time as possible) and loaded again afterwards. The
         Office-running gate is skipped; the lock and fingerprint gates are not.
+        ``staged``: optional pre-built, pre-verified, pre-scanned candidate from
+        ``SpeculativeStager``; reused when it still matches ``draft``.
         """
+        t_total = time.perf_counter()
+        timings: dict[str, float] = {}
         original = draft.baseline.path
 
         # Stage A — composite change detection (no write when clean).
         self._report("Checking for changes")
         changes = compute_changes(draft)
         if changes.is_empty:
+            if staged is not None:
+                staged.discard()
             return SaveResult.no_changes()
+        vba_unchanged = not changes.has_vba_changes
 
         # Stage B/C — host/process, lock, external-change preflight.
         preflight = self._initial_race_narrowing(draft, live=swap is not None)
         if preflight is not None:
+            if staged is not None:
+                staged.discard()
             return preflight
 
         # Stage D — mutation-specific protection/signature policy.
         policy = self._composite_preflight(draft, changes)
         if policy is not None:
+            if staged is not None:
+                staged.discard()
             return policy
 
         # Stage E0/E1/E2 — validation.
         validation = self._validate_draft_parts(draft, changes.has_vba_changes)
         if validation is not None:
+            if staged is not None:
+                staged.discard()
             return validation
 
-        # Stage F/G/H/I — candidate build matrix, in memory.
+        # Stage F/G/H/I — candidate build matrix, in memory (or reuse staged).
         try:
             reference = self._reference_bytes(draft, original)
         except OSError as exc:
+            if staged is not None:
+                staged.discard()
             return SaveResult.error(
                 f"The original add-in file could not be read: {exc!r}", reason="build"
             )
         if reference is None:
+            if staged is not None:
+                staged.discard()
             return SaveResult.blocked(
                 "external_change",
                 "The file changed on disk after you opened it. The draft was not overwritten.",
             )
-        built = self._build_candidate(reference, draft, changes)
-        if isinstance(built, SaveResult):
-            return built
 
-        # Stage J — dual candidate verification.
-        self._report("Verifying the edited file")
-        candidate = paths.candidate_path_for(original)
-        ok, problems = self._verify_candidate(reference, built, draft, changes)
-        if not ok:
-            return SaveResult.candidate_failed(problems, _keep_failed(candidate, built))
+        staged_hit = staged is not None and staged.matches(draft)
+        if staged_hit:
+            assert staged is not None
+            built: bytes | SaveResult = staged.built
+            candidate = staged.candidate_path
+            timings["build"] = 0.0
+            timings["verify"] = 0.0
+            timings["write"] = 0.0
+        else:
+            if staged is not None:
+                staged.discard()
+                staged = None
+            t0 = time.perf_counter()
+            built = self._build_candidate(reference, draft, changes)
+            timings["build"] = round((time.perf_counter() - t0) * 1000.0, 1)
+            if isinstance(built, SaveResult):
+                return built
 
-        self._report("Writing the edited file")
-        try:
-            wfo.write_verified(candidate, built)
-        except OSError as exc:
-            _discard(candidate)
-            return SaveResult.error(
-                f"The edited package could not be written: {exc!r}", reason="build"
-            )
+            # Stage J — dual candidate verification.
+            self._report("Verifying the edited file")
+            candidate = paths.candidate_path_for(original)
+            t0 = time.perf_counter()
+            ok, problems = self._verify_candidate(reference, built, draft, changes)
+            timings["verify"] = round((time.perf_counter() - t0) * 1000.0, 1)
+            if not ok:
+                return SaveResult.candidate_failed(problems, _keep_failed(candidate, built))
+
+            self._report("Writing the edited file")
+            t0 = time.perf_counter()
+            try:
+                wfo.write_verified(candidate, built)
+            except OSError as exc:
+                _discard(candidate)
+                return SaveResult.error(
+                    f"The edited package could not be written: {exc!r}", reason="build"
+                )
+            timings["write"] = round((time.perf_counter() - t0) * 1000.0, 1)
 
         if swap is None:
-            return self._commit_stage(draft, original, candidate, built, reference)
+            if staged is not None:
+                staged.prescan_done.wait()
+            result = self._commit_stage(
+                draft,
+                original,
+                candidate,
+                built,
+                reference,
+                vba_unchanged=vba_unchanged,
+                changes=changes,
+                timings=timings,
+            )
+            timings["total"] = round((time.perf_counter() - t_total) * 1000.0, 1)
+            if result.kind == "success":
+                result.details["timings_ms"] = timings
+                if staged_hit:
+                    result.details["staged_hit"] = True
+            return result
+
+        # Overlap antivirus's first-read scan of the newly written candidate
+        # with Office unloading the add-in: on NTFS the rename commit preserves
+        # the file identity, so Defender's scan is already done (or well
+        # underway) by the time Office calls Workbooks.Open.
+        prescan_thread: threading.Thread | None = None
+        if staged is None:
+            prescan_thread = threading.Thread(
+                target=prescan_mod.open_for_read,
+                args=(candidate,),
+                name="vbaae-live-prescan",
+                daemon=True,
+            )
+            prescan_thread.start()
+
         self._report(f"Closing {original.name} in {swap.label}")
+        t0 = time.perf_counter()
         try:
             unloaded = swap.unload()
         except Exception as exc:  # noqa: BLE001 - Office refused; nothing was replaced
+            if staged is not None:
+                staged.prescan_done.wait()
+            elif prescan_thread is not None:
+                prescan_thread.join()
             _discard(candidate)
             return SaveResult.blocked(
                 "live_unload_failed",
                 f"{exc}\n\nNothing was saved; {original.name} is still loaded.",
                 stage="pre_commit",
             )
+        timings["unload"] = round((time.perf_counter() - t0) * 1000.0, 1)
+
+        # Ensure the pre-read handle is closed before the atomic rename.
+        t0 = time.perf_counter()
+        if staged is not None:
+            staged.prescan_done.wait()
+        elif prescan_thread is not None:
+            prescan_thread.join()
+        timings["prescan_wait"] = round((time.perf_counter() - t0) * 1000.0, 1)
+
         reload_error = None
         try:
-            result = self._commit_stage(draft, original, candidate, built, reference, live=True)
+            # Refresh the baseline *after* Office reloads so the add-in is
+            # unloaded for as short a time as possible.
+            result = self._commit_stage(
+                draft,
+                original,
+                candidate,
+                built,
+                reference,
+                live=True,
+                refresh=False,
+                vba_unchanged=vba_unchanged,
+                changes=changes,
+                timings=timings,
+            )
         finally:
             if unloaded:
                 self._report(f"Reloading {original.name} in {swap.label}")
+                t0 = time.perf_counter()
                 try:
                     swap.reload()
                 except Exception as exc:  # noqa: BLE001 - reported with the result
                     reload_error = str(exc) or type(exc).__name__
+                timings["reload"] = round((time.perf_counter() - t0) * 1000.0, 1)
+        if result.kind == "success":
+            t0 = time.perf_counter()
+            self._refresh_baseline(
+                draft, original, built, vba_unchanged=vba_unchanged, changes=changes
+            )
+            timings["refresh"] = round((time.perf_counter() - t0) * 1000.0, 1)
+            result.details["hash_candidate"] = draft.baseline.file_fingerprint.sha256
         if unloaded:
             result.details["live_host"] = swap.label
             result.details["live_reloaded"] = reload_error is None
             if reload_error is not None:
                 result.details["live_reload_error"] = reload_error
+        timings["total"] = round((time.perf_counter() - t_total) * 1000.0, 1)
+        if result.kind == "success":
+            result.details["timings_ms"] = timings
+            if staged_hit:
+                result.details["staged_hit"] = True
         return result
 
     def _commit_stage(
@@ -462,8 +630,13 @@ class SaveService:
         reference: bytes,
         *,
         live: bool = False,
+        refresh: bool = True,
+        vba_unchanged: bool = False,
+        changes: ChangeSet | None = None,
+        timings: dict[str, float] | None = None,
     ) -> SaveResult:
         """Stages L-N for a written candidate: last checks, commit, post-commit proof."""
+        t0 = time.perf_counter()
         # Stage L — narrow the race window.
         race = self._race_narrowing(original, draft, candidate, live=live)
         if race is not None:
@@ -509,11 +682,19 @@ class SaveService:
             reference,
             original_identity,
         )
+        if timings is not None:
+            timings["commit"] = round((time.perf_counter() - t0) * 1000.0, 1)
         if problems:
             return SaveResult.recovery_required(backup, problems)
 
         replaced_hash = draft.baseline.file_fingerprint.sha256
-        self._refresh_baseline(draft, original, built)
+        if refresh:
+            t_ref = time.perf_counter()
+            self._refresh_baseline(
+                draft, original, built, vba_unchanged=vba_unchanged, changes=changes
+            )
+            if timings is not None:
+                timings["refresh"] = round((time.perf_counter() - t_ref) * 1000.0, 1)
         result = SaveResult.success(backup, original)
         result.details["hash_candidate"] = draft.baseline.file_fingerprint.sha256
         if backup is not None:
@@ -547,8 +728,25 @@ class SaveService:
             problems.append(f"The saved files could not be checked: {exc!r}")
         return tuple(problems)
 
-    def _refresh_baseline(self, draft: DocumentDraft, original: Path, written: bytes) -> None:
-        new_snapshot = _keep_module_ids(self._snapshot_of_written(original, written), draft)
+    def _refresh_baseline(
+        self,
+        draft: DocumentDraft,
+        original: Path,
+        written: bytes,
+        *,
+        vba_unchanged: bool = False,
+        changes: ChangeSet | None = None,
+    ) -> None:
+        new_snapshot = _keep_module_ids(
+            self._snapshot_of_written(
+                original,
+                written,
+                unchanged_vba_baseline=draft.baseline if vba_unchanged else None,
+                changes=changes,
+                baseline_snapshot=draft.baseline,
+            ),
+            draft,
+        )
         refreshed = draft_from_snapshot(new_snapshot)
         draft.baseline = new_snapshot
         draft.modules[:] = refreshed.modules

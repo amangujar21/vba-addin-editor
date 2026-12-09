@@ -196,3 +196,102 @@ def test_excel_reload_leaves_the_add_in_marked_saved(monkeypatch, tmp_path: Path
     assert book.calls == [("auto", ol._XL_AUTO_OPEN)]
     assert book.Saved is True
     assert ol._holds_unsaved(book) is False
+
+
+def test_excel_host_swap_suspends_and_restores_calc_and_screen(monkeypatch, tmp_path: Path):
+    import sys
+    import types
+
+    from vba_addin_editor.platform import office_live as ol
+
+    fake = types.ModuleType("pywintypes")
+    fake.com_error = type("com_error", (Exception,), {})  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "pywintypes", fake)
+
+    events: list[tuple[str, object]] = []
+    xl_auto = -4105
+
+    class _Workbooks:
+        Count = 2
+
+        @staticmethod
+        def Open(path, **_kw):
+            events.append(("open", app.Calculation, app.ScreenUpdating))
+            return reloaded_book
+
+    class _App:
+        def __init__(self):
+            self.ScreenUpdating = True
+            self.Calculation = xl_auto
+            self.Workbooks = _Workbooks()
+
+    app = _App()
+
+    class _UnloadBook(_Book):
+        Application = app
+
+        def Close(self, save_changes):
+            events.append(("close", app.Calculation, app.ScreenUpdating))
+
+    reloaded_book = _Book(True)
+    open_books = [_UnloadBook(True), None]
+    monkeypatch.setattr(ol, "_excel_workbook", lambda p: open_books.pop(0))
+
+    swap = ol.HostSwap(tmp_path / "Custom.xlam")
+    assert swap.unload() is True
+    assert app.ScreenUpdating is False
+    assert app.Calculation == ol._XL_CALCULATION_MANUAL
+    swap.reload()
+    assert app.ScreenUpdating is True
+    assert app.Calculation == xl_auto
+    assert events == [
+        ("close", ol._XL_CALCULATION_MANUAL, False),
+        ("open", ol._XL_CALCULATION_MANUAL, False),
+    ]
+
+
+def test_live_save_records_timings_and_refreshes_after_reload(work_xlam: Path):
+    draft = DocumentService().open(work_xlam)
+    before_sha = draft.baseline.file_fingerprint.sha256
+    edit_module1(draft)
+    sha_during_reload: list[str] = []
+
+    class _ObservingSwap(FakeSwap):
+        def reload(self) -> None:
+            sha_during_reload.append(draft.baseline.file_fingerprint.sha256)
+            super().reload()
+
+    swap = _ObservingSwap(work_xlam)
+    result = make_service(process_probe=lambda p: True).save_addin(draft, swap=swap)
+    assert result.kind == "success", result
+    # Baseline refresh happened after Excel reloaded, not while it was unloaded.
+    assert sha_during_reload == [before_sha]
+    assert draft.baseline.file_fingerprint.sha256 != before_sha
+    timings = result.details["timings_ms"]
+    for key in ("build", "verify", "write", "unload", "prescan_wait", "commit", "reload", "refresh", "total"):
+        assert key in timings and timings[key] >= 0.0
+
+
+def test_xml_only_save_skips_vba_reparse(monkeypatch, tmp_path: Path):
+    from conftest import build_xlam_with_ribbon
+
+    from vba_addin_editor.adapters import pyopenvba_adapter as pa
+
+    xlam = tmp_path / "RibbonFast.xlam"
+    build_xlam_with_ribbon(xlam)
+    draft = DocumentService().open(xlam)
+    ribbon = next(p for p in draft.xml_parts if "customui" in p.path.lower())
+    assert ribbon.text is not None
+    ribbon.text = ribbon.text + "\n<!-- fast-ribbon-test -->"
+
+    # Neither verify_candidate nor _refresh_baseline should reopen vbaProject.bin.
+    monkeypatch.setattr(
+        pa,
+        "_open_host",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("VBA project should not be reparsed")),
+    )
+    service = make_service()
+    result = service.save_addin(draft)
+    assert result.kind == "success", result
+    updated = next(p for p in draft.xml_parts if "customui" in p.path.lower()).text
+    assert updated is not None and "fast-ribbon-test" in updated
