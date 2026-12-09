@@ -134,6 +134,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.file:
         import tkinter as tk
 
+        from vba_addin_editor.ui import theme
+
+        theme.enable_dpi_awareness()
         root = tk.Tk()
         root.withdraw()
         window = None

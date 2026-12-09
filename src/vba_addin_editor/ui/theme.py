@@ -12,7 +12,7 @@ import sys
 import tkinter as tk
 from dataclasses import dataclass
 from tkinter import ttk
-from typing import Any
+from typing import Any, overload
 
 
 @dataclass(frozen=True)
@@ -32,6 +32,7 @@ class Palette:
     accent: str
     accent_hover: str
     accent_bg: str  # tinted fill behind accent text (toggles, chips)
+    accent_text: str  # the accent as text or an icon on the palette's grounds
     on_accent: str
     select: str
     select_text: str
@@ -63,87 +64,92 @@ class Palette:
         return self.bg3, self.muted
 
 
-# One night palette: flat fills only, taken from the redesign mockup.
+# Two palettes of one system: neutral greys (no tint), one blue accent, flat fills.
+# The light one is "sheet and biro" (white ground, black ink, a link-blue accent);
+# the dark one is its graphite counterpart. ``accent`` fills (primary button, marks);
+# ``accent_text`` is the accent as text or an icon on the palette's own grounds.
 DARK = Palette(
     name="dark",
-    bg0="#0b0c0f",
-    bg1="#101115",
-    bg2="#131418",
-    bg3="#1a1c21",
-    bg4="#22252b",
-    border="#1c1e24",
-    border_strong="#272a31",
-    text="#e3e4e8",
-    muted="#8c909a",
-    faint="#555963",
-    gutter="#3b3f48",
-    accent="#8b9dff",
-    accent_hover="#a3b2ff",
-    accent_bg="#1b2040",
-    on_accent="#0b0c0f",
-    select="#2a3358",
+    bg0="#141518",
+    bg1="#18191c",
+    bg2="#1c1d20",
+    bg3="#25262a",
+    bg4="#2f3035",
+    border="#26272b",
+    border_strong="#38393e",
+    text="#e8e8e6",
+    muted="#a6a7ac",
+    faint="#84858b",
+    gutter="#4d4e54",
+    accent="#3b6fe0",
+    accent_hover="#4a7cf0",
+    accent_bg="#1b2742",
+    accent_text="#6ea8ff",
+    on_accent="#ffffff",
+    select="#2a4a80",
     select_text="#ffffff",
-    tree_select="#1d2233",
-    current_line="#171920",
-    find_match="#3a3218",
-    warn="#e3b35c",
-    warn_bg="#2f2716",
-    ok="#6fcf97",
-    info="#7aa8ff",
-    danger="#f07178",
-    banner_bg="#17140d",
-    banner_text="#ecd9a8",
-    banner_sub="#9a8c68",
-    diff_add_bg="#12201a",
-    diff_del_bg="#24161a",
-    keyword="#8b9dff",
-    string="#a8d58a",
-    comment="#5c616c",
-    number="#e8b46a",
-    xml_tag="#8b9dff",
-    xml_attr="#76cfc4",
-    file_tags=((".xlam", "#14261b", "#6fcf97"), (".ppam", "#2a1a17", "#f0a078"), (".pptm", "#251b2c", "#c9a0f0")),
+    tree_select="#232a38",
+    current_line="#202124",
+    find_match="#4a3d18",
+    warn="#e5b454",
+    warn_bg="#2e2614",
+    ok="#5fc98a",
+    info="#6ea8ff",
+    danger="#f2737a",
+    banner_bg="#221d10",
+    banner_text="#efdcae",
+    banner_sub="#a8986f",
+    diff_add_bg="#13251b",
+    diff_del_bg="#2a171b",
+    keyword="#6ea8ff",
+    string="#a5d48c",
+    comment="#6f747e",
+    number="#e5b567",
+    xml_tag="#6ea8ff",
+    xml_attr="#7ccfc4",
+    file_tags=((".xlam", "#15291c", "#5fc98a"), (".ppam", "#2e1c14", "#f2a072"), (".pptm", "#2e1818", "#f08a8a")),
 )
 
 LIGHT = Palette(
     name="light",
-    bg0="#eceef1",
-    bg1="#f6f7f9",
+    bg0="#f4f4f4",
+    bg1="#fafafa",
     bg2="#ffffff",
-    bg3="#e9ecf0",
-    bg4="#dde1e7",
-    border="#e1e4e9",
-    border_strong="#cfd4db",
-    text="#1f2328",
-    muted="#5f6673",
-    faint="#9aa1ac",
-    gutter="#b4bac3",
-    accent="#4459d6",
-    accent_hover="#5a6ee6",
-    accent_bg="#e3e8ff",
+    bg3="#ededed",
+    bg4="#e2e2e2",
+    border="#e6e6e6",
+    border_strong="#cfcfcf",
+    text="#111111",
+    muted="#4f4f4f",
+    faint="#767676",
+    gutter="#b0b0b0",
+    accent="#1a4be0",
+    accent_hover="#2f5ef0",
+    accent_bg="#e6ecfd",
+    accent_text="#1a4be0",
     on_accent="#ffffff",
-    select="#cfd8fb",
-    select_text="#1f2328",
-    tree_select="#dfe5fb",
-    current_line="#f4f6fa",
+    select="#cddafc",
+    select_text="#111111",
+    tree_select="#e3e9fb",
+    current_line="#f6f7f9",
     find_match="#ffe7a3",
-    warn="#a86a00",
-    warn_bg="#fbefd6",
-    ok="#2f8f52",
-    info="#2f6fe0",
+    warn="#9a6200",
+    warn_bg="#fbf0d9",
+    ok="#1f7a3e",
+    info="#1a4be0",
     danger="#c62f3a",
-    banner_bg="#fff4d6",
-    banner_text="#5c4300",
-    banner_sub="#8a7440",
-    diff_add_bg="#e6f6ea",
-    diff_del_bg="#fbe9ea",
-    keyword="#3346c2",
-    string="#3c7d22",
-    comment="#7a828e",
+    banner_bg="#fdf3d8",
+    banner_text="#4d3900",
+    banner_sub="#7d6a3c",
+    diff_add_bg="#e5f5e9",
+    diff_del_bg="#fbe8ea",
+    keyword="#1a4be0",
+    string="#2f7a2a",
+    comment="#767676",
     number="#a35d00",
-    xml_tag="#3346c2",
-    xml_attr="#1d7f74",
-    file_tags=((".xlam", "#dff3e5", "#1f7a41"), (".ppam", "#fbe6dd", "#b14a1c"), (".pptm", "#efe3f8", "#7a3fa8")),
+    xml_tag="#1a4be0",
+    xml_attr="#16756b",
+    file_tags=((".xlam", "#def2e4", "#1d6f3c"), (".ppam", "#fbe5d9", "#a8441a"), (".pptm", "#fbe1e1", "#a83232")),
 )
 
 PALETTES = {"dark": DARK, "light": LIGHT}
@@ -169,6 +175,7 @@ LOGO_BIG_FONT = "VbaaeLogoBig"
 TAG_FONT = "VbaaeTag"
 
 _active: Palette = DARK
+_scale = 1.0  # screen pixels per pixel at 96 DPI (1.25 at 125 %)
 
 
 def palette() -> Palette:
@@ -176,10 +183,86 @@ def palette() -> Palette:
     return _active
 
 
+# -- screen scale ---------------------------------------------------------------
+#
+# The process is DPI aware (enable_dpi_awareness), so Windows no longer
+# stretches the window: Tk draws it at the screen's real resolution. Fonts are
+# given in points and grow with the screen by themselves; every size given in
+# pixels (padding, gaps, row heights, canvas drawings, window sizes) is written
+# for 96 DPI and goes through px().
+
+
+def scale() -> float:
+    """Screen pixels per 96-DPI pixel, known once apply_theme has run."""
+    return _scale
+
+
+def _px(value: float) -> int:
+    if not value:
+        return 0
+    scaled = int(abs(value) * _scale + 0.5) or 1  # a hairline stays visible
+    return scaled if value > 0 else -scaled
+
+
+@overload
+def px(a: float, /) -> int: ...
+@overload
+def px(a: float, b: float, /) -> tuple[int, int]: ...
+@overload
+def px(a: float, b: float, c: float, /) -> tuple[int, int, int]: ...
+@overload
+def px(a: float, b: float, c: float, d: float, /) -> tuple[int, int, int, int]: ...
+def px(*values: float) -> int | tuple[int, ...]:
+    """Pixels at 96 DPI as pixels on this screen: one size, or a padding tuple."""
+    if len(values) == 1:
+        return _px(values[0])
+    return tuple(_px(value) for value in values)
+
+
+def window_size(width: float, height: float, fit: tk.Misc | None = None) -> tuple[int, int]:
+    """A window size designed at 96 DPI, in this screen's pixels.
+
+    With ``fit``, it is kept inside that window's screen, leaving room for the
+    title bar and the taskbar (a small screen at 150 % is under 800 px high).
+    """
+    w, h = _px(width), _px(height)
+    if fit is not None:
+        w = min(w, fit.winfo_screenwidth() - _px(40))
+        h = min(h, fit.winfo_screenheight() - _px(100))
+    return w, h
+
+
+def size(width: float, height: float, fit: tk.Misc | None = None) -> str:
+    """``window_size`` as a ``geometry()`` string."""
+    w, h = window_size(width, height, fit)
+    return f"{w}x{h}"
+
+
+def _measure_scale(root: tk.Misc) -> float:
+    try:
+        dpi = float(root.winfo_fpixels("1i"))
+    except (tk.TclError, ValueError):
+        return 1.0
+    # Tk's own inch is a hair off the screen's (120.1 at 120 DPI): keep 1.25.
+    return max(1.0, round(dpi / 96 * 20) / 20)
+
+
+def measure_screen(root: tk.Misc) -> float:
+    """Read the screen's scale for px() (apply_theme does it too); returns it.
+
+    For sizing a window before it is themed: a withdrawn window forgets a
+    ``geometry()`` given after Tk has run its idle tasks, which styling does.
+    """
+    global _scale
+    _scale = _measure_scale(root)
+    return _scale
+
+
 def apply_theme(root: tk.Misc, name: str = "dark", code_size: int = CODE_SIZE) -> Palette:
     """Theme ``root`` and everything created under it afterwards."""
     global _active
     c = _active = PALETTES.get(name, DARK)
+    measure_screen(root)
     _configure_fonts(root, code_size)
     _configure_option_database(root, c)
     _configure_styles(root, c)
@@ -347,7 +430,7 @@ def _configure_styles(root: tk.Misc, c: Palette) -> None:
     s.configure("Status.TLabel", background=c.bg0, foreground=c.faint, font=SMALL_FONT)
     s.configure("StatusOk.TLabel", background=c.bg0, foreground=c.ok, font=ICON_SMALL_FONT)
     s.configure("StatusIcon.TLabel", background=c.bg0, foreground=c.faint, font=ICON_SMALL_FONT)
-    s.configure("Logo.TLabel", background=c.accent, foreground=c.on_accent, font=LOGO_FONT, padding=(6, 1))
+    s.configure("Logo.TLabel", background=c.accent, foreground=c.on_accent, font=LOGO_FONT, padding=px(6, 1))
     s.configure("Banner.TFrame", background=c.banner_bg)
     s.configure("Banner.TLabel", background=c.banner_bg, foreground=c.banner_text)
     s.configure("BannerBold.TLabel", background=c.banner_bg, foreground=c.banner_text, font=BOLD_FONT)
@@ -356,8 +439,11 @@ def _configure_styles(root: tk.Misc, c: Palette) -> None:
     s.configure("Faint.TLabel", foreground=c.faint, font=SMALL_FONT)
     s.configure("Caption.TLabel", foreground=c.faint, font=CAPTION_FONT)
     s.configure("Hero.TLabel", foreground=c.text, font=HERO_FONT)
-    s.configure("Link.TLabel", foreground=c.accent)
+    s.configure("Link.TLabel", foreground=c.accent_text)
     s.configure("Heading.TLabel", font=BOLD_FONT)
+    # Dialog forms: the caption left of each field, and a macro or id shown as code.
+    s.configure("Form.TLabel", foreground=c.muted)
+    s.configure("Code.TLabel", foreground=c.text, font=LOGO_FONT)
     s.configure("Ok.TLabel", foreground=c.ok)
     s.configure("Warn.TLabel", foreground=c.warn)
     s.configure("PanelIcon.TLabel", foreground=c.faint, font=ICON_SMALL_FONT)
@@ -375,7 +461,7 @@ def _configure_styles(root: tk.Misc, c: Palette) -> None:
     s.configure("ToastSub.TLabel", background=c.bg3, foreground=c.faint, font=SMALL_FONT)
     s.configure("ToastIcon.TLabel", background=c.bg3, foreground=c.ok, font=ICON_FONT)
     s.configure("Raised.TLabel", background=c.bg3, foreground=c.text)
-    s.configure("LogoBig.TLabel", background=c.accent, foreground=c.on_accent, font=LOGO_BIG_FONT, padding=(12, 4))
+    s.configure("LogoBig.TLabel", background=c.accent, foreground=c.on_accent, font=LOGO_BIG_FONT, padding=px(12, 4))
     # Labels that sit on the editor surface (welcome screen, form view).
     s.configure("EditorHero.TLabel", background=c.bg2, foreground=c.text, font=HERO_FONT)
     s.configure("EditorMuted.TLabel", background=c.bg2, foreground=c.muted)
@@ -385,7 +471,7 @@ def _configure_styles(root: tk.Misc, c: Palette) -> None:
         s.configure(f"Badge{badge}.TLabel", foreground=color, font=TAG_FONT)
     # The ribbon designer's form, on the editor surface.
     s.configure("Field.TLabel", background=c.bg2, foreground=c.muted, font=SMALL_FONT)
-    s.configure("EditorLink.TLabel", background=c.bg2, foreground=c.accent, font=SMALL_FONT)
+    s.configure("EditorLink.TLabel", background=c.bg2, foreground=c.accent_text, font=SMALL_FONT)
     s.configure("EditorOkIcon.TLabel", background=c.bg2, foreground=c.ok, font=ICON_SMALL_FONT)
     s.configure("EditorWarnIcon.TLabel", background=c.bg2, foreground=c.warn, font=ICON_SMALL_FONT)
     # One-line notes at the foot of a sidebar.
@@ -393,45 +479,53 @@ def _configure_styles(root: tk.Misc, c: Palette) -> None:
     s.configure("WarnLink.TLabel", foreground=c.warn, font=SMALL_FONT)
     s.configure("Link.TLabel", font=SMALL_FONT)
 
-    # Buttons: flat blocks; Accent is the one primary action, Ghost is outlined.
-    s.configure("TButton", background=c.bg3, padding=(12, 4), focusthickness=0, **_flat(c.bg3))
-    s.map(
-        "TButton",
-        foreground=[("disabled", c.faint)],
-        **_flat_map(("disabled", c.bg1), ("pressed", c.bg4), ("active", c.bg4)),
-    )
-    s.configure("Toolbar.TButton", width=0, padding=(14, 4))
+    # Buttons, one system. Accent: the one primary action. Every other framed button
+    # (TButton, Ghost, Panel, EditorGhost) is the same tonal block with a hairline
+    # frame, whatever surface it sits on. Text and icon buttons (below) have no frame.
+    # A keyboard focus ring shows inside the framed buttons; the pointer never draws it.
+    secondary = {
+        "background": c.bg3,
+        "foreground": c.text,
+        "padding": (14, 5),
+        "focusthickness": 1,
+        "focuscolor": c.accent_text,
+        "lightcolor": c.bg3,
+        "darkcolor": c.bg3,
+        "bordercolor": c.border_strong,
+    }
+    secondary_map: dict = {
+        "foreground": [("disabled", c.faint)],
+        "background": [("disabled", c.bg3), ("pressed", c.border_strong), ("active", c.bg4)],
+        "lightcolor": [("disabled", c.bg3), ("pressed", c.border_strong), ("active", c.bg4)],
+        "darkcolor": [("disabled", c.bg3), ("pressed", c.border_strong), ("active", c.bg4)],
+        "bordercolor": [("disabled", c.border)],
+    }
+    for style in ("TButton", "Ghost.TButton", "Panel.TButton", "EditorGhost.TButton"):
+        s.configure(style, **secondary)
+        s.map(style, **secondary_map)
+    for style in ("Ghost.TButton", "Panel.TButton", "EditorGhost.TButton"):
+        s.configure(style, width=0)
+    s.configure("Toolbar.TButton", width=0, padding=px(14, 5))
     s.configure(
-        "Accent.TButton", background=c.accent, foreground=c.on_accent, font=BOLD_FONT, **_flat(c.accent)
+        "Accent.TButton", background=c.accent, foreground=c.on_accent, font=BOLD_FONT, padding=px(14, 5),
+        focusthickness=1, focuscolor=c.on_accent, **_flat(c.accent),
     )
     s.map(
         "Accent.TButton",
         foreground=[("disabled", c.faint)],
         **_flat_map(("disabled", c.bg3), ("pressed", c.accent), ("active", c.accent_hover)),
     )
-    for style, bg, fg, outline, hover in (
-        ("Ghost.TButton", c.bg0, c.muted, c.border_strong, c.bg4),
-        ("Panel.TButton", c.bg1, c.muted, c.border_strong, c.bg4),
-        ("Banner.TButton", c.banner_bg, c.banner_text, c.banner_sub, c.banner_bg),
-    ):
-        s.configure(
-            style,
-            background=bg,
-            foreground=fg,
-            padding=(10, 3),
-            width=0,
-            focusthickness=0,
-            lightcolor=bg,
-            darkcolor=bg,
-            bordercolor=outline,
-        )
-        s.map(
-            style,
-            foreground=[("disabled", c.faint), ("active", c.text if bg != c.banner_bg else fg)],
-            background=[("pressed", hover), ("active", hover)],
-            lightcolor=[("pressed", hover), ("active", hover)],
-            darkcolor=[("pressed", hover), ("active", hover)],
-        )
+    s.configure(
+        "Banner.TButton", background=c.banner_bg, foreground=c.banner_text, padding=px(12, 4), width=0,
+        focusthickness=0, lightcolor=c.banner_bg, darkcolor=c.banner_bg, bordercolor=c.banner_sub,
+    )
+    s.map(
+        "Banner.TButton",
+        foreground=[("disabled", c.faint)],
+        background=[("pressed", c.warn_bg), ("active", c.warn_bg)],
+        lightcolor=[("pressed", c.warn_bg), ("active", c.warn_bg)],
+        darkcolor=[("pressed", c.warn_bg), ("active", c.warn_bg)],
+    )
     # Borderless text and icon buttons.
     for style, bg, font in (
         ("Flat.TButton", c.bg0, None),
@@ -445,7 +539,7 @@ def _configure_styles(root: tk.Misc, c: Palette) -> None:
             style,
             background=bg,
             foreground=c.muted if font is None else c.faint,
-            padding=(9, 4) if font is None else (5, 3),
+            padding=px(9, 4) if font is None else px(5, 3),
             width=0,
             focusthickness=0,
             **_flat(bg),
@@ -456,37 +550,26 @@ def _configure_styles(root: tk.Misc, c: Palette) -> None:
             foreground=[("disabled", c.faint), ("active", c.text)],
             **_flat_map(("pressed", c.bg4), ("active", c.bg4)),
         )
-    s.configure("Changes.TButton", background=c.bg0, foreground=c.warn, padding=(10, 4), width=0, **_flat(c.bg0))
+    s.configure("Changes.TButton", background=c.bg0, foreground=c.warn, padding=px(10, 4), width=0, **_flat(c.bg0))
     s.map(
         "Changes.TButton",
         foreground=[("disabled", c.faint), ("active", c.warn)],
         **_flat_map(("pressed", c.bg4), ("active", c.bg4)),
     )
     s.configure(
-        "EditorText.TButton", background=c.bg2, foreground=c.muted, font=SMALL_FONT, padding=(8, 2), width=0,
-        **_flat(c.bg2),
+        "EditorText.TButton", background=c.bg2, foreground=c.muted, font=SMALL_FONT, padding=px(8, 3), width=0,
+        focusthickness=0, **_flat(c.bg2),
     )
     s.map(
         "EditorText.TButton",
         foreground=[("disabled", c.faint), ("active", c.text)],
         **_flat_map(("pressed", c.bg4), ("active", c.bg4)),
     )
-    s.configure(
-        "EditorGhost.TButton", background=c.bg2, foreground=c.muted, padding=(14, 5), width=0, focusthickness=0,
-        lightcolor=c.bg2, darkcolor=c.bg2, bordercolor=c.border_strong,
-    )
-    s.map(
-        "EditorGhost.TButton",
-        foreground=[("active", c.text)],
-        background=[("active", c.bg4)],
-        lightcolor=[("active", c.bg4)],
-        darkcolor=[("active", c.bg4)],
-    )
     # A two-way switch (Large | Normal): the chosen half is filled.
-    for style, bg, fg in (("Seg.TButton", c.bg2, c.muted), ("SegOn.TButton", c.accent_bg, c.accent)):
+    for style, bg, fg in (("Seg.TButton", c.bg2, c.muted), ("SegOn.TButton", c.accent_bg, c.accent_text)):
         s.configure(
-            style, background=bg, foreground=fg, font=SMALL_FONT, padding=(12, 3), width=0, focusthickness=0,
-            lightcolor=bg, darkcolor=bg, bordercolor=c.accent if style == "SegOn.TButton" else c.border_strong,
+            style, background=bg, foreground=fg, font=SMALL_FONT, padding=px(12, 3), width=0, focusthickness=0,
+            lightcolor=bg, darkcolor=bg, bordercolor=c.accent_text if style == "SegOn.TButton" else c.border_strong,
         )
         hover = bg if style == "SegOn.TButton" else c.bg4
         s.map(
@@ -497,7 +580,7 @@ def _configure_styles(root: tk.Misc, c: Palette) -> None:
             darkcolor=[("pressed", hover), ("active", hover)],
         )
     s.configure(
-        "CommandIcon.TButton", background=c.bg3, foreground=c.faint, font=ICON_SMALL_FONT, padding=(8, 5),
+        "CommandIcon.TButton", background=c.bg3, foreground=c.faint, font=ICON_SMALL_FONT, padding=px(8, 5),
         focusthickness=0, lightcolor=c.bg3, darkcolor=c.bg3, bordercolor=c.border_strong,
     )
     s.map("CommandIcon.TButton", foreground=[("active", c.text)], background=[("active", c.bg4)])
@@ -506,7 +589,7 @@ def _configure_styles(root: tk.Misc, c: Palette) -> None:
         "Command.TButton",
         background=c.bg3,
         foreground=c.faint,
-        padding=(10, 4),
+        padding=px(10, 4),
         anchor="w",
         focusthickness=0,
         lightcolor=c.bg3,
@@ -530,16 +613,18 @@ def _configure_styles(root: tk.Misc, c: Palette) -> None:
         ("Header.TMenubutton", c.bg0, c.muted),
         ("Crumb.TMenubutton", c.bg2, c.text),
         ("Side.TMenubutton", c.bg1, c.muted),
+        ("Tool.TMenubutton", c.bg2, c.muted),  # a drop-down among EditorText buttons
     ):
         s.layout(style, menubutton_layout)
-        s.configure(style, background=bg, foreground=fg, padding=(8, 3), width=0, **_flat(bg))
+        s.configure(style, background=bg, foreground=fg, padding=px(8, 3), width=0, **_flat(bg))
         s.map(
             style,
             foreground=[("disabled", c.faint), ("active", c.text), ("pressed", c.text)],
             **_flat_map(("pressed", c.bg4), ("active", c.bg4)),
         )
-    s.configure("Crumb.TMenubutton", font=SMALL_FONT, padding=(6, 1))
-    s.configure("Side.TMenubutton", font=SMALL_FONT, padding=(6, 1))
+    s.configure("Crumb.TMenubutton", font=SMALL_FONT, padding=px(6, 1))
+    s.configure("Side.TMenubutton", font=SMALL_FONT, padding=px(6, 1))
+    s.configure("Tool.TMenubutton", font=SMALL_FONT, padding=px(8, 3))
 
     # The activity rail replaces tab strips: notebooks keep their pages, not their tabs.
     s.layout("Hidden.TNotebook.Tab", [])
@@ -551,9 +636,9 @@ def _configure_styles(root: tk.Misc, c: Palette) -> None:
             ("Notebook.padding", {"side": "top", "sticky": "nswe", "children": [
                 ("Notebook.label", {"side": "top", "sticky": ""})]})]})],
     )
-    s.configure("TNotebook", background=c.bg0, borderwidth=0, tabmargins=(8, 2, 0, 0), **_flat(c.bg0))
+    s.configure("TNotebook", background=c.bg0, borderwidth=0, tabmargins=px(8, 2, 0, 0), **_flat(c.bg0))
     s.configure(
-        "TNotebook.Tab", background=c.bg0, foreground=c.muted, padding=(16, 6), borderwidth=0, **_flat(c.bg0)
+        "TNotebook.Tab", background=c.bg0, foreground=c.muted, padding=px(16, 6), borderwidth=0, **_flat(c.bg0)
     )
     s.map(
         "TNotebook.Tab",
@@ -570,11 +655,11 @@ def _configure_styles(root: tk.Misc, c: Palette) -> None:
         fieldbackground=c.bg1,
         foreground=c.text,
         borderwidth=0,
-        rowheight=linespace + 11,
+        rowheight=linespace + px(11),
         indent=12,
     )
     s.map("Treeview", background=[("selected", c.tree_select)], foreground=[("selected", c.select_text)])
-    s.configure("Treeview.Heading", background=c.bg0, foreground=c.muted, padding=(6, 4), **_flat(c.bg0))
+    s.configure("Treeview.Heading", background=c.bg0, foreground=c.muted, padding=px(6, 4), **_flat(c.bg0))
     s.map("Treeview.Heading", background=[("active", c.bg3)])
 
     # Thin scrollbars: just a thumb in a trough, no arrows.
@@ -586,7 +671,7 @@ def _configure_styles(root: tk.Misc, c: Palette) -> None:
             troughcolor=c.bg2,
             background=c.bg4,
             borderwidth=0,
-            arrowsize=10,
+            arrowsize=px(10),
             gripcount=0,
             lightcolor=c.bg4,
             darkcolor=c.bg4,
@@ -595,7 +680,7 @@ def _configure_styles(root: tk.Misc, c: Palette) -> None:
         s.map(f"{orient}.TScrollbar", background=[("active", c.faint)])
 
     s.configure("TPanedwindow", background=c.bg0)
-    s.configure("Sash", sashthickness=3, gripcount=0, background=c.bg0, **_flat(c.bg0))
+    s.configure("Sash", sashthickness=px(3), gripcount=0, background=c.bg0, **_flat(c.bg0))
 
     entry = {
         "fieldbackground": c.bg3,
@@ -609,8 +694,8 @@ def _configure_styles(root: tk.Misc, c: Palette) -> None:
     s.map("TEntry", bordercolor=[("focus", c.accent)], lightcolor=[("focus", c.bg3)])
     s.configure("Editor.Treeview", background=c.bg2, fieldbackground=c.bg2)
     s.configure("Editor.Treeview.Heading", background=c.bg2, foreground=c.faint, font=SMALL_FONT, **_flat(c.bg2))
-    s.configure("Palette.Treeview", background=c.bg3, fieldbackground=c.bg3, rowheight=linespace + 14)
-    s.configure("Palette.TEntry", fieldbackground=c.bg3, padding=(10, 8), **_flat(c.bg3))
+    s.configure("Palette.Treeview", background=c.bg3, fieldbackground=c.bg3, rowheight=linespace + px(14))
+    s.configure("Palette.TEntry", fieldbackground=c.bg3, padding=px(10, 8), **_flat(c.bg3))
     s.map("Palette.TEntry", bordercolor=[("focus", c.bg3)], lightcolor=[("focus", c.bg3)])
     s.configure("TCombobox", background=c.bg3, arrowcolor=c.muted, **entry)
     s.map(
@@ -622,6 +707,7 @@ def _configure_styles(root: tk.Misc, c: Palette) -> None:
     )
     s.configure("TSpinbox", background=c.bg3, arrowcolor=c.muted, **entry)
 
+    # Check boxes: a framed box that fills with the accent when ticked.
     for style, bg in (("TCheckbutton", c.bg1), ("Chrome.TCheckbutton", c.bg0), ("Editor.TCheckbutton", c.bg2)):
         s.configure(
             style,
@@ -630,6 +716,10 @@ def _configure_styles(root: tk.Misc, c: Palette) -> None:
             indicatorbackground=c.bg3,
             indicatorforeground=c.on_accent,
             indicatorrelief="flat",
+            indicatorsize=px(13),
+            indicatormargin=px(0, 0, 8, 0),
+            upperbordercolor=c.faint,
+            lowerbordercolor=c.faint,
             focusthickness=0,
             **_flat(bg),
         )
@@ -638,6 +728,8 @@ def _configure_styles(root: tk.Misc, c: Palette) -> None:
             background=[("active", bg)],
             foreground=[("disabled", c.faint), ("active", c.text)],
             indicatorbackground=[("selected", c.accent), ("active", c.bg4)],
+            upperbordercolor=[("selected", c.accent), ("active", c.muted)],
+            lowerbordercolor=[("selected", c.accent), ("active", c.muted)],
         )
     s.configure("TRadiobutton", indicatorbackground=c.bg3, indicatorforeground=c.on_accent, focusthickness=0)
     s.map("TRadiobutton", background=[("active", c.bg1)], indicatorbackground=[("selected", c.accent)])
@@ -659,6 +751,31 @@ def autohide(scrollbar: ttk.Scrollbar, **pack_options):
             scrollbar.pack_forget()
 
     return update
+
+
+# -- Windows DPI ----------------------------------------------------------------
+
+_PROCESS_SYSTEM_DPI_AWARE = 1
+
+
+def enable_dpi_awareness() -> None:
+    """Tell Windows this process draws at the screen's real DPI; call before ``tk.Tk()``.
+
+    Otherwise Windows draws the window at 96 DPI and stretches the bitmap
+    (blurry text at 125 % and up). System-aware, not per-monitor: Tk 8.6 does
+    not re-lay a window out when it moves to a screen of another DPI, so there
+    Windows still stretches it, as before. A no-op off Windows, and when the
+    awareness was already set (a manifest, an embedding host).
+    """
+    if sys.platform != "win32":
+        return
+    try:
+        ctypes.OleDLL("shcore").SetProcessDpiAwareness(_PROCESS_SYSTEM_DPI_AWARE)
+    except (AttributeError, OSError):
+        try:  # Windows 7 and 8.0
+            ctypes.windll.user32.SetProcessDPIAware()  # type: ignore[attr-defined]
+        except (AttributeError, OSError):
+            pass
 
 
 # -- Windows title bar ----------------------------------------------------------

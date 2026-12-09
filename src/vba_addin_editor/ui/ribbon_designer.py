@@ -27,6 +27,7 @@ from vba_addin_editor.ui.highlight import TAGS, Highlighter
 from vba_addin_editor.ui.menu_dropdown import MenuDropdown, menu_of
 from vba_addin_editor.ui.ribbon_dialogs import ask_image_file
 from vba_addin_editor.ui.ribbon_preview import RibbonPreview, element_label
+from vba_addin_editor.ui.theme import px
 from vba_addin_editor.ui.widgets import Sidebar, icon
 from vba_addin_editor.version import APP_NAME
 
@@ -151,8 +152,8 @@ class _Field:
 
     def show(self, value: str) -> None:
         if not self.shown:
-            self.caption.grid(row=self.row, column=0, sticky="w", padx=(0, 14), pady=3)
-            self.box.grid(row=self.row, column=1, sticky="w", pady=3)
+            self.caption.grid(row=self.row, column=0, sticky="w", padx=px(0, 14), pady=px(3))
+            self.box.grid(row=self.row, column=1, sticky="w", pady=px(3))
             self.shown = True
         self.load(value)
 
@@ -203,11 +204,11 @@ class _MacroField(_Field):
     def __init__(self, inspector: _Inspector, parent, row: int, caption: str, attr: str) -> None:
         super().__init__(inspector, parent, row, caption, attr, choices=inspector.designer.macro_names)
         self.status = ttk.Label(self.box, text="", style="EditorOkIcon.TLabel")
-        self.status.pack(side="left", padx=(8, 0))
+        self.status.pack(side="left", padx=px(8, 0))
         self.link = ttk.Label(self.box, text="", style="EditorLink.TLabel", cursor="hand2")
-        self.link.pack(side="left", padx=(6, 0))
+        self.link.pack(side="left", padx=px(6, 0))
         self.link.bind("<Button-1>", lambda _e: self._follow())
-        self.hint = ttk.Label(parent, text="", style="CrumbWarn.TLabel", wraplength=520, justify="left")
+        self.hint = ttk.Label(parent, text="", style="CrumbWarn.TLabel", wraplength=px(520), justify="left")
         self._missing = False
 
     def show(self, value: str) -> None:
@@ -226,7 +227,7 @@ class _MacroField(_Field):
             self.status.config(text=icon("alert"), style="EditorWarnIcon.TLabel")
             self.link.config(text="Create Sub" if self._missing else "Open")
             self.hint.config(text=resolution.message or "")
-            self.hint.grid(row=self.row + 1, column=1, sticky="w", pady=(0, 4))
+            self.hint.grid(row=self.row + 1, column=1, sticky="w", pady=px(0, 4))
 
     def hide(self) -> None:
         super().hide()
@@ -246,17 +247,17 @@ class _Inspector(ttk.Frame):
     """The form for the selected control. Fields are made once and shown as needed."""
 
     def __init__(self, master, designer: RibbonDesigner) -> None:
-        super().__init__(master, style="Editor.TFrame", padding=(18, 12, 18, 12))
+        super().__init__(master, style="Editor.TFrame", padding=px(18, 12, 18, 12))
         # Fixed caption column, so the fields don't shift sideways between control kinds.
-        self.columnconfigure(0, minsize=CAPTION_WIDTH)
+        self.columnconfigure(0, minsize=px(CAPTION_WIDTH))
         self.designer = designer
         self.element: rs.RibbonElement | None = None
         self.text = ""
         self._committing = False
         self._photo: tk.PhotoImage | None = None
         self.heading = ttk.Label(self, text="", style="EditorCaption.TLabel")
-        self.heading.grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
-        self.hint = ttk.Label(self, text="", style="EditorMuted.TLabel", justify="left", wraplength=560)
+        self.heading.grid(row=0, column=0, columnspan=2, sticky="w", pady=px(0, 6))
+        self.hint = ttk.Label(self, text="", style="EditorMuted.TLabel", justify="left", wraplength=px(560))
         self.label = _Field(self, self, 2, "Label", "label")
         self.macro = _MacroField(self, self, 4, "Macro", "onAction")
         self.image = _Field(self, self, 6, "Icon", "imageMso", choices=designer.image_names)
@@ -267,7 +268,7 @@ class _Inspector(ttk.Frame):
         self.ident = _Field(self, self, 14, "Id", "id")
         self.extra = ttk.Frame(self, style="Editor.TFrame")
         self._extra_fields: list[_MacroField] = []
-        self.also = ttk.Label(self, text="", style="EditorFaint.TLabel", wraplength=560, justify="left")
+        self.also = ttk.Label(self, text="", style="EditorFaint.TLabel", wraplength=px(560), justify="left")
         self.multi = ttk.Frame(self, style="Editor.TFrame")
         ttk.Button(
             self.multi, text="Group into menu…", style="EditorGhost.TButton",
@@ -275,7 +276,7 @@ class _Inspector(ttk.Frame):
         ).pack(side="left")
         ttk.Button(
             self.multi, text="Delete", style="EditorGhost.TButton", command=designer.delete_selected, takefocus=False
-        ).pack(side="left", padx=(8, 0))
+        ).pack(side="left", padx=px(8, 0))
         self._fields = (self.label, self.macro, self.image, self.screentip, self.supertip, self.ident)
 
     def _build_icon_buttons(self) -> None:
@@ -283,9 +284,9 @@ class _Inspector(ttk.Frame):
         designer = self.designer
         ttk.Button(
             box, text="Paste", style="EditorText.TButton", command=designer.set_icon_from_clipboard, takefocus=False
-        ).pack(side="left", padx=(8, 0))
+        ).pack(side="left", padx=px(8, 0))
         ttk.Button(
-            box, text="File…", style="EditorText.TButton", command=designer.set_icon_from_file, takefocus=False
+            box, text="From file…", style="EditorText.TButton", command=designer.set_icon_from_file, takefocus=False
         ).pack(side="left")
         self.thumb = ttk.Label(box, style="EditorFaint.TLabel", compound="left")
         self.remove_picture = ttk.Button(
@@ -331,7 +332,7 @@ class _Inspector(ttk.Frame):
             )
             self.hint.grid(row=1, column=0, columnspan=2, sticky="w")
             if count > 1:
-                self.multi.grid(row=2, column=0, columnspan=2, sticky="w", pady=(10, 0))
+                self.multi.grid(row=2, column=0, columnspan=2, sticky="w", pady=px(10, 0))
             else:
                 self.multi.grid_remove()
             return
@@ -357,7 +358,7 @@ class _Inspector(ttk.Frame):
         others = [name for name, _v, _o in element.attrs if name not in _KNOWN_ATTRS and not rs.is_callback_attribute(name)]
         if others:
             self.also.config(text="Also set in the XML: " + ", ".join(others))
-            self.also.grid(row=18, column=0, columnspan=2, sticky="w", pady=(8, 0))
+            self.also.grid(row=18, column=0, columnspan=2, sticky="w", pady=px(8, 0))
         else:
             self.also.grid_remove()
 
@@ -376,8 +377,8 @@ class _Inspector(ttk.Frame):
                 self._size_shown = False
             return
         if not self._size_shown:
-            self.size_caption.grid(row=self.size_row, column=0, sticky="w", padx=(0, 14), pady=3)
-            self.size_box.grid(row=self.size_row, column=1, sticky="w", pady=3)
+            self.size_caption.grid(row=self.size_row, column=0, sticky="w", padx=px(0, 14), pady=px(3))
+            self.size_box.grid(row=self.size_row, column=1, sticky="w", pady=px(3))
             self._size_shown = True
         large = element.attr("size") == "large"
         self.size_buttons["large"].configure(style="SegOn.TButton" if large else "Seg.TButton")
@@ -389,8 +390,8 @@ class _Inspector(ttk.Frame):
         self._photo = photo
         if custom:
             self.thumb.config(image=photo if photo is not None else "", text=" Custom picture")
-            self.thumb.pack(side="left", padx=(12, 0))
-            self.remove_picture.pack(side="left", padx=(4, 0))
+            self.thumb.pack(side="left", padx=px(12, 0))
+            self.remove_picture.pack(side="left", padx=px(4, 0))
         else:
             self.thumb.pack_forget()
             self.remove_picture.pack_forget()
@@ -406,8 +407,8 @@ class _Inspector(ttk.Frame):
         if not callbacks:
             self.extra.grid_remove()
             return
-        self.extra.columnconfigure(0, minsize=CAPTION_WIDTH)
-        self.extra.grid(row=16, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        self.extra.columnconfigure(0, minsize=px(CAPTION_WIDTH))
+        self.extra.grid(row=16, column=0, columnspan=2, sticky="w", pady=px(4, 0))
         for item, (_attr, value) in zip(self._extra_fields, callbacks, strict=True):
             item.show(value)
 
@@ -455,18 +456,18 @@ class _MacroPeek(ttk.Frame):
         super().__init__(master, style="Editor.TFrame")
         self.designer = designer
         self.location: rs.ProcedureLocation | None = None
-        head = ttk.Frame(self, style="Editor.TFrame", padding=(18, 8, 10, 4))
+        head = ttk.Frame(self, style="Editor.TFrame", padding=px(18, 8, 10, 4))
         head.pack(fill="x", side="top")
         ttk.Label(head, text="MACRO", style="EditorCaption.TLabel").pack(side="left")
         self.where = ttk.Label(head, text="", style="Crumb.TLabel")
-        self.where.pack(side="left", padx=(12, 0))
+        self.where.pack(side="left", padx=px(12, 0))
         self.open_button = ttk.Button(
             head, text="Open in editor   F12", style="EditorText.TButton", command=designer.goto_macro, takefocus=False
         )
-        self.message = ttk.Label(self, text="", style="EditorFaint.TLabel", padding=(18, 2, 18, 8), wraplength=620)
+        self.message = ttk.Label(self, text="", style="EditorFaint.TLabel", padding=px(18, 2, 18, 8), wraplength=px(620))
         self.body = ttk.Frame(self, style="Editor.TFrame")
         self.text = tk.Text(
-            self.body, wrap="none", font=theme.code_font(self), height=4, spacing1=2, padx=18, pady=4,
+            self.body, wrap="none", font=theme.code_font(self), height=4, spacing1=px(2), padx=px(18), pady=px(4),
             cursor="arrow", takefocus=False, state="disabled",
         )
         scrollbar = ttk.Scrollbar(self.body, orient="vertical", command=self.text.yview)
@@ -591,7 +592,7 @@ class RibbonDesigner(ttk.Frame):
             bar, text="Edit XML", style="EditorText.TButton", command=self.show_xml, takefocus=False
         ).pack(side="right")
         self.note = ttk.Label(bar, text="", style="CrumbWarn.TLabel")
-        self.note.pack(side="right", padx=(8, 8))
+        self.note.pack(side="right", padx=px(8, 8))
         self.preview = RibbonPreview(
             main, self._pick, self._open_index,
             on_add=self._on_group_add, on_context=self._on_preview_context, on_scroll=self._sync_dropdown,
@@ -609,10 +610,10 @@ class RibbonDesigner(ttk.Frame):
         inner = ttk.Frame(self.empty, style="Editor.TFrame")
         inner.place(relx=0.5, rely=0.42, anchor="center")
         ttk.Label(inner, text="No ribbon yet", style="EditorHero.TLabel").pack(anchor="w")
-        self.empty_note = ttk.Label(inner, text="", style="EditorMuted.TLabel", justify="left", wraplength=460)
-        self.empty_note.pack(anchor="w", pady=(6, 16))
+        self.empty_note = ttk.Label(inner, text="", style="EditorMuted.TLabel", justify="left", wraplength=px(460))
+        self.empty_note.pack(anchor="w", pady=px(6, 16))
         self.empty_button = ttk.Button(
-            inner, text="Create a ribbon tab", style="Accent.TButton", padding=(16, 6), command=app.create_ribbon
+            inner, text="Create a ribbon tab", style="Accent.TButton", command=app.create_ribbon
         )
         self.empty_button.pack(anchor="w")
 
@@ -767,7 +768,7 @@ class RibbonDesigner(ttk.Frame):
             self.part_menu.add_command(label=path, command=lambda p=path: self.show_part(p))
         self.part_button.config(text=(self.part_path or "").rsplit("/", 1)[-1] + "  ▾")
         if not self.part_button.winfo_manager():
-            self.part_button.pack(side="left", padx=(8, 0))
+            self.part_button.pack(side="left", padx=px(8, 0))
 
     def show_part(self, path: str) -> None:
         self.inspector.commit_pending()
@@ -1937,7 +1938,7 @@ class RibbonDesigner(ttk.Frame):
         if drag is None:
             return
         if not drag["moving"]:
-            if abs(event.y - drag["y"]) < DRAG_THRESHOLD:
+            if abs(event.y - drag["y"]) < px(DRAG_THRESHOLD):
                 return
             drag["moving"] = True
             self.tree.selection_set(drag["iid"])
@@ -1979,9 +1980,11 @@ class RibbonDesigner(ttk.Frame):
         if not box:
             return
         x, top, _width, row_height = box
-        indent = 16 if where == "first" else 0
+        indent = px(16) if where == "first" else 0
         y = top if where == "before" else top + row_height - 1
-        self._drop_line.place(x=x + indent, y=y, width=max(tree.winfo_width() - x - indent - 8, 20), height=2)
+        self._drop_line.place(
+            x=x + indent, y=y, width=max(tree.winfo_width() - x - indent - px(8), px(20)), height=px(2)
+        )
 
     def _drag_end(self, event=None) -> None:
         drag, drop = self._drag, self._drop

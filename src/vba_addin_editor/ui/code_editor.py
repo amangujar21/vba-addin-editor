@@ -12,6 +12,7 @@ from tkinter import ttk
 from vba_addin_editor.ui import theme
 from vba_addin_editor.ui.highlight import TAGS, Highlighter
 from vba_addin_editor.ui.text_context_menu import install_text_context_menu
+from vba_addin_editor.ui.theme import px
 
 LINE_SPACING = 2  # pixels above each line
 CHANGE_MARK_DELAY_MS = 300
@@ -48,7 +49,7 @@ class CodeEditor(ttk.Frame):
         self.baseline_provider: Callable[[], tuple[bool, str | None]] | None = None
         self._marks: dict[int, str] = {}
         self._marks_after = None
-        self.linenumbers = tk.Canvas(self, width=44, highlightthickness=0)
+        self.linenumbers = tk.Canvas(self, width=px(44), highlightthickness=0)
         self.text = tk.Text(
             self,
             wrap="none",
@@ -56,7 +57,7 @@ class CodeEditor(ttk.Frame):
             undo=False,
             tabs=("4c",),
             blockcursor=False,
-            spacing1=LINE_SPACING,
+            spacing1=px(LINE_SPACING),
             insertwidth=2,
         )
         self.vsb = ttk.Scrollbar(self, orient="vertical", command=self.text.yview)
@@ -204,7 +205,8 @@ class CodeEditor(ttk.Frame):
         colors = theme.palette()
         text = self.text
         font = str(text.cget("font"))
-        linespace = int(self.tk.call("font", "metrics", font, "-linespace")) + LINE_SPACING
+        spacing = px(LINE_SPACING)
+        linespace = int(self.tk.call("font", "metrics", font, "-linespace")) + spacing
         total = int(text.index("end-1c").split(".")[0])
         digit = int(self.tk.call("font", "measure", font, "0"))
         width = digit * max(len(str(total)), 3) + 3 * digit
@@ -221,7 +223,7 @@ class CodeEditor(ttk.Frame):
                 continue
             self.linenumbers.create_text(
                 width - 2 * digit,
-                dline[1] + LINE_SPACING,
+                dline[1] + spacing,
                 anchor="ne",
                 text=str(line),
                 font=font,
@@ -229,9 +231,9 @@ class CodeEditor(ttk.Frame):
             )
             mark = self._marks.get(line)
             if mark is not None:
-                top = dline[1] + LINE_SPACING + 1
+                top = dline[1] + spacing + 1
                 self.linenumbers.create_rectangle(
-                    width - 4, top, width - 2, top + dline[3] - LINE_SPACING - 2, fill=mark_colors[mark], width=0
+                    width - px(4), top, width - px(2), top + dline[3] - spacing - 2, fill=mark_colors[mark], width=0
                 )
         text.tag_remove("current_line", "1.0", "end")
         text.tag_add("current_line", f"{current}.0", f"{current + 1}.0")
@@ -254,13 +256,13 @@ class CodeEditor(ttk.Frame):
         self.replace_var = tk.StringVar()
         self.match_case = tk.BooleanVar(value=False)
         self.whole_word = tk.BooleanVar(value=False)
-        bar = self.find_bar = ttk.Frame(self, padding=(8, 5), style="Chrome.TFrame")
-        ttk.Label(bar, text="Find", style="Chrome.TLabel").grid(row=0, column=0, sticky="e", padx=(0, 6))
+        bar = self.find_bar = ttk.Frame(self, padding=px(8, 5), style="Chrome.TFrame")
+        ttk.Label(bar, text="Find", style="Chrome.TLabel").grid(row=0, column=0, sticky="e", padx=px(0, 6))
         self.find_entry = ttk.Entry(bar, textvariable=self.find_var, width=24)
         self.find_entry.grid(row=0, column=1, sticky="ew")
         ttk.Button(
             bar, text="Previous", style="Ghost.TButton", command=lambda: self.find_next(backwards=True)
-        ).grid(row=0, column=2, padx=(6, 0))
+        ).grid(row=0, column=2, padx=px(6, 0))
         ttk.Button(bar, text="Next", style="Ghost.TButton", command=self.find_next).grid(row=0, column=3)
         ttk.Checkbutton(
             bar,
@@ -268,16 +270,16 @@ class CodeEditor(ttk.Frame):
             variable=self.match_case,
             command=self._highlight_matches,
             style="Chrome.TCheckbutton",
-        ).grid(row=0, column=4, padx=(10, 4))
+        ).grid(row=0, column=4, padx=px(10, 4))
         ttk.Checkbutton(
             bar,
             text="Whole word",
             variable=self.whole_word,
             command=self._highlight_matches,
             style="Chrome.TCheckbutton",
-        ).grid(row=0, column=5, padx=4)
+        ).grid(row=0, column=5, padx=px(4))
         self.find_status = ttk.Label(bar, text="", width=12, style="Chrome.TLabel")
-        self.find_status.grid(row=0, column=6, sticky="w", padx=8)
+        self.find_status.grid(row=0, column=6, sticky="w", padx=px(8))
         ttk.Button(bar, text="✕", style="Ghost.TButton", command=self.hide_find).grid(row=0, column=7, sticky="e")
         self.replace_entry = ttk.Entry(bar, textvariable=self.replace_var, width=24)
         self._replace_widgets = [
@@ -310,10 +312,10 @@ class CodeEditor(ttk.Frame):
         self.find_bar.grid(row=3, column=0, columnspan=3, sticky="ew")
         label, entry, one, every = self._replace_widgets
         if replace:
-            label.grid(row=1, column=0, sticky="e", padx=(0, 6), pady=(4, 0))
-            entry.grid(row=1, column=1, sticky="ew", pady=(4, 0))
-            one.grid(row=1, column=2, padx=(6, 0), pady=(4, 0))
-            every.grid(row=1, column=3, columnspan=2, sticky="w", pady=(4, 0))
+            label.grid(row=1, column=0, sticky="e", padx=px(0, 6), pady=px(4, 0))
+            entry.grid(row=1, column=1, sticky="ew", pady=px(4, 0))
+            one.grid(row=1, column=2, padx=px(6, 0), pady=px(4, 0))
+            every.grid(row=1, column=3, columnspan=2, sticky="w", pady=px(4, 0))
         else:
             for widget in self._replace_widgets:
                 widget.grid_remove()

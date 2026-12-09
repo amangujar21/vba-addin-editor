@@ -63,7 +63,11 @@ def test_start_screen_until_a_file_is_open(window, work_xlam: Path):
     window.load_path(work_xlam)
     assert window.welcome.winfo_manager() == ""
     assert window.save_btn.winfo_manager() == "pack"
-    assert window.file_label.cget("text") == work_xlam.name
+    # The file's name is its tab; its folder is at the tab strip's right end.
+    (chip,) = window.tab_strip.chips.values()
+    assert chip.info.title == work_xlam.name
+    assert window.tab_strip.trail.cget("text").endswith(work_xlam.parent.name)
+    assert window.tab_strip.trail_tip.text.startswith(str(work_xlam.parent))
     assert _settings(window).recent_files == [str(work_xlam)]
 
 

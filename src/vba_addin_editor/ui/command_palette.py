@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from tkinter import ttk
 
 from vba_addin_editor.ui import theme
+from vba_addin_editor.ui.theme import px
 from vba_addin_editor.ui.widgets import icon
 
 COMMAND, MODULE, PROCEDURE = "command", "module", "procedure"
@@ -75,20 +76,20 @@ class CommandPalette:
         window.transient(self.root)
         window.configure(background=colors.border_strong)
         body = ttk.Frame(window, style="Raised.TFrame")
-        body.pack(fill="both", expand=True, padx=1, pady=1)
+        body.pack(fill="both", expand=True, padx=px(1), pady=px(1))
 
-        query_row = ttk.Frame(body, style="Raised.TFrame", padding=(12, 4, 12, 4))
+        query_row = ttk.Frame(body, style="Raised.TFrame", padding=px(12, 4, 12, 4))
         query_row.pack(fill="x")
         ttk.Label(
             query_row, text=icon("search"), font=theme.ICON_FONT, foreground=colors.faint, background=colors.bg3
-        ).pack(side="left", padx=(0, 4))
+        ).pack(side="left", padx=px(0, 4))
         self.query = tk.StringVar(master=window)
         self.entry = ttk.Entry(query_row, textvariable=self.query, style="Palette.TEntry", font=theme.TITLE_FONT)
         self.entry.pack(side="left", fill="x", expand=True)
         ttk.Label(query_row, text="Esc", style="Faint.TLabel", background=colors.bg3).pack(side="right")
         ttk.Frame(body, style="Line.TFrame", height=1).pack(fill="x")
 
-        results = ttk.Frame(body, style="Raised.TFrame", padding=(6, 6))
+        results = ttk.Frame(body, style="Raised.TFrame", padding=px(6, 6))
         results.pack(fill="both", expand=True)
         self.tree = ttk.Treeview(
             results,
@@ -98,16 +99,16 @@ class CommandPalette:
             selectmode="browse",
             height=MAX_ROWS,
         )
-        self.tree.column("#0", width=WIDTH - 260, stretch=True)
-        self.tree.column("detail", width=120, stretch=False, anchor="w")
-        self.tree.column("key", width=120, stretch=False, anchor="e")
+        self.tree.column("#0", width=px(WIDTH - 260), stretch=True)
+        self.tree.column("detail", width=px(120), stretch=False, anchor="w")
+        self.tree.column("key", width=px(120), stretch=False, anchor="e")
         self.tree.tag_configure("section", foreground=colors.faint, font=theme.CAPTION_FONT)
         self.tree.tag_configure("item", foreground=colors.text)
         self.tree.tag_configure("empty", foreground=colors.faint)
         self.tree.pack(fill="both", expand=True)
 
         ttk.Frame(body, style="Line.TFrame", height=1).pack(fill="x")
-        foot = ttk.Frame(body, style="Raised.TFrame", padding=(14, 6))
+        foot = ttk.Frame(body, style="Raised.TFrame", padding=px(14, 6))
         foot.pack(fill="x")
         ttk.Label(
             foot,
@@ -138,9 +139,9 @@ class CommandPalette:
         self.refresh()
         root = self.root
         root.update_idletasks()
-        width = min(WIDTH, max(root.winfo_width() - 40, 360))
+        width = min(px(WIDTH), max(root.winfo_width() - px(40), px(360)))
         x = root.winfo_rootx() + (root.winfo_width() - width) // 2
-        y = root.winfo_rooty() + 56
+        y = root.winfo_rooty() + px(56)
         self.window.geometry(f"{width}x{self.window.winfo_reqheight()}+{x}+{y}")
         self.window.deiconify()
         self.window.lift()

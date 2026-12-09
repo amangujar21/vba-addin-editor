@@ -1,7 +1,7 @@
 """The UserForms view: a designer for the forms of the open add-in.
 
-Left: the forms and their controls. Middle: the form drawn to scale (points to
-pixels at 96 DPI); click to select, drag to move, drag the corner square to
+Left: the forms and their controls. Middle: the form drawn at its real size
+(its points as the screen's pixels, ``_scale``); click to select, drag to move, drag the corner square to
 resize, double-click to open the control's event code. Right: the selected
 control's (or form's) properties.
 
@@ -21,14 +21,14 @@ from typing import TYPE_CHECKING
 from vba_addin_editor.domain.document import FormControlSnapshot, FormDesignSnapshot, ModuleDraft
 from vba_addin_editor.services import form_service as fs
 from vba_addin_editor.ui import theme
-from vba_addin_editor.ui.widgets import Tooltip, icon
+from vba_addin_editor.ui.theme import px
+from vba_addin_editor.ui.widgets import EmptyState, Tooltip, icon
 
 if TYPE_CHECKING:
     from vba_addin_editor.ui.main_window import MainWindow
 
-SCALE = 4 / 3  # pixels per point at 96 DPI
-PAD = 24
-TITLE = 24  # the drawn title bar, in pixels
+PAD = 24  # pixels at 96 DPI, like the other sizes here (theme.px)
+TITLE = 24  # the drawn title bar
 HANDLE = 7
 FRAME_INSET = (1.0, 7.0)  # where a Frame's inside starts, in points (its caption line)
 CAPTION_KINDS = frozenset({"Label", "CommandButton", "CheckBox", "OptionButton", "ToggleButton", "Frame"})
@@ -49,6 +49,11 @@ class _Drawn:
     box: tuple[float, float, float, float]
 
 
+def _scale() -> float:
+    """Screen pixels per point: the form is drawn at its real size (4/3 at 96 DPI)."""
+    return 4 / 3 * theme.scale()
+
+
 class _Row:
     """One inspector row: a caption and an entry that commits on Return / focus out."""
 
@@ -59,8 +64,8 @@ class _Row:
         self.var = tk.StringVar(master=parent)
         self.label = ttk.Label(parent, text=caption, style="Field.TLabel")
         self.entry = ttk.Entry(parent, textvariable=self.var, width=24)
-        self.label.grid(row=row, column=0, sticky="w", padx=(0, 10), pady=2)
-        self.entry.grid(row=row, column=1, sticky="we", pady=2)
+        self.label.grid(row=row, column=0, sticky="w", padx=px(0, 10), pady=px(2))
+        self.entry.grid(row=row, column=1, sticky="we", pady=px(2))
         self.entry.bind("<Return>", lambda _e: self.commit())
         self.entry.bind("<FocusOut>", lambda _e: self.commit())
         self.entry.bind("<Escape>", lambda _e: self.var.set(self.loaded))
@@ -112,7 +117,7 @@ class FormDesigner(ttk.Frame):
 
         main = ttk.Frame(panes, style="Editor.TFrame")
         bar = window._crumb_bar(main)
-        ttk.Label(bar, text=icon("form"), style="CrumbSep.TLabel").pack(side="left", padx=(0, 6))
+        ttk.Label(bar, text=icon("form"), style="CrumbSep.TLabel").pack(side="left", padx=px(0, 6))
         self.heading = ttk.Label(bar, text="", style="CrumbStrong.TLabel", anchor="w")
         self.heading.pack(side="left", fill="x", expand=True)
         self.code_btn = ttk.Button(
@@ -123,29 +128,28 @@ class FormDesigner(ttk.Frame):
         self.delete_btn = ttk.Button(
             bar, text="Delete", style="EditorText.TButton", command=self.delete_selected, takefocus=False
         )
-        self.delete_btn.pack(side="right", padx=(0, 4))
-        self.add_btn = ttk.Menubutton(bar, text="Add control", style="Crumb.TMenubutton", takefocus=False)
+        self.delete_btn.pack(side="right", padx=px(0, 4))
+        self.add_btn = ttk.Menubutton(bar, text="Add control  ▾", style="Tool.TMenubutton", takefocus=False)
         self.add_menu = tk.Menu(self.add_btn, tearoff=0)
         for kind in fs.CONTROL_KINDS:
             self.add_menu.add_command(label=kind, command=lambda k=kind: self.add_control(k))
         self.add_btn.configure(menu=self.add_menu)
-        self.add_btn.pack(side="right", padx=(0, 4))
+        self.add_btn.pack(side="right", padx=px(0, 4))
         window._menus.append(self.add_menu)
         self.import_btn = ttk.Button(
             bar, text="Import…", style="EditorText.TButton", command=window.import_userform, takefocus=False
         )
-        self.import_btn.pack(side="right", padx=(0, 4))
+        self.import_btn.pack(side="right", padx=px(0, 4))
         Tooltip(self.import_btn, "Copy a UserForm, layout and code, from another add-in")
 
         self.hint = ttk.Label(
             main,
             text=(
-                "Click to select · drag to move · drag the corner square to resize · double-click "
-                "for the event code. Layouts are copied and saved byte for byte; nothing is written "
-                "until Save File."
+                "Click to select  ·  drag to move  ·  drag the corner square to resize  ·  "
+                "double-click for the event code  ·  nothing is written until you save"
             ),
             style="EditorInfo.TLabel",
-            padding=(14, 6),
+            padding=px(14, 6),
         )
         self.hint.pack(fill="x", side="bottom")
 
@@ -169,10 +173,10 @@ class FormDesigner(ttk.Frame):
             self.canvas.bind(f"<{key}>", lambda _e, x=dx, y=dy: self.nudge(x, y))
         body.add(holder, weight=1)
 
-        inspector = ttk.Frame(body, style="Editor.TFrame", padding=(12, 10, 10, 6))
+        inspector = ttk.Frame(body, style="Editor.TFrame", padding=px(16, 12, 12, 8))
         body.add(inspector, weight=0)
         self.title = ttk.Label(inspector, text="", style="CrumbStrong.TLabel")
-        self.title.pack(anchor="w", pady=(0, 6))
+        self.title.pack(anchor="w", pady=px(0, 8))
         grid = ttk.Frame(inspector, style="Editor.TFrame")
         grid.pack(fill="x")
         grid.columnconfigure(1, weight=1)
@@ -190,8 +194,8 @@ class FormDesigner(ttk.Frame):
         self.rows = {key: _Row(self, grid, i, caption, key) for i, (caption, key) in enumerate(rows)}
         self.bold_var = tk.BooleanVar(master=grid, value=False)
         self.bold = ttk.Checkbutton(grid, text="Bold", variable=self.bold_var, command=self._bold_toggled)
-        self.bold.grid(row=len(rows), column=1, sticky="w", pady=2)
-        ttk.Label(inspector, text="STORED PROPERTIES", style="Caption.TLabel").pack(anchor="w", pady=(12, 2))
+        self.bold.grid(row=len(rows), column=1, sticky="w", pady=px(2))
+        ttk.Label(inspector, text="STORED PROPERTIES", style="EditorCaption.TLabel").pack(anchor="w", pady=px(14, 4))
         props = ttk.Frame(inspector, style="Editor.TFrame")
         props.pack(fill="both", expand=True)
         self.props = ttk.Treeview(
@@ -199,12 +203,21 @@ class FormDesigner(ttk.Frame):
         )
         self.props.heading("#0", text="Property", anchor="w")
         self.props.heading("value", text="Value", anchor="w")
-        self.props.column("#0", width=150, stretch=False)
-        self.props.column("value", width=140)
+        self.props.column("#0", width=px(150), stretch=False)
+        self.props.column("value", width=px(140))
         sb = ttk.Scrollbar(props, orient="vertical", command=self.props.yview)
         self.props.configure(yscrollcommand=theme.autohide(sb, side="right", fill="y"))
         self.props.pack(side="left", fill="both", expand=True)
         panes.add(main, weight=1)
+        self.empty = EmptyState(
+            self,
+            "No UserForms yet",
+            "",
+            actions=(
+                ("New UserForm…", window.new_userform, True),
+                ("Import from another add-in…", window.import_userform, False),
+            ),
+        )
         self.apply_palette()
 
     # -- state ------------------------------------------------------------------------
@@ -246,6 +259,7 @@ class FormDesigner(ttk.Frame):
         if draft is None:
             self.module_id, self.control_name = None, None
             self.heading.config(text="")
+            self.empty.hide()
             self._show_inspector()
             self.redraw()
             return
@@ -282,7 +296,14 @@ class FormDesigner(ttk.Frame):
         if not shown:
             self.module_id, self.control_name = None, None
             self.heading.config(text="This project has no UserForms. Use + or Import… to add one.")
+            self.empty.note.config(
+                text=f"{draft.baseline.path.name} has no UserForms. Start a new one, or copy one "
+                "with its layout and code from another add-in."
+            )
+            self.empty.cover(self)
+            self._show_inspector()
         else:
+            self.empty.hide()
             current = self._iid(self.module_id, self.control_name)
             if current is None or not tree.exists(current):
                 current = self._iid(self.module_id, None)
@@ -564,11 +585,11 @@ class FormDesigner(ttk.Frame):
     # -- drawing -------------------------------------------------------------------------
 
     def _font(self, face: str, points: float, bold: bool) -> tkfont.Font:
-        px = max(6, round(points * SCALE))
-        key = (face, px, bold)
+        pixels = max(6, round(points * _scale()))
+        key = (face, pixels, bold)
         found = self._fonts.get(key)
         if found is None:
-            found = tkfont.Font(root=self.canvas, family=face, size=-px, weight="bold" if bold else "normal")
+            found = tkfont.Font(root=self.canvas, family=face, size=-pixels, weight="bold" if bold else "normal")
             self._fonts[key] = found
         return found
 
@@ -580,55 +601,60 @@ class FormDesigner(ttk.Frame):
         colors = theme.palette()
         if design is None or design.problem or design.width is None or design.height is None:
             text = "" if design is None else "The layout could not be read; it is kept as it is."
-            canvas.create_text(PAD, PAD, anchor="nw", text=text, fill=colors.faint, font=theme.SMALL_FONT)
+            canvas.create_text(px(PAD), px(PAD), anchor="nw", text=text, fill=colors.faint, font=theme.SMALL_FONT)
             return
-        w, h = design.width * SCALE, design.height * SCALE
-        x0, y0 = PAD, PAD
-        canvas.create_rectangle(x0, y0, x0 + w + 2, y0 + TITLE + h + 2, outline=colors.border_strong, fill=colors.bg3)
-        canvas.create_text(x0 + 8, y0 + TITLE / 2, anchor="w", text=design.caption, fill=colors.text, font=theme.SMALL_FONT)
-        canvas.create_text(x0 + w - 8, y0 + TITLE / 2, anchor="e", text="✕", fill=colors.faint, font=theme.SMALL_FONT)
-        cx, cy = x0 + 1, y0 + TITLE + 1
+        w, h = design.width * _scale(), design.height * _scale()
+        x0, y0 = px(PAD), px(PAD)
+        title, handle = px(TITLE), px(HANDLE)
+        canvas.create_rectangle(x0, y0, x0 + w + 2, y0 + title + h + 2, outline=colors.border_strong, fill=colors.bg3)
+        canvas.create_text(x0 + px(8), y0 + title / 2, anchor="w", text=design.caption, fill=colors.text, font=theme.SMALL_FONT)
+        canvas.create_text(x0 + w - px(8), y0 + title / 2, anchor="e", text="✕", fill=colors.faint, font=theme.SMALL_FONT)
+        cx, cy = x0 + 1, y0 + title + 1
         self.form_box = (cx, cy, cx + w, cy + h)
         canvas.create_rectangle(cx, cy, cx + w, cy + h, outline="", fill=colors.bg2, tags=("form",))
         self._draw_items(design.controls, cx, cy)
         selected = self.control()
         if selected is not None and selected.name in self.drawn:
             bx0, by0, bx1, by1 = self.drawn[selected.name].box
-            canvas.create_rectangle(bx0 - 2, by0 - 2, bx1 + 2, by1 + 2, outline=colors.accent, dash=(3, 2), tags=("sel",))
+            gap = px(2)
+            canvas.create_rectangle(bx0 - gap, by0 - gap, bx1 + gap, by1 + gap, outline=colors.accent, dash=(3, 2), tags=("sel",))
             if selected.editable and selected.short_kind not in fs.FIXED_SIZE_KINDS:
                 canvas.create_rectangle(
-                    bx1 - HANDLE / 2, by1 - HANDLE / 2, bx1 + HANDLE / 2, by1 + HANDLE / 2,
+                    bx1 - handle / 2, by1 - handle / 2, bx1 + handle / 2, by1 + handle / 2,
                     outline=colors.accent, fill=colors.accent, tags=("handle",),
                 )
         elif selected is None:
             fx1, fy1 = cx + w, cy + h
             canvas.create_rectangle(
-                fx1 - HANDLE / 2, fy1 - HANDLE / 2, fx1 + HANDLE / 2, fy1 + HANDLE / 2,
+                fx1 - handle / 2, fy1 - handle / 2, fx1 + handle / 2, fy1 + handle / 2,
                 outline=colors.accent, fill=colors.accent, tags=("handle", "formhandle"),
             )
-        canvas.configure(scrollregion=(0, 0, x0 + w + PAD * 2, y0 + TITLE + h + PAD * 2))
+        canvas.configure(scrollregion=(0, 0, x0 + w + px(PAD) * 2, y0 + title + h + px(PAD) * 2))
 
     def _draw_items(self, items, ox: float, oy: float) -> None:
+        scale = _scale()
         for item in items:
             if not item.name:
                 continue
-            x, y = ox + item.left * SCALE, oy + item.top * SCALE
-            w = (item.width or 72) * SCALE
-            h = (item.height or 18) * SCALE
+            x, y = ox + item.left * scale, oy + item.top * scale
+            w = (item.width or 72) * scale
+            h = (item.height or 18) * scale
             box = (x, y, x + w, y + h)
             self.drawn[item.name] = _Drawn(item, box)
             self._draw_control(item, box)
             kind = item.short_kind
             if kind == "Frame":
-                self._draw_items(item.children, x + FRAME_INSET[0] * SCALE, y + FRAME_INSET[1] * SCALE)
+                self._draw_items(item.children, x + FRAME_INSET[0] * scale, y + FRAME_INSET[1] * scale)
             elif kind == "MultiPage":
                 pages = [c for c in item.children if c.short_kind == "Form"]
                 shown = self.page.get(item.name) or (pages[0].name if pages else None)
                 for page in pages:
                     if page.name == shown:
-                        px, py = x + page.left * SCALE, y + page.top * SCALE
-                        self.drawn[page.name] = _Drawn(page, (px, py, px + (page.width or 0) * SCALE, py + (page.height or 0) * SCALE))
-                        self._draw_items(page.children, px, py)
+                        page_x, page_y = x + page.left * scale, y + page.top * scale
+                        self.drawn[page.name] = _Drawn(
+                            page, (page_x, page_y, page_x + (page.width or 0) * scale, page_y + (page.height or 0) * scale)
+                        )
+                        self._draw_items(page.children, page_x, page_y)
                     else:
                         self.drawn.pop(page.name, None)
 
@@ -647,26 +673,26 @@ class FormDesigner(ttk.Frame):
         elif kind in ("TextBox", "ListBox", "ComboBox"):
             canvas.create_rectangle(x0, y0, x1, y1, outline=colors.border_strong, fill=colors.bg0, tags=tag)
             if kind == "ComboBox":
-                bw = min(14, x1 - x0)
+                bw = min(px(14), x1 - x0)
                 canvas.create_rectangle(x1 - bw, y0, x1, y1, outline=colors.border_strong, fill=colors.bg3, tags=tag)
                 canvas.create_text(x1 - bw / 2, (y0 + y1) / 2, text="▾", fill=colors.muted, font=theme.SMALL_FONT, tags=tag)
         elif kind in ("CheckBox", "OptionButton"):
             canvas.create_rectangle(x0, y0, x1, y1, outline="", fill="", tags=tag)
-            mid, s = (y0 + y1) / 2, 11
+            mid, s = (y0 + y1) / 2, px(11)
             if kind == "CheckBox":
                 canvas.create_rectangle(x0 + 1, mid - s / 2, x0 + 1 + s, mid + s / 2, outline=colors.muted, fill=colors.bg0, tags=tag)
             else:
                 canvas.create_oval(x0 + 1, mid - s / 2, x0 + 1 + s, mid + s / 2, outline=colors.muted, fill=colors.bg0, tags=tag)
-            canvas.create_text(x0 + s + 6, mid, anchor="w", text=text, fill=colors.text, font=font, tags=tag)
+            canvas.create_text(x0 + s + px(6), mid, anchor="w", text=text, fill=colors.text, font=font, tags=tag)
         elif kind in ("CommandButton", "ToggleButton"):
             canvas.create_rectangle(x0, y0, x1, y1, outline=colors.border_strong, fill=colors.bg3, tags=tag)
             canvas.create_text((x0 + x1) / 2, (y0 + y1) / 2, text=text, fill=colors.text, font=font,
-                               width=max(x1 - x0 - 4, 1), tags=tag)
+                               width=max(x1 - x0 - px(4), 1), tags=tag)
         elif kind == "Frame":
             canvas.create_rectangle(x0, y0, x1, y1, outline="", fill="", tags=tag)
-            canvas.create_rectangle(x0, y0 + 6, x1, y1, outline=colors.border_strong, tags=tag)
+            canvas.create_rectangle(x0, y0 + px(6), x1, y1, outline=colors.border_strong, tags=tag)
             if text:
-                label = canvas.create_text(x0 + 8, y0 + 6, anchor="w", text=f" {text} ", fill=colors.text, font=font, tags=tag)
+                label = canvas.create_text(x0 + px(8), y0 + px(6), anchor="w", text=f" {text} ", fill=colors.text, font=font, tags=tag)
                 bx = canvas.bbox(label)
                 if bx:
                     canvas.create_rectangle(*bx, outline="", fill=colors.bg2, tags=tag)
@@ -675,15 +701,15 @@ class FormDesigner(ttk.Frame):
             canvas.create_rectangle(x0, y0, x1, y1, outline="", fill="", tags=tag)
             tabs = [c for c in item.children if c.short_kind == "Form"] if kind == "MultiPage" else []
             shown = self.page.get(item.name) or (tabs[0].name if tabs else None)
-            tx = x0 + 2
-            band = 18
+            tx = x0 + px(2)
+            band = px(18)
             for page in tabs or [FormControlSnapshot("Tab1", "Tab", ())]:
                 label = page.caption or page.name
-                width = self._font("Tahoma", 8.25, False).measure(label) + 14
+                width = self._font("Tahoma", 8.25, False).measure(label) + px(14)
                 active = page.name == shown
                 canvas.create_rectangle(tx, y0, tx + width, y0 + band, outline=colors.border_strong,
                                         fill=colors.bg2 if active else colors.bg3, tags=(*tag, f"tab:{item.name}:{page.name}"))
-                canvas.create_text(tx + 7, y0 + band / 2, anchor="w", text=label, fill=colors.text if active else colors.muted,
+                canvas.create_text(tx + px(7), y0 + band / 2, anchor="w", text=label, fill=colors.text if active else colors.muted,
                                    font=theme.SMALL_FONT, tags=(*tag, f"tab:{item.name}:{page.name}"))
                 tx += width
             canvas.create_rectangle(x0, y0 + band, x1, y1, outline=colors.border_strong, tags=tag)
@@ -697,14 +723,14 @@ class FormDesigner(ttk.Frame):
             vertical = (y1 - y0) >= (x1 - x0)
             a, b = ("▴", "▾") if vertical else ("◂", "▸")
             if vertical:
-                canvas.create_text((x0 + x1) / 2, y0 + 7, text=a, fill=colors.muted, font=theme.SMALL_FONT, tags=tag)
-                canvas.create_text((x0 + x1) / 2, y1 - 7, text=b, fill=colors.muted, font=theme.SMALL_FONT, tags=tag)
+                canvas.create_text((x0 + x1) / 2, y0 + px(7), text=a, fill=colors.muted, font=theme.SMALL_FONT, tags=tag)
+                canvas.create_text((x0 + x1) / 2, y1 - px(7), text=b, fill=colors.muted, font=theme.SMALL_FONT, tags=tag)
             else:
-                canvas.create_text(x0 + 7, (y0 + y1) / 2, text=a, fill=colors.muted, font=theme.SMALL_FONT, tags=tag)
-                canvas.create_text(x1 - 7, (y0 + y1) / 2, text=b, fill=colors.muted, font=theme.SMALL_FONT, tags=tag)
+                canvas.create_text(x0 + px(7), (y0 + y1) / 2, text=a, fill=colors.muted, font=theme.SMALL_FONT, tags=tag)
+                canvas.create_text(x1 - px(7), (y0 + y1) / 2, text=b, fill=colors.muted, font=theme.SMALL_FONT, tags=tag)
         else:
             canvas.create_rectangle(x0, y0, x1, y1, outline=colors.border_strong, dash=(2, 2), tags=tag)
-            canvas.create_text(x0 + 3, y0 + 2, anchor="nw", text=kind, fill=colors.faint, font=theme.SMALL_FONT, tags=tag)
+            canvas.create_text(x0 + px(3), y0 + px(2), anchor="nw", text=kind, fill=colors.faint, font=theme.SMALL_FONT, tags=tag)
 
     # -- mouse ---------------------------------------------------------------------------
 
@@ -775,7 +801,7 @@ class FormDesigner(ttk.Frame):
         if drag["mode"] == "move":
             box = (x0 + dx, y0 + dy, x1 + dx, y1 + dy)
         else:
-            box = (x0, y0, max(x0 + 4, x1 + dx), max(y0 + 4, y1 + dy))
+            box = (x0, y0, max(x0 + px(4), x1 + dx), max(y0 + px(4), y1 + dy))
         drag["now"] = (dx, dy)
         self.canvas.delete("ghost")
         self.canvas.create_rectangle(*box, outline=theme.palette().accent, dash=(4, 2), tags=("ghost",))
@@ -787,7 +813,7 @@ class FormDesigner(ttk.Frame):
             return
         x, y = self._point(event)
         sx, sy = drag["start"]
-        dx, dy = (x - sx) / SCALE, (y - sy) / SCALE
+        dx, dy = (x - sx) / _scale(), (y - sy) / _scale()
         if abs(dx) < 1.5 and abs(dy) < 1.5:
             return
         mod, design = self.module(), self.design()

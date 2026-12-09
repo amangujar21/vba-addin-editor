@@ -7,6 +7,8 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 
 from vba_addin_editor.services.conflict_service import ConflictItem, ConflictProposal
+from vba_addin_editor.ui import theme
+from vba_addin_editor.ui.theme import px
 from vba_addin_editor.version import APP_NAME
 
 
@@ -16,7 +18,7 @@ class ConflictDialog:
         self.result: str | None = None
         self.win = tk.Toplevel(parent)
         self.win.title("Compare External Changes")
-        self.win.geometry("920x560")
+        self.win.geometry(theme.size(920, 560, fit=self.win))
         self.win.transient(parent)
         if not os.environ.get("PYTEST_CURRENT_TEST"):
             self.win.grab_set()
@@ -24,16 +26,16 @@ class ConflictDialog:
         ttk.Label(
             self.win,
             text="B is the captured baseline, D is the recovered/local draft, E is the current file.",
-        ).pack(anchor="w", padx=8, pady=4)
+        ).pack(anchor="w", padx=px(20), pady=px(16, 8))
 
         columns = ("target", "property", "b_to_e", "b_to_d", "choice")
         self.tree = ttk.Treeview(self.win, columns=columns, show="headings", selectmode="browse")
-        self.tree.heading("target", text="Target")
-        self.tree.heading("property", text="Property")
-        self.tree.heading("b_to_e", text="B → E (disk)")
-        self.tree.heading("b_to_d", text="B → D (draft)")
-        self.tree.heading("choice", text="Resolution")
-        self.tree.pack(fill="both", expand=True, padx=8, pady=4)
+        self.tree.heading("target", text="Target", anchor="w")
+        self.tree.heading("property", text="Property", anchor="w")
+        self.tree.heading("b_to_e", text="B → E (disk)", anchor="w")
+        self.tree.heading("b_to_d", text="B → D (draft)", anchor="w")
+        self.tree.heading("choice", text="Resolution", anchor="w")
+        self.tree.pack(fill="both", expand=True, padx=px(20), pady=px(4))
         self._item_by_iid: dict[str, ConflictItem] = {}
         for index, item in enumerate(proposal.items):
             iid = str(index)
@@ -54,19 +56,19 @@ class ConflictDialog:
         # Everything under the list is packed ahead of it (bottom up), so a short
         # window shrinks the list rather than hiding Apply and Cancel.
         action = ttk.Frame(self.win)
-        action.pack(fill="x", padx=8, pady=8, side="bottom", before=self.tree)
-        self.apply_btn = ttk.Button(action, text="Apply", command=self._on_apply)
-        self.apply_btn.pack(side="right", padx=2)
-        ttk.Button(action, text="Cancel", command=self._on_cancel).pack(side="right", padx=2)
+        action.pack(fill="x", padx=px(20), pady=px(8, 16), side="bottom", before=self.tree)
+        ttk.Button(action, text="Cancel", command=self._on_cancel).pack(side="right", padx=px(8, 0))
+        self.apply_btn = ttk.Button(action, text="Apply", style="Accent.TButton", command=self._on_apply)
+        self.apply_btn.pack(side="right")
 
         btns = ttk.Frame(self.win)
-        ttk.Button(btns, text="Keep Disk", command=lambda: self._choose("keep_disk")).pack(side="left", padx=2)
-        ttk.Button(btns, text="Keep Draft", command=lambda: self._choose("keep_draft")).pack(side="left", padx=2)
-        ttk.Button(btns, text="Edit Merged Text…", command=self._edit_merged).pack(side="left", padx=2)
+        ttk.Button(btns, text="Keep Disk", command=lambda: self._choose("keep_disk")).pack(side="left")
+        ttk.Button(btns, text="Keep Draft", command=lambda: self._choose("keep_draft")).pack(side="left", padx=px(8, 0))
+        ttk.Button(btns, text="Edit Merged Text…", command=self._edit_merged).pack(side="left", padx=px(8, 0))
 
         self.merge = tk.Text(self.win, height=8, wrap="none")
-        self.merge.pack(fill="both", expand=False, padx=8, pady=4, side="bottom", before=self.tree)
-        btns.pack(fill="x", padx=8, pady=4, side="bottom", before=self.tree)
+        self.merge.pack(fill="both", expand=False, padx=px(20), pady=px(4), side="bottom", before=self.tree)
+        btns.pack(fill="x", padx=px(20), pady=px(8), side="bottom", before=self.tree)
         self._refresh_apply()
 
     def wait(self) -> str | None:

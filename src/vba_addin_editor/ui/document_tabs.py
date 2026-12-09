@@ -120,6 +120,7 @@ class TabsMixin:
             on_close=self.close_tab,
             on_move=self.move_tab,
             on_new=self.open_file,
+            on_trail=self.open_location,
         )
         self.tab_strip_line = tk.Frame(self.root, height=1)
 
@@ -356,6 +357,11 @@ class TabsMixin:
             for t in self._tabs
         ]
         strip.set_tabs(infos, self._tab.key if self._tab is not None else None)
+        folder = self._tab.path.parent if self._tab is not None else None
+        strip.set_trail(
+            _shorten_folder(str(folder)) if folder is not None else "",
+            f"{folder}  ·  click to show it in Explorer" if folder is not None else "",
+        )
         if self._tabs and not strip.winfo_manager():
             strip.pack(fill="x", side="top", after=self.header_line)
             self.tab_strip_line.pack(fill="x", side="top", after=strip)
@@ -453,3 +459,17 @@ class TabsMixin:
     def _on_reopen_tabs_toggled(self: Any) -> None:
         self.settings.reopen_tabs = bool(self.reopen_tabs_var.get())
         save_settings(self.settings, self._settings_path)
+
+
+def _shorten_folder(path: str, limit: int = 60) -> str:
+    """A folder path that fits the tab strip: the drive and the last folders, elided between."""
+    if len(path) <= limit:
+        return path
+    head, _sep, rest = path.partition("\\")
+    parts = rest.split("\\")
+    kept: list[str] = []
+    for part in reversed(parts):
+        if len(head) + 3 + len("\\".join([part, *kept])) > limit - 2 and kept:
+            break
+        kept.insert(0, part)
+    return f"{head}\\…\\" + "\\".join(kept)

@@ -10,6 +10,7 @@ from __future__ import annotations
 from tkinter import ttk
 
 from vba_addin_editor.ui.code_editor import CodeEditor
+from vba_addin_editor.ui.theme import px
 
 
 class XmlEditor(CodeEditor):
@@ -17,7 +18,7 @@ class XmlEditor(CodeEditor):
 
     def __init__(self, master, on_change=None) -> None:
         super().__init__(master, on_change=on_change, language="xml")
-        self.header = ttk.Label(self, text="", padding=(8, 4), style="EditorInfo.TLabel")
+        self.header = ttk.Label(self, text="", padding=px(8, 4), style="EditorInfo.TLabel")
         self.header.grid(row=2, column=0, columnspan=3, sticky="w")
         self._validate_action = None
 

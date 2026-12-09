@@ -24,6 +24,7 @@ from tkinter import ttk
 
 from vba_addin_editor.services import port_service as ps
 from vba_addin_editor.ui import theme
+from vba_addin_editor.ui.theme import px
 
 CHECKED, UNCHECKED, INCLUDED = "☑", "☐", "▣"
 STARTUP = "s:startup"
@@ -74,27 +75,27 @@ class ExportDialog:
         win = self.win = tk.Toplevel(root)
         win.title(title)
         win.transient(root)
-        win.geometry("980x700")
-        buttons = ttk.Frame(win, padding=(10, 0, 10, 10))
+        win.geometry(theme.size(980, 700, fit=win))
+        buttons = ttk.Frame(win, padding=px(20, 4, 20, 16))
         buttons.pack(fill="x", side="bottom")  # before the form: a short window keeps these
-        ttk.Button(buttons, text="Cancel", command=win.destroy).pack(side="right", padx=4)
+        ttk.Button(buttons, text="Cancel", command=win.destroy).pack(side="right", padx=px(8, 0))
         self.import_btn = ttk.Button(buttons, text="Copy", style="Accent.TButton", command=self.confirm)
         self.import_btn.pack(side="right")
         self.count_label = ttk.Label(buttons, text="", style="Muted.TLabel")
         self.count_label.pack(side="left")
 
-        head = ttk.Frame(win, padding=(10, 10, 10, 4))
+        head = ttk.Frame(win, padding=px(20, 16, 20, 6))
         head.pack(fill="x", side="top")
         ttk.Label(head, text=source.baseline.path.name, font=theme.BOLD_FONT).pack(side="left")
         ttk.Label(head, text="  →  ").pack(side="left")
         ttk.Label(head, text=target_name, font=theme.BOLD_FONT).pack(side="left")
 
         panes = ttk.Panedwindow(win, orient="horizontal")
-        panes.pack(fill="both", expand=True, padx=10)
+        panes.pack(fill="both", expand=True, padx=px(10))
         left = ttk.Frame(panes)
         panes.add(left, weight=1)
         top_row = ttk.Frame(left)
-        top_row.pack(fill="x", pady=(0, 4))
+        top_row.pack(fill="x", pady=px(0, 4))
         ttk.Label(top_row, text="Tick what to copy (what it needs comes along):").pack(side="left")
         self.everything_btn = ttk.Button(top_row, text="Select Everything", command=self.select_everything)
         self.everything_btn.pack(side="right")
@@ -110,32 +111,32 @@ class ExportDialog:
         self.tree.bind("<<TreeviewSelect>>", lambda _e: self._show_place())
         self._fill_tree()
 
-        right = ttk.Frame(panes, padding=(10, 0, 0, 0))
+        right = ttk.Frame(panes, padding=px(10, 0, 0, 0))
         panes.add(right, weight=1)
         right.columnconfigure(1, weight=1)
-        self.place_caption = ttk.Label(right, text="Put it in:")
-        self.place_caption.grid(row=0, column=0, sticky="e", padx=4, pady=3)
+        self.place_caption = ttk.Label(right, text="Put it in", style="Form.TLabel")
+        self.place_caption.grid(row=0, column=0, sticky="w", padx=px(0, 16), pady=px(4))
         self.target_box = ttk.Combobox(right, state="readonly", width=52)
-        self.target_box.grid(row=0, column=1, sticky="ew", padx=4)
+        self.target_box.grid(row=0, column=1, sticky="ew", padx=px(4))
         self.target_box.bind("<<ComboboxSelected>>", lambda _e: self._place_changed())
-        ttk.Label(right, text="New group label:").grid(row=1, column=0, sticky="e", padx=4, pady=3)
+        ttk.Label(right, text="New group label", style="Form.TLabel").grid(row=1, column=0, sticky="w", padx=px(0, 16), pady=px(4))
         self.group_var = tk.StringVar(master=win)
-        ttk.Entry(right, textvariable=self.group_var, width=30).grid(row=1, column=1, sticky="w", padx=4)
+        ttk.Entry(right, textvariable=self.group_var, width=30).grid(row=1, column=1, sticky="w", padx=px(4))
         self.group_var.trace_add("write", lambda *_a: self._schedule())
-        ttk.Label(right, text="Name suffix:").grid(row=2, column=0, sticky="e", padx=4, pady=3)
+        ttk.Label(right, text="Name suffix", style="Form.TLabel").grid(row=2, column=0, sticky="w", padx=px(0, 16), pady=px(4))
         self.suffix_var = tk.StringVar(master=win, value=suffix)
-        ttk.Entry(right, textvariable=self.suffix_var, width=24).grid(row=2, column=1, sticky="w", padx=4)
+        ttk.Entry(right, textvariable=self.suffix_var, width=24).grid(row=2, column=1, sticky="w", padx=px(4))
         self.suffix_var.trace_add("write", lambda *_a: self._schedule())
         ttk.Label(
             right,
             text="Macros always get the suffix, so both add-ins can be loaded together; other "
             "names only when this add-in already uses them.",
             style="Muted.TLabel",
-            wraplength=420,
+            wraplength=px(420),
             justify="left",
-        ).grid(row=3, column=1, sticky="w", padx=4, pady=(0, 6))
+        ).grid(row=3, column=1, sticky="w", padx=px(4), pady=px(0, 6))
         preview = ttk.Frame(right)
-        preview.grid(row=4, column=0, columnspan=2, sticky="nsew", pady=(3, 0))
+        preview.grid(row=4, column=0, columnspan=2, sticky="nsew", pady=px(3, 0))
         right.rowconfigure(4, weight=1)
         self.preview = tk.Text(preview, wrap="word", height=18, state="disabled")
         psb = ttk.Scrollbar(preview, orient="vertical", command=self.preview.yview)
@@ -306,13 +307,13 @@ class ExportDialog:
             iid = next((k for k in self.checked if k.startswith("c:")), "")
         self._focused_control = iid or None
         if not iid:
-            self.place_caption.config(text="Put it in:")
+            self.place_caption.config(text="Put it in")
             self.target_box.config(values=[], state="disabled")
             self.target_box.set("")
             return
         control = self.controls[iid[2:]]
         targets = self._targets_of(iid)
-        self.place_caption.config(text=f"Put “{control.label or control.control_id}” in:")
+        self.place_caption.config(text=f"Put “{control.label or control.control_id}” in")
         self.target_box.config(values=[t.describe(self.show_part) for t in targets], state="readonly")
         index = self.where.get(iid, -1)
         if 0 <= index < len(targets):

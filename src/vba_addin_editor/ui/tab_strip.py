@@ -15,7 +15,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from vba_addin_editor.ui import theme
-from vba_addin_editor.ui.widgets import Tooltip
+from vba_addin_editor.ui.theme import px
+from vba_addin_editor.ui.widgets import Tooltip, icon
 
 DRAG_START_PX = 6
 MAX_TITLE = 28
@@ -39,18 +40,18 @@ class _Chip(tk.Frame):
         self.active = False
         self.hover = False
         self.drop = False
-        self.top_bar = tk.Frame(self, height=2)
+        self.top_bar = tk.Frame(self, height=px(2))
         self.top_bar.pack(side="top", fill="x")
         body = self.body = tk.Frame(self)
         body.pack(side="top", fill="both", expand=True)
-        self.tag = tk.Label(body, font=theme.TAG_FONT, width=5, pady=1)
-        self.tag.pack(side="left", padx=(10, 7), pady=6)
+        self.tag = tk.Label(body, font=theme.TAG_FONT, width=5, pady=px(1))
+        self.tag.pack(side="left", padx=px(12, 8), pady=px(7))
         title = info.title if len(info.title) <= MAX_TITLE else info.title[: MAX_TITLE - 1] + "…"
         self.title = tk.Label(body, text=title, font="TkDefaultFont", anchor="w")
         self.title.pack(side="left")
         # A dot while there are unsaved changes; the close button on hover (as browsers do).
         self.close_btn = tk.Label(body, text="", font="TkDefaultFont", width=2, cursor="hand2")
-        self.close_btn.pack(side="left", padx=(6, 6))
+        self.close_btn.pack(side="left", padx=px(8, 6))
         self.tooltip = Tooltip(self.title, info.tip)
         for widget in (self, body, self.tag, self.title, self.close_btn, self.top_bar):
             widget.bind("<Enter>", self._enter, add=True)
@@ -82,7 +83,8 @@ class _Chip(tk.Frame):
 
     def apply_palette(self) -> None:
         colors = theme.palette()
-        bg = colors.bg2 if self.active else colors.bg3 if (self.hover or self.drop) else colors.bg1
+        # Only the open tab is a surface (it joins the view below); the rest sit on the strip.
+        bg = colors.bg2 if self.active else colors.bg3 if (self.hover or self.drop) else colors.bg0
         for widget in (self, self.body):
             widget.configure(background=bg)
         bar = colors.accent if (self.active or self.drop) else bg
@@ -91,7 +93,7 @@ class _Chip(tk.Frame):
         self.tag.configure(
             text=self.info.extension.lstrip(".").upper() or "FILE", background=tag_bg, foreground=tag_fg
         )
-        self.title.configure(background=bg, foreground=colors.text if self.active else colors.muted)
+        self.title.configure(background=bg, foreground=colors.text if self.active else colors.faint)
         mark = self.mark()
         dirty_mark = mark in ("●", "⏳")
         self.close_btn.configure(
@@ -110,6 +112,7 @@ class TabStrip(tk.Frame):
         on_close: Callable[[str], object],
         on_move: Callable[[str, int], object],
         on_new: Callable[[], object],
+        on_trail: Callable[[], object] | None = None,
     ) -> None:
         colors = theme.palette()
         super().__init__(master, background=colors.bg0)
@@ -117,14 +120,28 @@ class TabStrip(tk.Frame):
         self.on_close = on_close
         self.on_move = on_move
         self.on_new = on_new
+        self.on_trail = on_trail
+        # Right end: the open file's folder (click: show it in Explorer). Packed first, so a
+        # narrow window shortens the tabs' row, not the folder.
+        self.trail = tk.Label(
+            self, text="", font=theme.SMALL_FONT, cursor="hand2", anchor="e", background=colors.bg0,
+            foreground=colors.faint,
+        )
+        self.trail.pack(side="right", padx=px(12, 14))
+        self.trail.bind("<Button-1>", lambda _e: self.on_trail() if self.on_trail is not None else None)
+        self.trail_tip = Tooltip(self.trail, "")
+        self.trail.bind("<Enter>", lambda _e: self._paint_trail(True), add=True)
+        self.trail.bind("<Leave>", lambda _e: self._paint_trail(False), add=True)
         self.row = tk.Frame(self, background=colors.bg0)
         self.row.pack(side="left", fill="y")
         self.new_btn = tk.Label(
-            self, text="+", font=theme.BOLD_FONT, width=3, cursor="hand2", background=colors.bg0,
+            self, text=icon("plus"), font=theme.ICON_SMALL_FONT, width=3, cursor="hand2", background=colors.bg0,
             foreground=colors.faint,
         )
-        self.new_btn.pack(side="left", padx=(4, 0))
+        self.new_btn.pack(side="left", padx=px(4, 0), fill="y")
         self.new_btn.bind("<Button-1>", lambda _e: self.on_new())
+        self.new_btn.bind("<Enter>", lambda _e: self.new_btn.configure(foreground=theme.palette().text), add=True)
+        self.new_btn.bind("<Leave>", lambda _e: self.new_btn.configure(foreground=theme.palette().faint), add=True)
         Tooltip(self.new_btn, "Open another add-in   Ctrl+O")
         self.line = tk.Frame(self, height=1, background=colors.border)
         self.chips: dict[str, _Chip] = {}
@@ -144,7 +161,7 @@ class TabStrip(tk.Frame):
             self.chips = {}
             for info in tabs:
                 chip = _Chip(self, info)
-                chip.pack(side="left", fill="y", padx=(0, 1))
+                chip.pack(side="left", fill="y", padx=px(0, 1))
                 self.chips[info.key] = chip
             self.order = keys
         self.active = active
@@ -153,11 +170,21 @@ class TabStrip(tk.Frame):
             chip.drop = key == self._drop
             chip.apply_palette()
 
+    def set_trail(self, text: str, tip: str = "") -> None:
+        """What the strip's right end says (the open file's folder)."""
+        self.trail.configure(text=text)
+        self.trail_tip.text = tip
+
+    def _paint_trail(self, hover: bool) -> None:
+        colors = theme.palette()
+        self.trail.configure(foreground=colors.muted if hover else colors.faint)
+
     def apply_palette(self) -> None:
         colors = theme.palette()
         self.configure(background=colors.bg0)
         self.row.configure(background=colors.bg0)
         self.new_btn.configure(background=colors.bg0, foreground=colors.faint)
+        self.trail.configure(background=colors.bg0, foreground=colors.faint)
         for chip in self.chips.values():
             chip.apply_palette()
 
@@ -204,7 +231,7 @@ class TabStrip(tk.Frame):
         drag = self._drag
         if drag is None:
             return
-        if not drag["moving"] and abs(event.x_root - drag["x"]) < DRAG_START_PX:
+        if not drag["moving"] and abs(event.x_root - drag["x"]) < px(DRAG_START_PX):
             return
         drag["moving"] = True
         self.configure(cursor="sb_h_double_arrow")

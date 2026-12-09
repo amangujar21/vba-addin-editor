@@ -20,6 +20,7 @@ from tkinter import messagebox, ttk
 
 from vba_addin_editor.services import removal_service as rm
 from vba_addin_editor.ui import theme
+from vba_addin_editor.ui.theme import px
 from vba_addin_editor.version import APP_NAME
 
 CHECKED, UNCHECKED, INCLUDED, LOCKED = "☑", "☐", "▣", "🔒"
@@ -38,16 +39,16 @@ class RemovalDialog:
         win = self.win = tk.Toplevel(root)
         win.title(title)
         win.transient(root)
-        win.geometry("1040x640")
-        buttons = ttk.Frame(win, padding=(10, 0, 10, 10))
+        win.geometry(theme.size(1040, 640, fit=win))
+        buttons = ttk.Frame(win, padding=px(20, 4, 20, 16))
         buttons.pack(fill="x", side="bottom")  # before the panes: a short window keeps these
-        ttk.Button(buttons, text="Cancel", command=win.destroy).pack(side="right", padx=4)
+        ttk.Button(buttons, text="Cancel", command=win.destroy).pack(side="right", padx=px(8, 0))
         self.delete_btn = ttk.Button(buttons, text="Delete", style="Accent.TButton", command=self.confirm)
         self.delete_btn.pack(side="right")
         self.count_label = ttk.Label(buttons, text="", style="Muted.TLabel")
         self.count_label.pack(side="left")
 
-        head = ttk.Frame(win, padding=(10, 10, 10, 4))
+        head = ttk.Frame(win, padding=px(20, 16, 20, 6))
         head.pack(fill="x", side="top")
         what = plan.controls[0].display if len(plan.controls) == 1 else f"{len(plan.controls)} controls"
         ttk.Label(head, text=f"Delete {what}", font=theme.BOLD_FONT).pack(side="left")
@@ -57,17 +58,17 @@ class RemovalDialog:
             "or formulas still use starts unticked and is marked ⚠. Nothing is written until Save File; "
             "Ctrl+Z brings it all back.",
             style="Muted.TLabel",
-            wraplength=1000,
+            wraplength=px(1000),
             justify="left",
-            padding=(10, 0, 10, 6),
+            padding=px(20, 0, 20, 8),
         ).pack(fill="x", side="top")
 
         panes = ttk.Panedwindow(win, orient="horizontal")
-        panes.pack(fill="both", expand=True, padx=10)
+        panes.pack(fill="both", expand=True, padx=px(10))
         left = ttk.Frame(panes)
         panes.add(left, weight=1)
         self.tree = ttk.Treeview(left, show="tree", selectmode="browse")
-        self.tree.column("#0", width=460, stretch=True)
+        self.tree.column("#0", width=px(460), stretch=True)
         sb = ttk.Scrollbar(left, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=sb.set)
         self.tree.pack(side="left", fill="both", expand=True)
@@ -75,7 +76,7 @@ class RemovalDialog:
         self.tree.bind("<Button-1>", self._on_click)
         self.tree.bind("<space>", lambda _e: self._toggle_focused())
         self.tree.bind("<<TreeviewSelect>>", lambda _e: self._show_details())
-        right = ttk.Frame(panes, padding=(10, 0, 0, 0))
+        right = ttk.Frame(panes, padding=px(10, 0, 0, 0))
         panes.add(right, weight=1)
         self.text = tk.Text(right, wrap="word", width=48, height=20, state="disabled")
         tsb = ttk.Scrollbar(right, orient="vertical", command=self.text.yview)

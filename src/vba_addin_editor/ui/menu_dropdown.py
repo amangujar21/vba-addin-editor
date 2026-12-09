@@ -23,7 +23,9 @@ from typing import Any
 from vba_addin_editor.services import ribbon_service as rs
 from vba_addin_editor.ui import theme
 from vba_addin_editor.ui.ribbon_preview import element_label
+from vba_addin_editor.ui.theme import px
 
+# Sizes in pixels at 96 DPI; the panels use them through px().
 ROW_H = 26
 SEP_H = 9
 PAD = 4  # above the first row
@@ -93,8 +95,8 @@ class DropPanel(tk.Frame):
         self.owner: rs.RibbonElement | None = None  # the control this panel drops from
         self.menu: rs.RibbonElement | None = None
         self.rows: list[Row] = []
-        self.width = MIN_W
-        self.height = FOOT_H
+        self.width = px(MIN_W)
+        self.height = px(FOOT_H)
         self.x = self.y = 0
         self.hover: tuple[str, int] | None = None  # ("row", i) | ("slot", k)
         self.chips: list[tuple[int, int, int, int, str, int]] = []  # x1, y1, x2, y2, kind, slot
@@ -130,15 +132,16 @@ class DropPanel(tk.Frame):
         designer = self.dropdown.designer
         self.owner, self.menu = owner, menu
         rows: list[Row] = []
-        y = PAD
+        row_h, sep_h = px(ROW_H), px(SEP_H)
+        y = px(PAD)
         label_w = macro_w = 0
         for element in menu_items(designer.elements, menu):
             local = rs.local_name(element.name)
             if local in ("menuSeparator", "separator"):
-                rows.append(Row(element, "separator", y, y + SEP_H))
-                y += SEP_H
+                rows.append(Row(element, "separator", y, y + sep_h))
+                y += sep_h
                 continue
-            row = Row(element, "submenu" if local in _SUBMENUS else "item", y, y + ROW_H, element_label(element) or local)
+            row = Row(element, "submenu" if local in _SUBMENUS else "item", y, y + row_h, element_label(element) or local)
             if row.kind == "item":
                 row.macro = rs.unescape(element.attr("onAction") or "").strip()
                 if row.macro:
@@ -149,13 +152,13 @@ class DropPanel(tk.Frame):
             rows.append(row)
             label_w = max(label_w, self._measure(row.label))
             macro_w = max(macro_w, self._measure(self._macro_text(row), theme.SMALL_FONT))
-            y += ROW_H
+            y += row_h
         if not rows:
-            rows.append(Row(None, "note", y, y + ROW_H, "Empty menu: add a macro below."))
-            y += ROW_H
+            rows.append(Row(None, "note", y, y + row_h, "Empty menu: add a macro below."))
+            y += row_h
         self.rows = rows
-        self.width = max(MIN_W, min(MAX_W, 34 + label_w + 28 + macro_w + 26))
-        self.height = y + 4 + FOOT_H
+        self.width = max(px(MIN_W), min(px(MAX_W), px(34 + 28 + 26) + label_w + macro_w))
+        self.height = y + px(4 + FOOT_H)
         if self.hover is not None and self.hover[0] == "row" and self.hover[1] >= len(rows):
             self.hover = None
 
@@ -187,11 +190,11 @@ class DropPanel(tk.Frame):
         for i, row in enumerate(self.rows):
             if row.kind == "separator":
                 middle = (row.top + row.bottom) // 2
-                canvas.create_line(30, middle, width - 8, middle, fill=colors.border_strong)
+                canvas.create_line(px(30), middle, width - px(8), middle, fill=colors.border_strong)
                 continue
             if row.kind == "note":
                 canvas.create_text(
-                    12, (row.top + row.bottom) // 2, anchor="w", text=row.label, font=theme.SMALL_FONT, fill=colors.faint
+                    px(12), (row.top + row.bottom) // 2, anchor="w", text=row.label, font=theme.SMALL_FONT, fill=colors.faint
                 )
                 continue
             element = row.element
@@ -202,16 +205,16 @@ class DropPanel(tk.Frame):
             if self.hover == ("row", i):
                 fill = colors.bg4
             if fill is not None:
-                canvas.create_rectangle(2, row.top, width - 3, row.bottom - 1, fill=fill, outline="")
+                canvas.create_rectangle(px(2), row.top, width - px(3), row.bottom - 1, fill=fill, outline="")
             middle = (row.top + row.bottom) // 2
-            self._icon(element, 10, middle)
-            canvas.create_text(34, middle, anchor="w", text=row.label, font="TkDefaultFont", fill=colors.text)
+            self._icon(element, px(10), middle)
+            canvas.create_text(px(34), middle, anchor="w", text=row.label, font="TkDefaultFont", fill=colors.text)
             if row.kind == "submenu":
-                canvas.create_text(width - 12, middle, anchor="e", text="›", font=theme.BOLD_FONT, fill=colors.muted)
+                canvas.create_text(width - px(12), middle, anchor="e", text="›", font=theme.BOLD_FONT, fill=colors.muted)
             elif row.state:
                 tone = {"ok": colors.faint, "missing": colors.warn, "none": colors.warn}[row.state]
                 canvas.create_text(
-                    width - 12, middle, anchor="e", text=self._macro_text(row), font=theme.SMALL_FONT, fill=tone
+                    width - px(12), middle, anchor="e", text=self._macro_text(row), font=theme.SMALL_FONT, fill=tone
                 )
         if self.hover is not None and self.hover[0] == "slot":
             self._draw_slot(self.hover[1])
@@ -221,16 +224,18 @@ class DropPanel(tk.Frame):
         colors = theme.palette()
         photo = self.dropdown.designer.photo_for(element)
         if photo is not None:
-            factor = max(photo.width(), photo.height()) // 16
+            factor = max(photo.width(), photo.height()) // px(16)
             shown = photo.subsample(factor) if factor > 1 else photo
             self.dropdown.keep(shown)
-            self.canvas.create_image(x + 7, middle, image=shown)
+            self.canvas.create_image(x + px(7), middle, image=shown)
             return
         local = rs.local_name(element.name)
         if local in ("checkBox", "toggleButton"):
-            self.canvas.create_rectangle(x + 1, middle - 6, x + 13, middle + 6, outline=colors.faint)
+            half = px(6)
+            self.canvas.create_rectangle(x + 1, middle - half, x + 1 + 2 * half, middle + half, outline=colors.faint)
             return
-        self.canvas.create_rectangle(x, middle - 7, x + 14, middle + 7, outline=colors.border_strong, fill=colors.bg4)
+        half = px(7)
+        self.canvas.create_rectangle(x, middle - half, x + 2 * half, middle + half, outline=colors.border_strong, fill=colors.bg4)
 
     def slot_y(self, slot: int) -> int:
         items = self.items()
@@ -241,10 +246,10 @@ class DropPanel(tk.Frame):
     def _chip(self, x: int, middle: int, text: str, kind: str, slot: int, *, solid: bool, right: bool = False) -> int:
         """Draw a chip at ``x`` (its right edge when ``right``); returns the x past it."""
         colors = theme.palette()
-        width = self._measure(text, theme.SMALL_FONT) + 14
+        width = self._measure(text, theme.SMALL_FONT) + px(14)
         x1 = x - width if right else x
         x2 = x1 + width
-        y1, y2 = middle - 9, middle + 9
+        y1, y2 = middle - px(9), middle + px(9)
         if solid:
             self.canvas.create_rectangle(x1, y1, x2, y2, fill=colors.accent, outline=colors.accent)
             self.canvas.create_text((x1 + x2) // 2, middle, text=text, font=theme.SMALL_FONT, fill=colors.on_accent)
@@ -258,19 +263,19 @@ class DropPanel(tk.Frame):
         """The line between two rows, with what can be added there."""
         colors = theme.palette()
         y = self.slot_y(slot)
-        self.canvas.create_line(6, y, self.width - 6, y, fill=colors.accent, width=2)
-        x = self.width - 8
+        self.canvas.create_line(px(6), y, self.width - px(6), y, fill=colors.accent, width=px(2))
+        x = self.width - px(8)
         for kind, text in reversed(CHIPS):
-            x = self._chip(x, y, text, kind, slot, solid=True, right=True) - 4
+            x = self._chip(x, y, text, kind, slot, solid=True, right=True) - px(4)
 
     def _draw_footer(self) -> None:
         colors = theme.palette()
-        top = self.height - FOOT_H
+        top = self.height - px(FOOT_H)
         self.canvas.create_line(0, top, self.width, top, fill=colors.border)
-        x = 10
+        x = px(10)
         slot = len(self.items())
         for kind, text in CHIPS:
-            x = self._chip(x, top + FOOT_H // 2, text, kind, slot, solid=False) + 6
+            x = self._chip(x, top + px(FOOT_H) // 2, text, kind, slot, solid=False) + px(6)
 
     # -- pointer -----------------------------------------------------------------
 
@@ -282,7 +287,7 @@ class DropPanel(tk.Frame):
         items = self.items()
         if 0 <= x < self.width and len(items) > 1:
             for slot in range(len(items)):
-                if abs(y - self.slot_y(slot)) <= HOT and not (slot == 0 and y < self.slot_y(0) - 1):
+                if abs(y - self.slot_y(slot)) <= px(HOT) and not (slot == 0 and y < self.slot_y(0) - 1):
                     return ("slot", slot)
         return next(
             (("row", i) for i, row in enumerate(self.rows) if row.top <= y < row.bottom and row.element is not None),
@@ -351,7 +356,9 @@ class DropPanel(tk.Frame):
         row = self.rows[index]
         var = tk.StringVar(master=self, value=row.label)
         entry = ttk.Entry(self.canvas, textvariable=var)
-        self.canvas.create_window(30, row.top + 2, anchor="nw", window=entry, width=self.width - 60, height=ROW_H - 4)
+        self.canvas.create_window(
+            px(30), row.top + px(2), anchor="nw", window=entry, width=self.width - px(60), height=px(ROW_H - 4)
+        )
         self._rename = entry
         done = {"finished": False}
 
@@ -386,15 +393,15 @@ class MacroPicker(tk.Frame):
     """A filterable list of the macros a button can run, plus "new macro" for a name that is not one."""
 
     def __init__(self, dropdown: MenuDropdown) -> None:
-        super().__init__(dropdown.host, highlightthickness=1, bd=0, padx=8, pady=8)
+        super().__init__(dropdown.host, highlightthickness=1, bd=0, padx=px(8), pady=px(8))
         self.dropdown = dropdown
         self.title = tk.Label(self, anchor="w", font=theme.SMALL_BOLD_FONT)
         self.title.pack(fill="x", side="top")
         self.var = tk.StringVar(master=self)
         self.entry = ttk.Entry(self, textvariable=self.var, width=36)
-        self.entry.pack(fill="x", side="top", pady=(6, 6))
+        self.entry.pack(fill="x", side="top", pady=px(6, 6))
         self.hint = tk.Label(self, anchor="w", font=theme.SMALL_FONT, text="Enter adds  ·  Esc cancels")
-        self.hint.pack(fill="x", side="bottom", pady=(6, 0))
+        self.hint.pack(fill="x", side="bottom", pady=px(6, 0))
         self.list = tk.Listbox(
             self, height=10, activestyle="none", exportselection=False, highlightthickness=0, bd=0,
             font="TkDefaultFont",
@@ -435,9 +442,9 @@ class MacroPicker(tk.Frame):
         self.var.set(initial)
         self.fill()
         host = self.dropdown.host
-        width, height = 320, 300
-        x = max(4, min(x, host.winfo_width() - width - 4)) if host.winfo_width() > width else 4
-        y = max(4, min(y, host.winfo_height() - height - 4)) if host.winfo_height() > height else 4
+        width, height, edge = px(320, 300, 4)
+        x = max(edge, min(x, host.winfo_width() - width - edge)) if host.winfo_width() > width else edge
+        y = max(edge, min(y, host.winfo_height() - height - edge)) if host.winfo_height() > height else edge
         self.place(x=x, y=y, width=width, height=height)
         self.lift()
         self.entry.focus_set()
@@ -630,7 +637,7 @@ class MenuDropdown:
         """Where the panel of ``level`` goes, in the designer's coordinates."""
         host = self.host
         panel = self.panels[level]
-        host_w = max(host.winfo_width(), panel.width + 8)
+        host_w = max(host.winfo_width(), panel.width + px(8))
         host_h = max(host.winfo_height(), 1)
         if level == 0:
             box = self.designer.preview.cell_box(owner.index)
@@ -639,19 +646,19 @@ class MenuDropdown:
             canvas = self.designer.preview.canvas
             ox = canvas.winfo_rootx() - host.winfo_rootx()
             oy = canvas.winfo_rooty() - host.winfo_rooty()
-            x, y = ox + box[0], oy + box[3] + 2
+            x, y = ox + box[0], oy + box[3] + px(2)
         else:
             parent = self.panels[level - 1]
             index = parent.row_for(owner)
             if index is None:
                 return None
-            x = parent.x + parent.width - 2
-            if x + panel.width + 4 > host_w:
-                x = parent.x - panel.width + 2
-            y = parent.y + parent.rows[index].top - PAD
-        x = max(2, min(x, host_w - panel.width - 4))
-        if y + panel.height + 4 > host_h:
-            y = max(2, host_h - panel.height - 4)
+            x = parent.x + parent.width - px(2)
+            if x + panel.width + px(4) > host_w:
+                x = parent.x - panel.width + px(2)
+            y = parent.y + parent.rows[index].top - px(PAD)
+        x = max(px(2), min(x, host_w - panel.width - px(4)))
+        if y + panel.height + px(4) > host_h:
+            y = max(px(2), host_h - panel.height - px(4))
         return x, y
 
     # -- what the panels ask for ----------------------------------------------------
@@ -713,9 +720,9 @@ class MenuDropdown:
         )
 
     def _beside(self, panel: DropPanel) -> int:
-        right = panel.x + panel.width + 6
-        if right + 320 > self.host.winfo_width():
-            return max(4, panel.x - 326)
+        right = panel.x + panel.width + px(6)
+        if right + px(320) > self.host.winfo_width():
+            return max(px(4), panel.x - px(326))
         return right
 
     def pick_macro(self, title: str, x: int, y: int, on_pick: Callable[[str, str], Any], initial: str = "") -> None:

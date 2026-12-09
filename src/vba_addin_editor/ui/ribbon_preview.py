@@ -17,11 +17,12 @@ from tkinter import ttk
 from vba_addin_editor.services import ribbon_service as rs
 from vba_addin_editor.ui import theme
 
+# Sizes in 96-DPI pixels: show() scales the finished drawing to the screen.
 TAB_ROW = 28  # the strip of tab names
 ROW = 22  # one of the three rows a group body holds
 ROWS = 3
 GROUP_LABEL = 20
-PAD = 10
+PAD = 18  # the views' left edge (main_window.EDGE)
 LARGE_ICON = 28
 SMALL_ICON = 14
 MAX_LARGE_TEXT = 76  # a large button's label wraps past this width
@@ -75,7 +76,9 @@ class RibbonPreview(ttk.Frame):
         self.on_add = on_add  # (group index, x_root, y_root)
         self.on_context = on_context  # (element index, x_root, y_root)
         self.on_scroll = on_scroll
-        self.canvas = tk.Canvas(self, height=HEIGHT, highlightthickness=0, cursor="hand2")
+        # Laid out in 96-DPI pixels (the constants above, _measure), then
+        # scaled to the screen in one step at the end of show().
+        self.canvas = tk.Canvas(self, height=theme.px(HEIGHT), highlightthickness=0, cursor="hand2")
         self.hsb = ttk.Scrollbar(self, orient="horizontal", command=self.canvas.xview)
         self.canvas.configure(xscrollcommand=theme.autohide(self.hsb, side="bottom", fill="x"))
         self.canvas.pack(side="top", fill="x")
@@ -100,7 +103,8 @@ class RibbonPreview(ttk.Frame):
     # -- drawing ---------------------------------------------------------------
 
     def _measure(self, text: str, font: str = theme.SMALL_FONT) -> int:
-        return int(self.tk.call("font", "measure", font, text))
+        """Width of ``text`` in 96-DPI pixels, like every coordinate before show() scales them."""
+        return round(int(self.tk.call("font", "measure", font, text)) / theme.scale())
 
     def show(
         self,
@@ -131,7 +135,7 @@ class RibbonPreview(ttk.Frame):
                 fill=colors.text if current else colors.faint,
             )
             if current:
-                canvas.create_line(x, TAB_ROW - 2, x + width, TAB_ROW - 2, fill=colors.accent, width=2)
+                canvas.create_line(x, TAB_ROW - 2, x + width, TAB_ROW - 2, fill=colors.accent, width=theme.px(2))
             self._hits.append((x - 6, 0, x + width + 6, TAB_ROW, item.index))
             x += width + 22
         canvas.create_line(0, TAB_ROW, 20000, TAB_ROW, fill=colors.border)
@@ -143,7 +147,10 @@ class RibbonPreview(ttk.Frame):
             )
         else:
             total = max(total, self._draw_tab(elements, tab, selected, image_for))
-        canvas.configure(scrollregion=(0, 0, total + PAD, HEIGHT))
+        scale = theme.scale()
+        if scale != 1:
+            canvas.scale("all", 0, 0, scale, scale)
+        canvas.configure(scrollregion=(0, 0, theme.px(total + PAD), theme.px(HEIGHT)))
         self._center()
 
     def _draw_tab(self, elements, tab, selected, image_for) -> int:
@@ -309,7 +316,7 @@ class RibbonPreview(ttk.Frame):
         canvas = self.canvas
         if photo is not None:
             shown = photo
-            factor = max(photo.width(), photo.height()) // size
+            factor = max(photo.width(), photo.height()) // theme.px(size)
             if factor > 1:
                 shown = photo.subsample(factor)
             self._photos.append(shown)
@@ -329,9 +336,9 @@ class RibbonPreview(ttk.Frame):
         view = self.canvas.winfo_width()
         if total <= view or view <= 1:
             return
-        left, right = self._focus_box
+        left, right = (theme.px(edge) for edge in self._focus_box)
         first = self.canvas.canvasx(0)
-        if left < first + PAD or right > first + view - PAD:
+        if left < first + theme.px(PAD) or right > first + view - theme.px(PAD):
             self.canvas.xview_moveto(max(left - view / 3, 0) / total)
 
     def cell_box(self, index: int) -> tuple[int, int, int, int] | None:
@@ -340,19 +347,25 @@ class RibbonPreview(ttk.Frame):
         if box is None:
             return None
         shift = int(self.canvas.canvasx(0))
-        return box[0] - shift, box[1], box[2] - shift, box[3]
+        x1, y1, x2, y2 = (theme.px(edge) for edge in box)
+        return x1 - shift, y1, x2 - shift, y2
 
     # -- picking ---------------------------------------------------------------
 
     def add_at(self, x: int, y: int) -> int | None:
         """The group whose "+" is at widget coordinates (x, y)."""
-        cx, cy = self.canvas.canvasx(x), self.canvas.canvasy(y)
+        cx, cy = self._layout_point(x, y)
         return next((i for x1, y1, x2, y2, i in self._adds if x1 <= cx < x2 and y1 <= cy < y2), None)
 
     def element_at(self, x: int, y: int) -> int | None:
         """Index of the element drawn at widget coordinates (x, y)."""
-        cx, cy = self.canvas.canvasx(x), self.canvas.canvasy(y)
+        cx, cy = self._layout_point(x, y)
         return next((i for x1, y1, x2, y2, i in self._hits if x1 <= cx < x2 and y1 <= cy < y2), None)
+
+    def _layout_point(self, x: int, y: int) -> tuple[float, float]:
+        """Widget coordinates as the 96-DPI layout's (where the hit boxes are)."""
+        scale = theme.scale()
+        return self.canvas.canvasx(x) / scale, self.canvas.canvasy(y) / scale
 
     def _on_click(self, event) -> None:
         group = self.add_at(event.x, event.y)

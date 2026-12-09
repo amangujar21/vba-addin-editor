@@ -88,7 +88,10 @@ from vba_addin_editor.ui.ribbon_dialogs import (
     choose,
 )
 from vba_addin_editor.ui.search_dialog import ProjectSearchDialog
+from vba_addin_editor.ui.theme import px
 from vba_addin_editor.ui.widgets import (
+    CommandBox,
+    EmptyState,
     RailButton,
     Sidebar,
     Spinner,
@@ -138,8 +141,10 @@ _PROC_DECL = re.compile(
     re.IGNORECASE,
 )
 CURSOR_FOLLOW_MS = 150
-HEADER_PATH_MIN_WIDTH = 1440  # narrower: the folder path moves to the file name tooltip
-HEADER_COMMAND_MIN_WIDTH = 1100  # narrower: the command box becomes a search icon
+HEADER_COMMAND_MIN_WIDTH = 1000  # narrower: the command box becomes a search icon
+EDGE = 18  # left edge of every view's content: breadcrumbs, the ribbon preview, its form
+WELCOME_WIDTH = 600  # the start screen's column, px
+WELCOME_EDGE = 12  # its left edge inside that column (room for the recent rows' hover fill)
 OUTLINE_REFRESH_MS = 400
 # Badge in the PROCEDURES list; short so the narrow column never truncates it.
 OUTLINE_MARKS = {"Sub": "", "Function": "fn", "Property Get": "get", "Property Let": "let", "Property Set": "set"}
@@ -246,8 +251,11 @@ class MainWindow(TabsMixin):
             enable_source_disk_cache(appdata_root() / "source-cache" / f"pyopenvba-{PYOPENVBA_PIN}")
 
         root.title(APP_NAME)
-        root.geometry("1280x800")
-        root.minsize(820, 520)
+        # Sized before it is themed: a withdrawn window drops a size given after
+        # Tk's idle tasks have run (theme.measure_screen).
+        theme.measure_screen(root)
+        root.geometry(theme.size(1280, 800, fit=root))
+        root.minsize(*theme.window_size(820, 520, fit=root))
         # Before any widget exists: classic Tk widgets read the option database once.
         theme.apply_theme(root, self.settings.theme, self.settings.editor_font_size)
         theme.set_title_bar(root)
@@ -304,11 +312,11 @@ class MainWindow(TabsMixin):
         return "break"
 
     def _build_menu(self) -> None:
-        self.header = ttk.Frame(self.root, style="Chrome.TFrame", padding=(10, 6, 8, 6))
+        self.header = ttk.Frame(self.root, style="Chrome.TFrame", padding=px(10, 7, 10, 7))
         self.header.pack(fill="x", side="top")
         self.header_line = ttk.Frame(self.root, style="Line.TFrame", height=1)
         self.header_line.pack(fill="x", side="top")
-        ttk.Label(self.header, text="V", style="Logo.TLabel").pack(side="left", padx=(2, 10))
+        ttk.Label(self.header, text="V", style="Logo.TLabel").pack(side="left", padx=px(4, 12))
         self._header_buttons: list[ttk.Menubutton] = []
         self._menus: list[tk.Menu] = []
         self._sidebars: list[Sidebar] = []
@@ -469,75 +477,52 @@ class MainWindow(TabsMixin):
         self._last_result = None
 
     def _build_toolbar(self) -> None:
-        """File identity, the command box and the save actions, in the header."""
+        """The header's middle and right: the command box, then Office's state, changes and Save.
+
+        The open file's name is its tab; its folder is at the tab strip's right end.
+        """
         bar = self.header
         colors = theme.palette()
         self.save_btn = ttk.Button(
-            bar, text="Save   Ctrl+S", style="Accent.TButton", command=self.save, state="disabled", takefocus=False
+            bar, text="Save", style="Accent.TButton", command=self.save, state="disabled", takefocus=False
         )
+        Tooltip(self.save_btn, "Save File   Ctrl+S")
         self.review_btn = ttk.Button(
             bar, text="", style="Changes.TButton", command=self.review_changes, state="disabled", takefocus=False
         )
         Tooltip(self.review_btn, "Review changes")
-        self.file_label = ttk.Label(bar, text="", style="Title.TLabel")
-        self.file_label.pack(side="left", padx=(14, 0))
-        self.path_label = ttk.Label(bar, text="", style="Path.TLabel")
         # Whether the Office host that would load the file is running.
-        self.host_pill = tk.Frame(
-            bar,
-            background=colors.bg0,
-            highlightthickness=1,
-            highlightbackground=colors.border_strong,
-            highlightcolor=colors.border_strong,
-        )
+        self.host_pill = tk.Frame(bar, background=colors.bg0, highlightthickness=0)
         self.host_dot = tk.Label(
             self.host_pill, text="●", font=theme.SMALL_FONT, background=colors.bg0, foreground=colors.ok
         )
-        self.host_dot.pack(side="left", padx=(7, 3))
+        self.host_dot.pack(side="left", padx=px(0, 5))
         self.host_text = tk.Label(
             self.host_pill, text="", font=theme.SMALL_FONT, background=colors.bg0, foreground=colors.muted
         )
-        self.host_text.pack(side="left", padx=(0, 8), pady=1)
-        self.command_btn = ttk.Button(
-            bar,
-            text="Search modules, code or commands" + " " * 8 + "Ctrl+K",
-            style="Command.TButton",
-            width=42,
-            command=lambda: self.open_command_palette(),
-            takefocus=False,
+        self.host_text.pack(side="left", pady=px(1))
+        self.command_btn = CommandBox(
+            bar, "Search modules, code or commands", "Ctrl+K", lambda: self.open_command_palette()
         )
         # Last: when the header is narrow, the command box gives way first.
-        self.command_btn.pack(side="left", expand=True, padx=12)
-        self._command_text = str(self.command_btn.cget("text"))
-        self.file_tip = Tooltip(self.file_label, "")
+        self.command_btn.pack(side="left", expand=True, padx=px(16))
         bar.bind("<Configure>", lambda _e: self._fit_header(), add=True)
 
     def _fit_header(self) -> None:
-        """Like the mockup on small screens: drop the folder path, then shrink the command box."""
-        width = self.header.winfo_width()
-        if self.draft is not None and width >= HEADER_PATH_MIN_WIDTH:
-            if not self.path_label.winfo_manager() and self.save_btn.winfo_manager():
-                self.path_label.pack(side="left", padx=(8, 0), after=self.file_label)
-        elif self.path_label.winfo_manager():
-            self.path_label.pack_forget()
-        compact = width < HEADER_COMMAND_MIN_WIDTH
-        self.command_btn.configure(
-            text=icon("search") if compact else self._command_text,
-            width=0 if compact else 42,
-            style="CommandIcon.TButton" if compact else "Command.TButton",
-        )
+        """On a narrow window the command box shrinks to its search icon."""
+        self.command_btn.set_compact(self.header.winfo_width() < px(HEADER_COMMAND_MIN_WIDTH))
 
     def _show_header_actions(self, show: bool) -> None:
-        """Path, host state, changes and Save appear once a file is open."""
-        right = (self.save_btn, self.review_btn)
+        """Office's state, changes and Save appear once a file is open."""
+        right = (self.save_btn, self.review_btn, self.host_pill)
         if not show:
-            for widget in (*right, self.path_label, self.host_pill):
+            for widget in right:
                 widget.pack_forget()
         elif not self.save_btn.winfo_manager():
-            # Packed ahead of the labels: when the header is narrow the file name gives way, not Save.
-            self.save_btn.pack(side="right", padx=(6, 0), before=self.file_label)
-            self.review_btn.pack(side="right", padx=(6, 0), before=self.file_label)
-            self.host_pill.pack(side="left", padx=(10, 0), after=self.file_label)
+            # Packed ahead of the command box: when the header is narrow the box gives way, not Save.
+            self.save_btn.pack(side="right", padx=px(4, 0), before=self.command_btn)
+            self.review_btn.pack(side="right", padx=px(10, 0), before=self.command_btn)
+            self.host_pill.pack(side="right", padx=px(6, 0), before=self.command_btn)
             self._fit_header()
 
     def _build_panes(self) -> None:
@@ -545,7 +530,7 @@ class MainWindow(TabsMixin):
         self._build_tab_strip()
         self.tab_strip_line.configure(background=theme.palette().border)
         # The activity rail picks the view; the notebook keeps the pages but shows no tabs.
-        self.rail = ttk.Frame(self.root, style="Chrome.TFrame", padding=(0, 6, 0, 6))
+        self.rail = ttk.Frame(self.root, style="Chrome.TFrame", padding=px(0, 6, 0, 6))
         self.rail.pack(side="left", fill="y")
         self.rail_line = ttk.Frame(self.root, style="Line.TFrame", width=1)
         self.rail_line.pack(side="left", fill="y")
@@ -573,16 +558,16 @@ class MainWindow(TabsMixin):
         self.editor_notebook.bind("<<NotebookTabChanged>>", lambda _e: self._on_view_changed(), add=True)
         self._build_rail()
         self._build_welcome()
-        self.banner = ttk.Label(self.root, text="", style="Banner.TLabel", padding=(14, 7))
+        self.banner = ttk.Label(self.root, text="", style="Banner.TLabel", padding=px(14, 7))
         # Shown while a save waits for the Office host to release the file.
         colors = theme.palette()
-        self.wait_bar = ttk.Frame(self.root, padding=(14, 6, 10, 6), style="Banner.TFrame")
+        self.wait_bar = ttk.Frame(self.root, padding=px(14, 6, 10, 6), style="Banner.TFrame")
         self.wait_spinner = Spinner(self.wait_bar, background=colors.banner_bg, color=colors.warn)
-        self.wait_spinner.pack(side="left", padx=(0, 10))
+        self.wait_spinner.pack(side="left", padx=px(0, 10))
         self.wait_title = ttk.Label(self.wait_bar, text="", style="BannerBold.TLabel")
         self.wait_title.pack(side="left")
         self.wait_label = ttk.Label(self.wait_bar, text="", style="Banner.TLabel")
-        self.wait_label.pack(side="left", padx=(6, 0))
+        self.wait_label.pack(side="left", padx=px(6, 0))
         self.wait_cancel_btn = ttk.Button(
             self.wait_bar, text="Cancel auto-save", style="Banner.TButton", command=self.cancel_queued_save
         )
@@ -592,7 +577,7 @@ class MainWindow(TabsMixin):
             text="Keep this window open · edits made meanwhile are reviewed again",
             style="BannerSub.TLabel",
         )
-        self.wait_sub.pack(side="left", padx=(14, 0))
+        self.wait_sub.pack(side="left", padx=px(14, 0))
         self._install_ribbon_actions()
 
     def _build_rail(self) -> None:
@@ -606,16 +591,16 @@ class MainWindow(TabsMixin):
         self.rail_buttons: list[RailButton] = []
         for index, (name, tip) in enumerate(views):
             button = RailButton(self.rail, icon(name), tip, lambda i=index: self._show_view(i))
-            button.pack(side="top", pady=1)
+            button.pack(side="top", pady=px(1))
             self.rail_buttons.append(button)
         self._rail_extra = [
             RailButton(self.rail, icon("search"), "Find in project  Ctrl+Shift+F", self.project_search),
             RailButton(self.rail, icon("history"), "Backups", self.backup_browser),
         ]
         for button in self._rail_extra:
-            button.pack(side="top", pady=1)
+            button.pack(side="top", pady=px(1))
         settings = RailButton(self.rail, icon("gear"), "Settings", lambda: self._post_settings_menu(settings))
-        settings.pack(side="bottom", pady=1)
+        settings.pack(side="bottom", pady=px(1))
         self._rail_extra.append(settings)
         menu = self.settings_menu = tk.Menu(self.rail, tearoff=0)
         self._menus.append(menu)
@@ -699,7 +684,7 @@ class MainWindow(TabsMixin):
         return side, side.tree
 
     def _crumb_bar(self, parent):
-        bar = ttk.Frame(parent, style="Editor.TFrame", padding=(14, 4, 8, 4))
+        bar = ttk.Frame(parent, style="Editor.TFrame", padding=px(EDGE, 5, 10, 5))
         bar.pack(fill="x", side="top")
         ttk.Frame(parent, style="Line.TFrame", height=1).pack(fill="x", side="top")
         return bar
@@ -707,33 +692,31 @@ class MainWindow(TabsMixin):
     def _build_welcome(self) -> None:
         """What a first-time user sees until a file is open: one clear thing to do."""
         self.welcome = ttk.Frame(self.root, style="Editor.TFrame")
-        inner = ttk.Frame(self.welcome, style="Editor.TFrame")
-        inner.place(relx=0.5, rely=0.44, anchor="center")
-        ttk.Label(inner, text="V", style="LogoBig.TLabel").pack(anchor="w")
-        ttk.Label(inner, text="Open an add-in", style="EditorHero.TLabel").pack(anchor="w", pady=(18, 0))
+        inner = self.welcome_inner = ttk.Frame(self.welcome, style="Editor.TFrame", width=px(WELCOME_WIDTH))
+        inner.place(relx=0.5, rely=0.42, anchor="center")
+        # One left edge for everything: the recent rows need inner padding for their hover fill.
+        edge = px(WELCOME_EDGE)
+        ttk.Label(inner, text="V", style="LogoBig.TLabel").pack(anchor="w", padx=(edge, 0))
+        ttk.Label(inner, text="Open an add-in", style="EditorHero.TLabel").pack(anchor="w", padx=(edge, 0), pady=px(20, 0))
         # Text set by _show_welcome: it depends on the backup setting.
-        self.welcome_note = ttk.Label(inner, style="EditorMuted.TLabel", justify="left", wraplength=540)
-        self.welcome_note.pack(anchor="w", pady=(4, 20))
-        colors = theme.palette()
-        self.welcome_card = tk.Frame(
-            inner, background=colors.bg2, highlightthickness=1, highlightbackground=colors.border_strong
+        self.welcome_note = ttk.Label(
+            inner, style="EditorMuted.TLabel", justify="left", wraplength=px(WELCOME_WIDTH) - 2 * edge
         )
-        self.welcome_card.pack(fill="x")
-        card = ttk.Frame(self.welcome_card, style="Editor.TFrame", padding=(26, 22))
-        card.pack(fill="x")
+        self.welcome_note.pack(anchor="w", padx=(edge, 0), pady=px(6, 22))
+        buttons = ttk.Frame(inner, style="Editor.TFrame")
+        buttons.pack(anchor="w", padx=(edge, 0))
+        open_btn = ttk.Button(buttons, text="Open file…", style="Accent.TButton", command=self.open_file)
+        open_btn.pack(side="left")
+        Tooltip(open_btn, "Ctrl+O")
+        new_btn = ttk.Button(buttons, text="New add-in…", style="EditorGhost.TButton", command=self.new_file)
+        new_btn.pack(side="left", padx=px(8, 0))
+        Tooltip(new_btn, "Ctrl+N")
         ttk.Label(
-            card, text="Open an .xlam, .ppam or .pptm file, or start a new one", style="EditorFaint.TLabel"
-        ).pack()
-        buttons = ttk.Frame(card, style="Editor.TFrame")
-        buttons.pack(pady=(12, 0))
-        ttk.Button(
-            buttons, text="Open file   Ctrl+O", style="Accent.TButton", padding=(16, 6), command=self.open_file
-        ).pack(side="left")
-        ttk.Button(buttons, text="New add-in   Ctrl+N", style="EditorGhost.TButton", command=self.new_file).pack(
-            side="left", padx=(8, 0)
-        )
-        self.welcome_recent = ttk.Frame(inner, style="Editor.TFrame", width=540)
-        self.welcome_recent.pack(fill="x", pady=(24, 0))
+            inner, text="Ctrl+O  open    ·    Ctrl+N  new add-in    ·    Ctrl+K  any command",
+            style="EditorFaint.TLabel",
+        ).pack(anchor="w", padx=(edge, 0), pady=px(12, 0))
+        self.welcome_recent = ttk.Frame(inner, style="Editor.TFrame", width=px(WELCOME_WIDTH))
+        self.welcome_recent.pack(fill="x", pady=px(34, 0))
         self.welcome.place(in_=self.editor_notebook, x=0, y=0, relwidth=1, relheight=1)
 
     def _show_welcome(self, show: bool) -> None:
@@ -747,8 +730,8 @@ class MainWindow(TabsMixin):
         self.rail_line.pack_forget()
         backup_note = " The original is kept as a backup when you save." if self.settings.auto_backup else ""
         self.welcome_note.config(
-            text="Edit VBA and ribbon XML inside .xlam, .ppam and .pptm files — in place, "
-            "without the VBA editor. Office does not need to be installed or running." + backup_note
+            text="Edit the VBA and ribbon XML inside .xlam, .ppam and .pptm files in place, "
+            "without the VBA editor. Office doesn't need to be installed or running." + backup_note
         )
         for child in self.welcome_recent.winfo_children():
             child.destroy()
@@ -756,8 +739,9 @@ class MainWindow(TabsMixin):
         colors = theme.palette()
         if recent:
             ttk.Label(self.welcome_recent, text="RECENT", style="EditorCaption.TLabel").pack(
-                anchor="w", pady=(0, 6), padx=(10, 0)
+                anchor="w", pady=px(0, 6), padx=px(WELCOME_EDGE, 0)
             )
+            ttk.Frame(self.welcome_recent, style="Line.TFrame", height=1).pack(fill="x", padx=px(WELCOME_EDGE, 0))
         for path in recent[:5]:
             row = tk.Frame(self.welcome_recent, background=colors.bg2)
             row.pack(fill="x")
@@ -769,15 +753,19 @@ class MainWindow(TabsMixin):
                 width=6,
                 background=tag_bg,
                 foreground=tag_fg,
-                pady=2,
+                pady=px(2),
             )
-            tag.pack(side="left", padx=(10, 12), pady=8)
-            name = tk.Label(row, text=path.name, font=theme.BOLD_FONT, background=colors.bg2, foreground=colors.text)
+            tag.pack(side="left", padx=px(WELCOME_EDGE, 12), pady=px(9))
+            # A fixed name column, so the folders below one another start at one edge.
+            name = tk.Label(
+                row, text=_shorten(path.name, 26), font=theme.BOLD_FONT, background=colors.bg2,
+                foreground=colors.text, width=22, anchor="w",
+            )
             name.pack(side="left")
             when = tk.Label(
                 row, text=_when(path), font=theme.SMALL_FONT, background=colors.bg2, foreground=colors.faint
             )
-            when.pack(side="right", padx=(12, 10))
+            when.pack(side="right", padx=px(12, WELCOME_EDGE))
             where = tk.Label(
                 row,
                 text=_shorten(str(path.parent), 44),
@@ -786,7 +774,7 @@ class MainWindow(TabsMixin):
                 foreground=colors.faint,
                 anchor="w",
             )
-            where.pack(side="left", padx=(12, 0), fill="x", expand=True)
+            where.pack(side="left", padx=px(12, 0), fill="x", expand=True)
             hover_row([row, name, where, when], colors.bg2, colors.bg3, lambda p=path: self.open_recent(p))
         self.welcome.place(in_=self.editor_notebook, x=0, y=0, relwidth=1, relheight=1)
         self.welcome.lift()
@@ -866,12 +854,10 @@ class MainWindow(TabsMixin):
         for side in self._sidebars:
             side.apply_palette()
         self.form_designer.apply_palette()
-        self.host_pill.configure(
-            background=colors.bg0, highlightbackground=colors.border_strong, highlightcolor=colors.border_strong
-        )
+        self.host_pill.configure(background=colors.bg0)
+        self.command_btn.apply_palette()
         self.host_text.configure(background=colors.bg0)
         self.host_dot.configure(background=colors.bg0)
-        self.welcome_card.configure(background=colors.bg2, highlightbackground=colors.border_strong)
         self.ribbon_designer.apply_palette()
         self.tab_strip.apply_palette()
         self.tab_strip_line.configure(background=colors.border)
@@ -955,7 +941,7 @@ class MainWindow(TabsMixin):
             label="Import UserForm from Another Add-in…", command=self.import_userform
         )
         # Two lists share the sidebar: the modules, and the procedures of the open one.
-        side = ttk.Frame(panes, width=264)
+        side = ttk.Frame(panes, width=px(264))
         side.pack_propagate(False)
         lists = ttk.Panedwindow(side, orient="vertical")
         lists.pack(fill="both", expand=True)
@@ -972,7 +958,7 @@ class MainWindow(TabsMixin):
         outline, self.outline = self._build_sidebar(
             lists, "PROCEDURES", add=self.add_procedure, add_tip="New Sub in this module"
         )
-        self.outline.column("badge", width=44, anchor="e")
+        self.outline.column("badge", width=px(44), anchor="e")
         self.outline.bind("<<TreeviewSelect>>", self._on_outline_selected)
         self.outline.bind("<Button-3>", self._on_outline_right_click)
         self.outline_menu = tk.Menu(self.root, tearoff=0)
@@ -998,18 +984,18 @@ class MainWindow(TabsMixin):
         bar = self._crumb_bar(main)
         self.crumb_group = ttk.Label(bar, text="", style="Crumb.TLabel")
         self.crumb_group.pack(side="left")
-        ttk.Label(bar, text=icon("right"), style="CrumbSep.TLabel").pack(side="left", padx=6)
+        ttk.Label(bar, text=icon("right"), style="CrumbSep.TLabel").pack(side="left", padx=px(6))
         self.crumb_module = ttk.Label(bar, text="", style="CrumbStrong.TLabel")
         self.crumb_module.pack(side="left")
         self.crumb_proc_sep = ttk.Label(bar, text=icon("right"), style="CrumbSep.TLabel")
-        self.crumb_proc_sep.pack(side="left", padx=(6, 0))
+        self.crumb_proc_sep.pack(side="left", padx=px(6, 0))
         self.proc_button = ttk.Menubutton(bar, text="", style="Crumb.TMenubutton", takefocus=False)
         self.proc_button.pack(side="left")
         self.proc_menu = tk.Menu(self.proc_button, tearoff=0, postcommand=self._fill_procedure_menu)
         self.proc_button.configure(menu=self.proc_menu)
         self._menus.append(self.proc_menu)
         self.crumb_note = ttk.Label(bar, text="", style="CrumbMuted.TLabel")
-        self.crumb_note.pack(side="right", padx=(8, 4))
+        self.crumb_note.pack(side="right", padx=px(8, 4))
         self.editor = CodeEditor(main)
         self.editor.pack(fill="both", expand=True)
         panes.add(main, weight=1)
@@ -1034,7 +1020,7 @@ class MainWindow(TabsMixin):
         self.xml_crumb_folder = ttk.Label(bar, text="", style="Crumb.TLabel")
         self.xml_crumb_folder.pack(side="left")
         self.xml_crumb_sep = ttk.Label(bar, text=icon("right"), style="CrumbSep.TLabel")
-        self.xml_crumb_sep.pack(side="left", padx=6)
+        self.xml_crumb_sep.pack(side="left", padx=px(6))
         self.xml_crumb_file = ttk.Label(bar, text="", style="CrumbStrong.TLabel")
         self.xml_crumb_file.pack(side="left")
         self.validate_xml_btn = ttk.Button(
@@ -1043,7 +1029,7 @@ class MainWindow(TabsMixin):
         )
         self.validate_xml_btn.pack(side="right")
         self.xml_crumb_note = ttk.Label(bar, text="", style="CrumbMuted.TLabel")
-        self.xml_crumb_note.pack(side="right", padx=(8, 8))
+        self.xml_crumb_note.pack(side="right", padx=px(8, 8))
         # Shown for ribbon XML only: the same control in the Ribbon view.
         self.design_btn = ttk.Button(
             bar, text="Design view", style="EditorText.TButton", command=self.show_ribbon_design, takefocus=False
@@ -1051,6 +1037,12 @@ class MainWindow(TabsMixin):
         self.xml_editor = XmlEditor(main)
         self.xml_editor.pack(fill="both", expand=True)
         self.xml_editor.set_validate_action(self._validate_selected_xml)
+        self.xml_empty = EmptyState(
+            main,
+            "No part open",
+            "Pick a part on the left to edit its XML. The ribbon's parts come first; "
+            "parts you don't change are saved exactly as they are.",
+        )
         panes.add(main, weight=1)
 
         self.current_xml_part_path: str | None = None
@@ -1062,14 +1054,14 @@ class MainWindow(TabsMixin):
         self.form_designer.open_code()
 
     def _build_statusbar(self) -> None:
-        self.statusbar = ttk.Frame(self.root, style="Chrome.TFrame", padding=(6, 0))
+        self.statusbar = ttk.Frame(self.root, style="Chrome.TFrame", padding=px(6, 0))
         # Packed ahead of the rail and the pages, so a small window shrinks the editor, not
         # the status bar, and the bar runs the whole width under the rail.
         self.statusbar.pack(fill="x", side="bottom", before=self.rail)
         ttk.Frame(self.root, style="Line.TFrame", height=1).pack(fill="x", side="bottom", before=self.rail)
 
         def cell(text: str = "", command=None, tip: str = "") -> ttk.Label:
-            label = ttk.Label(self.statusbar, text=text, padding=(8, 4), style="Status.TLabel")
+            label = ttk.Label(self.statusbar, text=text, padding=px(8, 4), style="Status.TLabel")
             label.pack(side="right")
             if command is not None:
                 label.configure(cursor="hand2")
@@ -1083,11 +1075,11 @@ class MainWindow(TabsMixin):
         self.lang_label = cell()
         self.cursor_label = cell()
         # Whether antivirus has finished with the last saved file.
-        self.scan_status = ttk.Label(self.statusbar, text="", padding=(0, 4, 8, 4), anchor="e", style="Status.TLabel")
+        self.scan_status = ttk.Label(self.statusbar, text="", padding=px(0, 4, 8, 4), anchor="e", style="Status.TLabel")
         self.scan_status.pack(side="right")
-        self.scan_icon = ttk.Label(self.statusbar, text="", padding=(8, 4, 4, 4), style="StatusIcon.TLabel")
+        self.scan_icon = ttk.Label(self.statusbar, text="", padding=px(8, 4, 4, 4), style="StatusIcon.TLabel")
         self.scan_icon.pack(side="right")
-        self.status = ttk.Label(self.statusbar, text="Ready", padding=(8, 4), anchor="w", style="Status.TLabel")
+        self.status = ttk.Label(self.statusbar, text="Ready", padding=px(8, 4), anchor="w", style="Status.TLabel")
         self.status.pack(fill="x", side="left", expand=True)
         for editor in (self.editor, self.xml_editor):
             editor.bind("<<CursorMove>>", lambda _e: self._update_cursor_label(), add=True)
@@ -1170,7 +1162,7 @@ class MainWindow(TabsMixin):
             self.crumb_group.config(text=self._module_group(mod))
             self.crumb_module.config(text=mod.current_name)
             if not self.proc_button.winfo_manager():
-                self.crumb_proc_sep.pack(side="left", padx=(6, 0), after=self.crumb_module)
+                self.crumb_proc_sep.pack(side="left", padx=px(6, 0), after=self.crumb_module)
                 self.proc_button.pack(side="left", after=self.crumb_proc_sep)
             self._update_procedure_crumb()
             note, style = "", "CrumbMuted.TLabel"
@@ -1188,7 +1180,12 @@ class MainWindow(TabsMixin):
             self.xml_crumb_folder.config(text=draft.baseline.path.name if draft else "")
             self.xml_crumb_file.config(text="No part open" if draft else "")
             self.xml_crumb_note.config(text="", style="CrumbMuted.TLabel")
+            if draft is not None:
+                self.xml_empty.cover(self.xml_editor)
+            else:
+                self.xml_empty.hide()
         else:
+            self.xml_empty.hide()
             folder, _sep, name = part.path.rpartition("/")
             self.xml_crumb_folder.config(text=folder or "package root")
             self.xml_crumb_file.config(text=name)
@@ -1475,7 +1472,7 @@ class MainWindow(TabsMixin):
 
     def _set_banner(self, text: str) -> None:
         if text:
-            self.banner.config(text=text, wraplength=max(self.root.winfo_width() - 40, 400))
+            self.banner.config(text=text, wraplength=max(self.root.winfo_width() - px(40), px(400)))
             self.banner.pack(fill="x", side="top", before=self.statusbar)
         else:
             self.banner.pack_forget()
@@ -1615,11 +1612,12 @@ class MainWindow(TabsMixin):
         self._set_menubar_state("normal")
 
     def _set_menubar_state(self, state: str) -> None:
-        for button in self._header_buttons + [self.command_btn]:
+        for button in self._header_buttons:
             try:
                 button.configure(state=state)
             except tk.TclError:
                 pass
+        self.command_btn.enabled = state != "disabled"
 
     def _refresh_state(self) -> None:
         draft = self.draft
@@ -1627,7 +1625,6 @@ class MainWindow(TabsMixin):
         self._show_wait_bar()
         self._update_status_cells()
         if draft is None:
-            self.file_label.config(text="")
             self.save_btn.config(state="disabled")
             self.review_btn.config(state="disabled")
             self.status.config(text="Open an add-in to begin.")
@@ -1638,13 +1635,9 @@ class MainWindow(TabsMixin):
             return
         self._show_welcome(False)
         self._show_header_actions(True)
-        name = draft.baseline.path.name
         n = dirty_count(draft)
-        self.file_label.config(text=name)
-        self.path_label.config(text=_shorten(str(draft.baseline.path.parent), 40))
-        self.file_tip.text = str(draft.baseline.path)
         self.review_btn.config(text=f"●  {n} change{'s' if n != 1 else ''}" if n else "No changes")
-        self.save_btn.config(text="Waiting…" if self._queued_save is not None else "Save   Ctrl+S")
+        self.save_btn.config(text="Waiting…" if self._queued_save is not None else "Save")
         self._update_host_pill()
         self._update_cursor_label()
         self._update_crumbs()
@@ -2943,9 +2936,11 @@ class MainWindow(TabsMixin):
         win.transient(self.root)
         win.grab_set()
         var = tk.StringVar(value=initial)
-        ttk.Label(win, text="Name:").grid(row=0, column=0, padx=8, pady=8)
-        entry = ttk.Entry(win, textvariable=var, width=32)
-        entry.grid(row=0, column=1, padx=8, pady=8)
+        frame = ttk.Frame(win, padding=px(20, 16, 20, 16))
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text="Name", style="Form.TLabel").grid(row=0, column=0, sticky="w", padx=px(0, 16))
+        entry = ttk.Entry(frame, textvariable=var, width=36)
+        entry.grid(row=0, column=1, sticky="ew")
         result: list[str | None] = [None]
 
         def confirm() -> None:
@@ -2953,8 +2948,12 @@ class MainWindow(TabsMixin):
             win.destroy()
 
         label = action or ("Create" if initial == "" else "Rename")
-        ttk.Button(win, text=label, command=confirm).grid(row=1, column=1, sticky="e", padx=8, pady=8)
+        buttons = ttk.Frame(frame)
+        buttons.grid(row=1, column=0, columnspan=2, sticky="e", pady=px(18, 0))
+        ttk.Button(buttons, text="Cancel", command=win.destroy).pack(side="right", padx=px(8, 0))
+        ttk.Button(buttons, text=label, style="Accent.TButton", command=confirm).pack(side="right")
         win.bind("<Return>", lambda _e: confirm())
+        win.bind("<Escape>", lambda _e: win.destroy())
         entry.focus_set()
         self.root.wait_window(win)
         return result[0]
@@ -4940,6 +4939,7 @@ class MainWindow(TabsMixin):
 
 
 def run_gui() -> None:
+    theme.enable_dpi_awareness()  # before the first window: sharp text at 125 % and up
     root = tk.Tk()
     # Hidden while it is built: Windows 10 paints the dark title bar only if
     # it is set before the window first appears.

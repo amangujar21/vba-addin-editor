@@ -12,6 +12,8 @@ from vba_addin_editor.services.search_service import (
     SearchResults,
     SearchService,
 )
+from vba_addin_editor.ui import theme
+from vba_addin_editor.ui.theme import px
 from vba_addin_editor.version import APP_NAME
 
 
@@ -25,60 +27,60 @@ class ProjectSearchDialog:
         self.stale = False
         self.win = tk.Toplevel(parent)
         self.win.title("Find in Project")
-        self.win.geometry("860x620")
+        self.win.geometry(theme.size(860, 620, fit=self.win))
         self.win.transient(parent)
 
-        query_row = ttk.Frame(self.win)
-        query_row.pack(fill="x", padx=8, pady=4)
-        ttk.Label(query_row, text="Find:").pack(side="left")
+        # Packed top to bottom; the replace row and preview are packed from the bottom first,
+        # so a short window shrinks the results, not the controls.
+        query_row = ttk.Frame(self.win, padding=px(20, 16, 20, 0))
+        query_row.pack(fill="x")
+        ttk.Label(query_row, text="Find", style="Form.TLabel").pack(side="left", padx=px(0, 12))
         self.query = ttk.Entry(query_row)
-        self.query.pack(side="left", fill="x", expand=True, padx=4)
-        ttk.Button(query_row, text="Find", command=self.search).pack(side="left")
+        self.query.pack(side="left", fill="x", expand=True)
+        ttk.Button(query_row, text="Find", style="Accent.TButton", command=self.search).pack(side="left", padx=px(8, 0))
 
-        opts = ttk.Frame(self.win)
-        opts.pack(fill="x", padx=8)
+        opts = ttk.Frame(self.win, padding=px(20, 8, 20, 0))
+        opts.pack(fill="x")
         self.match_case = tk.BooleanVar(value=False)
         self.whole_word = tk.BooleanVar(value=False)
         self.include_xml = tk.BooleanVar(value=False)
-        ttk.Checkbutton(opts, text="Match Case", variable=self.match_case).pack(side="left")
-        ttk.Checkbutton(opts, text="Whole Word", variable=self.whole_word).pack(side="left")
-        ttk.Checkbutton(opts, text="Include XML", variable=self.include_xml).pack(side="left")
+        ttk.Checkbutton(opts, text="Match case", variable=self.match_case).pack(side="left")
+        ttk.Checkbutton(opts, text="Whole word", variable=self.whole_word).pack(side="left", padx=px(16, 0))
+        ttk.Checkbutton(opts, text="Include XML", variable=self.include_xml).pack(side="left", padx=px(16, 0))
+        self.status = ttk.Label(opts, text="", style="Faint.TLabel")
+        self.status.pack(side="right")
 
-        self.status = ttk.Label(self.win, text="")
-        self.status.pack(fill="x", padx=8)
+        self.preview = tk.Text(self.win, height=8, wrap="none", font=theme.code_font(self.win), padx=px(10), pady=px(6))
+        self.preview.pack(fill="x", side="bottom", padx=px(20), pady=px(0, 16))
+        self.preview.configure(state="disabled")
+        replace_row = ttk.Frame(self.win, padding=px(20, 0, 20, 10))
+        replace_row.pack(fill="x", side="bottom")
+        ttk.Label(replace_row, text="Replace with", style="Form.TLabel").pack(side="left", padx=px(0, 12))
+        self.replacement = ttk.Entry(replace_row)
+        self.replacement.pack(side="left", fill="x", expand=True)
+        ttk.Button(replace_row, text="Preview Selected", command=self.preview_replace).pack(side="left", padx=px(8, 0))
+        ttk.Button(replace_row, text="Replace Selected", command=self.apply_replace).pack(side="left", padx=px(8, 0))
 
         panes = ttk.Panedwindow(self.win, orient="horizontal")
-        panes.pack(fill="both", expand=True, padx=8, pady=4)
+        panes.pack(fill="both", expand=True, padx=px(20), pady=px(12))
 
         left = ttk.Frame(panes)
+        page_row = ttk.Frame(left, padding=px(0, 8, 0, 0))
+        page_row.pack(fill="x", side="bottom")
+        ttk.Button(page_row, text="Previous page", command=self.prev_page).pack(side="left")
+        ttk.Button(page_row, text="Next page", command=self.next_page).pack(side="left", padx=px(8, 0))
         self.listbox = tk.Listbox(left)
         self.listbox.pack(fill="both", expand=True)
         self.listbox.bind("<<ListboxSelect>>", self._on_select)
         self.listbox.bind("<Double-Button-1>", lambda _e: self.goto_selected())
-        page_row = ttk.Frame(left)
-        page_row.pack(fill="x")
-        ttk.Button(page_row, text="Prev", command=self.prev_page).pack(side="left")
-        ttk.Button(page_row, text="Next", command=self.next_page).pack(side="left")
         panes.add(left, weight=3)
 
-        right = ttk.Frame(panes)
-        ttk.Label(right, text="Procedure outline").pack(anchor="w")
+        right = ttk.Frame(panes, padding=px(12, 0, 0, 0))
+        ttk.Label(right, text="PROCEDURES", style="Caption.TLabel").pack(anchor="w", pady=px(0, 6))
         self.outline = tk.Listbox(right, height=12)
         self.outline.pack(fill="both", expand=True)
         self.outline.bind("<Double-Button-1>", lambda _e: self.goto_outline())
         panes.add(right, weight=2)
-
-        replace_row = ttk.Frame(self.win)
-        replace_row.pack(fill="x", padx=8, pady=4)
-        ttk.Label(replace_row, text="Replace:").pack(side="left")
-        self.replacement = ttk.Entry(replace_row)
-        self.replacement.pack(side="left", fill="x", expand=True, padx=4)
-        ttk.Button(replace_row, text="Preview Selected", command=self.preview_replace).pack(side="left")
-        ttk.Button(replace_row, text="Replace Selected", command=self.apply_replace).pack(side="left")
-
-        self.preview = tk.Text(self.win, height=8, wrap="none")
-        self.preview.pack(fill="both", expand=False, padx=8, pady=4)
-        self.preview.configure(state="disabled")
 
         self.selected: set[tuple[str, int]] = set()
         self._page_hits: tuple[SearchHit, ...] = ()
