@@ -46,7 +46,9 @@ from vba_addin_editor.domain.document import (
 )
 from vba_addin_editor.platform import office_live
 from vba_addin_editor.services import form_service, icon_service
+from vba_addin_editor.services import port_service as ps
 from vba_addin_editor.services import ribbon_service as rs
+from vba_addin_editor.services import sheet_copy as sc
 from vba_addin_editor.services import starter_service as ss
 from vba_addin_editor.services.document_service import DocumentService
 from vba_addin_editor.ui import main_window as mw
@@ -375,6 +377,7 @@ def test_excel_every_kind_of_change_in_place(ui, tmp_path: Path):
     """No save after the first may close the add-in, whatever it changes."""
     from conftest import PORT_ICON_PNG
     from helpers import make_service
+    from sheet_builders import build_template_source
 
     source = FIXTURES / "xlam" / "FormSource.xlam"
     if not source.exists():
@@ -522,6 +525,27 @@ def test_excel_every_kind_of_change_in_place(ui, tmp_path: Path):
         find("Uses").body += "' changed\n"
         save("edit code of an add-in with load-time code")
         assert log.read_text().split("\n")[:-1] == ["open", "auto open", "auto close", "before close", "open", "auto open"]
+
+        # Worksheets that come with an exported button, then changed and exported again.
+        for what, price in (("export a button with its template", "10"), ("export the changed template again", "99")):
+            exported = DocumentService().open(build_template_source(tmp_path / price / "Source.xlam", price=price))
+            item = next(c for c in ps.portable_controls(exported) if c.control_id == "btnApply")
+            plan = ps.plan_export(
+                exported, draft, [ps.ExportItem.of_control(item)], suffix="_Live", check_references=False
+            )
+            assert plan.ok, plan.describe()
+            ps.apply_port(draft, plan)
+            save(what)
+            book = app.Workbooks(work.name)
+            assert [s.Name for s in book.Sheets][-2:] == ["TPL_INDEX", "TPL_A"]
+            template = book.Worksheets("TPL_A")
+            assert (template.Visible, template.CodeName) == (2, sc.book_of(draft).sheet_named("TPL_A").code_name)
+            assert template.ChartObjects(1).Chart.SeriesCollection(1).Formula == "=SERIES(,TPL_A!$A$2,TPL_A!$B$2,1)"
+            assert template.Comments.Count == 1 and template.ListObjects(1).Name == "tblPrices"
+            assert template.Shapes("Logo").OnAction.endswith("LogoClick_Live")
+            # The add-in's own function, a name that is in the other sheet, a formula that spills.
+            assert [template.Range(a).Value for a in ("E2", "F2", "D4", "E3")] == [2 * float(price), float(price) / 2, 3, 6]
+            assert not book.LinkSources(1) and book.IsAddin
 
         ribbon(b1, "Live Renamed")
         save("rename the tab")

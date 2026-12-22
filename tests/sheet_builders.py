@@ -9,6 +9,8 @@ from pathlib import Path
 from pyopenvba import ExcelFile
 from pyopenvba.vba import VBAModuleKind
 
+from vba_addin_editor.services import sheet_copy
+
 MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 SHEET_BASE = "0{00020820-0000-0000-C000-000000000046}"
@@ -21,8 +23,8 @@ DATA_SHEET = f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2" s="2"><v>2.5</v></c><c r="C2"><f>B2*TaxRate</f><v>0.5</v></c>\
 <c r="D2"><f>Rates!B1*2</f><v>0.4</v></c><c r="E2" s="2"><f>AddTax(B2)</f><v>3</v></c>\
 <c r="F2"><f>[1]Ext!A1</f><v>7</v></c></row>\
-<row r="3"><c r="A3"><f t="shared" ref="A3:A4" si="0">B2&amp;"x"</f><v>2.5x</v></c></row>\
-<row r="4"><c r="A4"><f t="shared" si="0"/><v>x</v></c></row></sheetData>\
+<row r="3"><c r="A3" t="str"><f t="shared" ref="A3:A4" si="0">B2&amp;"x"</f><v>2.5x</v></c></row>\
+<row r="4"><c r="A4" t="str"><f t="shared" si="0"/><v>x</v></c></row></sheetData>\
 <mergeCells count="1"><mergeCell ref="A5:B5"/></mergeCells>\
 <conditionalFormatting sqref="B2:B10"><cfRule type="expression" dxfId="0" priority="1"><formula>B2&gt;2</formula>\
 </cfRule></conditionalFormatting>\
@@ -218,6 +220,14 @@ Public Sub ApplyTemplate(control As IRibbonControl)
     wb.Worksheets(id).Copy
     Debug.Print wb.Worksheets(id).ListObjects("tblPrices").Name
 End Sub
+
+Public Sub LogoClick()
+    MsgBox "Logo"
+End Sub
+
+Public Function WithTax(ByVal v As Double) As Double
+    WithTax = v * 2
+End Function
 """
 TEMPLATE_RIBBON = """<customUI xmlns="http://schemas.microsoft.com/office/2009/07/customui">
   <ribbon>
@@ -255,7 +265,8 @@ def _links(*links: tuple[str, str, str]) -> bytes:
 def build_template_source(path: Path, *, price: str = "10", title: str = "Quote", code: str = TEMPLATE_CODE) -> Path:
     """An add-in whose button copies a template sheet named in a cell of its hidden index sheet.
 
-    ``TPL_A`` has a picture, a chart, a note and a table; ``Unrelated`` belongs to nothing.
+    ``TPL_A`` has a picture that runs a macro, a chart, a note, a table, a formula that spills, one
+    that calls the add-in's own function and one with a name; ``Unrelated`` belongs to nothing.
     ``price`` and ``title`` are in cells of ``TPL_A``, to change it.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -271,11 +282,16 @@ def build_template_source(path: Path, *, price: str = "10", title: str = "Quote"
 
     def edit(m: dict) -> None:
         m["xl/worksheets/sheet1.xml"] = sheet(
-            f'<row r="1">{_text_cell("A1", "Template")}</row><row r="2">{_text_cell("A2", "TPL_A")}</row>'
+            f'<row r="1">{_text_cell("A1", "Template")}</row><row r="2">{_text_cell("A2", "TPL_A")}<c r="B2"><v>0.5</v></c></row>'
         )
         m["xl/worksheets/sheet2.xml"] = sheet(
             f'<row r="1">{_text_cell("A1", title)}{_text_cell("B1", "Price")}</row>'
-            f'<row r="2">{_text_cell("A2", "Pen")}<c r="B2"><v>{price}</v></c></row>',
+            f'<row r="2">{_text_cell("A2", "Pen")}<c r="B2"><v>{price}</v></c>'
+            '<c r="D2" cm="1"><f t="array" ref="D2:D4">_xlfn.SEQUENCE(3)</f><v>1</v></c>'
+            f'<c r="E2"><f>WithTax(B2)</f><v>{2 * float(price):g}</v></c><c r="F2"><f>B2*TplRate</f><v>0</v></c></row>'
+            '<row r="3"><c r="D3"><v>2</v></c><c r="E3"><f>SUM(D2#)</f><v>6</v></c></row><row r="4"><c r="D4"><v>3</v></c></row>'.replace(
+                "D2#", "_xlfn.ANCHORARRAY(D2)"
+            ),
             '<drawing r:id="rId1"/><legacyDrawing r:id="rId2"/>'
             '<tableParts count="1"><tablePart r:id="rId4"/></tableParts>',
         )
@@ -291,7 +307,7 @@ def build_template_source(path: Path, *, price: str = "10", title: str = "Quote"
         a = "http://schemas.openxmlformats.org/drawingml/2006"
         m["xl/drawings/drawing1.xml"] = (
             f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<xdr:wsDr xmlns:xdr="{a}/spreadsheetDrawing" '
-            f'xmlns:a="{a}/main"><xdr:twoCellAnchor>{place.format(0, 2)}<xdr:pic><xdr:nvPicPr><xdr:cNvPr id="2" name="Logo"/>'
+            f'xmlns:a="{a}/main"><xdr:twoCellAnchor>{place.format(0, 2)}<xdr:pic macro="[0]!LogoClick"><xdr:nvPicPr><xdr:cNvPr id="2" name="Logo"/>'
             f'<xdr:cNvPicPr/></xdr:nvPicPr><xdr:blipFill><a:blip xmlns:r="{R}" r:embed="rId1"/><a:stretch><a:fillRect/>'
             '</a:stretch></xdr:blipFill><xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="600000" cy="600000"/></a:xfrm>'
             '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic><xdr:clientData/></xdr:twoCellAnchor>'
@@ -347,7 +363,13 @@ def build_template_source(path: Path, *, price: str = "10", title: str = "Quote"
             f'<Relationship Id="rId10" Type="{R}/worksheet" Target="worksheets/sheet2.xml"/>'
             f'<Relationship Id="rId11" Type="{R}/worksheet" Target="worksheets/sheet3.xml"/></Relationships>',
         )
+        _sub(m, "xl/workbook.xml", "</sheets>", '</sheets><definedNames><definedName name="TplRate">TPL_INDEX!$B$2'
+             "</definedName></definedNames>")
+        m["xl/metadata.xml"] = sheet_copy._SPILL_METADATA.encode()
+        _sub(m, "xl/_rels/workbook.xml.rels", "</Relationships>",
+             f'<Relationship Id="rId12" Type="{R}/sheetMetadata" Target="metadata.xml"/></Relationships>')
         parts = {
+            "metadata.xml": sheet_copy._METADATA_TYPE,
             "worksheets/sheet2.xml": f"{_SML}.worksheet+xml", "worksheets/sheet3.xml": f"{_SML}.worksheet+xml",
             "drawings/drawing1.xml": f"{_DML}.drawing+xml", "charts/chart1.xml": f"{_DML}.drawingml.chart+xml",
             "comments1.xml": f"{_SML}.comments+xml", "tables/table1.xml": f"{_SML}.table+xml",

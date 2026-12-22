@@ -12,7 +12,7 @@ from helpers import make_service
 from pyopenvba import ExcelFile, PowerPointFile
 from pyopenvba.cfb import CFB
 from pyopenvba.vba import parse_project_stream
-from sheet_builders import RATES_UID, SHEET_BASE, build_sheet_source, build_sheet_target
+from sheet_builders import RATES_UID, SHEET_BASE, _rewrite, build_sheet_source, build_sheet_target
 
 from vba_addin_editor.services import port_service as ps
 from vba_addin_editor.services import sheet_copy as sc
@@ -290,8 +290,8 @@ def _dated_source(path: Path, *, date: str, early: str, date1904: bool) -> Path:
             "</numFmts>", '<numFmt numFmtId="165" formatCode="dd/mm/yyyy\\ hh:mm"/></numFmts>'
         )
         m["xl/worksheets/sheet1.xml"] = m["xl/worksheets/sheet1.xml"].replace(
-            '<c r="A4"><f t="shared" si="0"/><v>x</v></c></row>',
-            f'<c r="A4"><f t="shared" si="0"/><v>x</v></c><c r="B4" s="3"><v>{date}</v></c>'
+            '<c r="A4" t="str"><f t="shared" si="0"/><v>x</v></c></row>',
+            f'<c r="A4" t="str"><f t="shared" si="0"/><v>x</v></c><c r="B4" s="3"><v>{date}</v></c>'
             f'<c r="C4" s="4"><v>0.5</v></c><c r="D4" s="5"><v>{date}.25</v></c>'
             f'<c r="E4" s="3"><f>B4+1</f><v>{int(date) + 1}</v></c><c r="F4" s="3"><v>{early}</v></c></row>',
         ).replace(
@@ -429,3 +429,23 @@ def test_a_place_the_source_does_not_have_is_said(tmp_path: Path):
     assert plan.ok, plan.describe()
     assert "ThisWorkbook.Worksheets(9).Activate" in plan.draft.find_current("ByPlace").body
     assert any("Worksheets(9), which Source.xlam does not have" in w for w in plan.warnings)
+
+
+def test_function_descriptions_are_not_taken_for_names(tmp_path: Path):
+    """Excel keeps the descriptions of a function's arguments in an <x14:definedName>; as a real
+    name it would make a file Excel refuses."""
+    source = build_sheet_source(tmp_path / "Source.xlam")
+    extension = (
+        '<extLst><ext uri="{78C0D931-6437-407d-A8EE-F0AAD7539E65}" '
+        'xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:definedNames>'
+        '<x14:definedName name="Described"><x14:argumentDescriptions count="1"><x14:argumentDescription index="0">'
+        "A value</x14:argumentDescription></x14:argumentDescriptions></x14:definedName></x14:definedNames></ext></extLst>"
+    )
+
+    def edit(members: dict) -> None:
+        book = members["xl/workbook.xml"].decode()
+        members["xl/workbook.xml"] = book.replace("</workbook>", extension + "</workbook>").encode()
+
+    _rewrite(source, edit)
+    draft = DocumentService().open(source)
+    assert "Described" not in [n.name for n in sc.book_of(draft).names]

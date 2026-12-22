@@ -29,7 +29,8 @@ An Excel add-in can also be updated in place (``services.live_patch`` plans it).
 and from a copy whose ribbon is hidden, which is at the add-in's path only
 while Excel opens it. A small overlay add-in shows the ribbon instead.
 ``apply_patch`` later changes the code through the VBA object model and the
-ribbon by opening the next overlay.
+ribbon by opening the next overlay. Worksheets are copied from a workbook
+opened for a moment, for which Excel has to treat the add-in as a workbook.
 
 Never call ``GetObject(path)`` with a path that might not be open: it would
 start Office and open the file. The ROT is searched instead.
@@ -57,6 +58,7 @@ from vba_addin_editor.platform import windows_file_ops as wfo
 if TYPE_CHECKING:
     from vba_addin_editor.domain.document import LibraryReference
     from vba_addin_editor.services.live_patch import LivePatch, ModulePatch
+    from vba_addin_editor.services.live_sheets import SheetPatch
 
 EXCEL = "excel"
 POWERPOINT = "powerpoint"
@@ -73,6 +75,8 @@ BUSY_WAIT_SECONDS = 15.0
 _XL_AUTO_OPEN = 1
 _XL_AUTO_CLOSE = 2
 _XL_CALCULATION_MANUAL = -4135
+_XL_FORMULAS = -4123
+_MSO_GROUP = 6
 
 # A custom XML part marks the workbook a primed load made (in memory only).
 _MARKER_NS = "urn:vbaae:live-marker"
@@ -618,6 +622,107 @@ def _patch_module(project: Any, patch: ModulePatch) -> None:
         raise LiveHostError(f"Excel did not take the new code of {patch.name}.")
 
 
+def _name_sheet_modules(project: Any, names: list[tuple[str, str]]) -> None:
+    """Give sheets' modules the names code knows them by: (as Excel named it, new name)."""
+    _rename_modules(project, tuple((old, new) for old, new in names if old != new))
+
+
+def _give_macros(sheet: Any, macros: tuple[tuple[str, str], ...]) -> None:
+    """Let the shapes on a copied sheet run the add-in's macros. Shapes may share a name: by order."""
+    left = list(macros)
+
+    def visit(shapes: Any) -> None:
+        for shape in shapes:
+            if left and str(shape.Name) == left[0][0]:
+                shape.OnAction = left.pop(0)[1]
+            if left and int(shape.Type) == _MSO_GROUP:
+                visit(shape.GroupItems)
+
+    if left:
+        visit(sheet.Shapes)
+    if left:
+        raise LiveHostError(f"Excel has no shape {left[0][0]} on {sheet.Name}.")
+
+
+def _copy_sheets(app: Any, book: Any, carrier: Any, patch: SheetPatch) -> None:
+    """Put the sheets of ``patch`` in ``book``, which is no add-in and has a window meanwhile."""
+    spare = None
+    old = [s.name for s in patch.sheets if s.replaces]
+    for name in patch.old_names:  # those that go with the sheets come back with them
+        book.Names.Item(name).Delete()
+    if old:
+        # A workbook keeps one sheet to show, also when all of them are replaced.
+        spare = book.Sheets.Add(None, book.Sheets.Item(book.Sheets.Count))
+        for name in old:
+            book.Sheets.Item(name).Visible = -1
+            book.Sheets.Item(name).Delete()
+    if patch.sheets:
+        carrier.Sheets.Item([s.name for s in patch.sheets]).Copy(None, book.Sheets.Item(book.Sheets.Count))
+    if spare is not None:
+        spare.Delete()
+    for place, name in enumerate(patch.order, start=1):
+        if str(book.Sheets.Item(place).Name) != name:
+            book.Sheets.Item(name).Move(book.Sheets.Item(place))
+    here = {str(n.Name).casefold(): n for n in book.Names}
+    for name in patch.names:
+        held = here.get(name.name.casefold())
+        # It comes with the sheets, but may still refer to those in the carrier.
+        if held is None or _leads_away(str(held.RefersTo), name.refers_to, str(carrier.Name)):
+            if re.search(r"_xl(?:fn|pm|ws|eta|udf)\.", name.refers_to, re.IGNORECASE):
+                raise LiveHostError(f"Excel cannot be given the name {name.name} by itself.")
+            if held is None:
+                held = book.Names.Add(name.name, name.refers_to)
+            else:
+                held.RefersTo = name.refers_to
+        held.Visible = not name.hidden
+    for state in patch.sheets:
+        _give_macros(book.Sheets.Item(state.name), state.macros)
+    links = _links_to(book, str(carrier.Name))
+    if links:
+        # Formulas that call the add-in's functions have found them here, but Excel still
+        # lists where they came from. A real link would lose its formula: nothing may.
+        before = _formula_count(book, patch)
+        for link in links:
+            book.BreakLink(link, 1)
+        if _formula_count(book, patch) != before:
+            raise LiveHostError("A copied sheet refers to the workbook it came from.")
+
+
+def _leads_away(held: str, wanted: str, carrier: str) -> bool:
+    return ("#REF!" in held and "#REF!" not in wanted) or carrier.casefold() in held.casefold()
+
+
+def _formula_count(book: Any, patch: SheetPatch) -> int:
+    count = 0
+    for state in patch.sheets:
+        used = book.Sheets.Item(state.name).UsedRange
+        if used.HasFormula is not False:  # None: some of its cells
+            # SpecialCells on a single cell would look at the whole sheet.
+            count += 1 if used.CountLarge == 1 else int(used.SpecialCells(_XL_FORMULAS).CountLarge)
+    return count
+
+
+def _links_to(book: Any, workbook: str) -> list[str]:
+    return [str(link) for link in book.LinkSources(1) or () if str(link).casefold().endswith(workbook.casefold())]
+
+
+def _check_sheets(book: Any, patch: SheetPatch, carrier: str) -> None:
+    """Has ``book`` the sheets of the file, and nothing that leads to the workbook they came from?"""
+    held = [str(s.Name) for s in book.Sheets]
+    if held != list(patch.order):
+        raise LiveHostError(f"Excel has the sheets {held}, the file {list(patch.order)}.")
+    if _links_to(book, carrier):
+        raise LiveHostError("A copied sheet refers to the workbook it came from.")
+    names = {str(n.Name).casefold(): str(n.RefersTo) for n in book.Names}
+    for name in patch.names:
+        if name.name.casefold() not in names or _leads_away(names[name.name.casefold()], name.refers_to, carrier):
+            raise LiveHostError(f"Excel did not take the name {name.name}.")
+    for state in patch.sheets:
+        tables = {str(t.Name).casefold() for t in book.Sheets.Item(state.name).ListObjects}
+        if tables != {t.casefold() for t in state.tables}:
+            raise LiveHostError(f"Excel gave the tables on {state.name} other names.")
+
+
 def _add_reference(project: Any, reference: LibraryReference) -> None:
     for existing in project.References:
         if str(existing.Guid).casefold() == reference.guid.casefold():
@@ -946,8 +1051,41 @@ class HostSwap:
         _retry(lambda: _rename_modules(project, patch.renamed), what="rename modules", label=label)
         for module in patch.modules:
             _retry(lambda m=module: _patch_module(project, m), what=f"update {module.name}", label=label)
+        if patch.sheets is not None:
+            # After the code: formulas may use its functions.
+            self._patch_sheets(app, book, project, patch)
         if code_name.casefold() in patch.open:
             _retry(lambda: app.Run(prefix + "Workbook_Open"), what="run Workbook_Open", label=label)
+
+    def _patch_sheets(self, app: Any, book: Any, project: Any, patch: LivePatch) -> None:
+        sheets = patch.sheets
+        assert sheets is not None
+        name = f"vbaae-sheets-{os.urandom(4).hex()}.xlsx"
+        front = app.ActiveWorkbook
+        self._suspend_excel_ui(app)
+        try:
+            with _setting(app, "EnableEvents", False), _setting(app, "DisplayAlerts", False):
+                carrier = self._open_hidden(app, name, sheets.carrier)
+                try:
+                    book.IsAddin = False  # Excel copies sheets into no add-in
+                    try:
+                        _copy_sheets(app, book, carrier, sheets)
+                        project = book.VBProject  # asked for again: only then have the new sheets modules
+                        modules = [(str(book.Sheets.Item(s.name).CodeName), s.code_name) for s in sheets.sheets]
+                        _name_sheet_modules(project, modules)
+                        for module in patch.sheet_modules:
+                            _patch_module(project, module)
+                        for state in sheets.sheets:
+                            book.Sheets.Item(state.name).Visible = state.visible
+                    finally:
+                        book.IsAddin = True
+                finally:
+                    carrier.Close(False)
+                _check_sheets(book, sheets, name)
+                if front is not None:
+                    front.Activate()
+        finally:
+            self._restore_excel_ui()
 
     def _patch_ribbon(self, app: Any, patch: LivePatch) -> None:
         from vba_addin_editor.services.live_patch import overlay_name
@@ -960,16 +1098,20 @@ class HostSwap:
             _retry(lambda: _close_overlays(app, last), what="update its buttons", label=self.label)
 
     def _open_overlay(self, app: Any, name: str, data: bytes) -> None:
+        with _setting(app, "EnableEvents", False):  # none for other add-ins
+            self._open_hidden(app, name, data)
+
+    def _open_hidden(self, app: Any, name: str, data: bytes) -> Any:
+        """Open the package ``data`` read-only, from a file that is gone afterwards."""
         folder = Path(tempfile.mkdtemp(prefix="vbaae-live-"))
         file = folder / name
         try:
             wfo.write_verified(file, data)
-            with _setting(app, "EnableEvents", False):  # no event for other add-ins
-                _retry(
-                    lambda: app.Workbooks.Open(str(file), UpdateLinks=0, ReadOnly=True, AddToMru=False),
-                    what="show its buttons",
-                    label=self.label,
-                )
+            return _retry(
+                lambda: app.Workbooks.Open(str(file), UpdateLinks=0, ReadOnly=True, AddToMru=False),
+                what="read what was saved",
+                label=self.label,
+            )
         finally:
             # Read-only: Excel keeps no lock on it and needs it no more.
             try:

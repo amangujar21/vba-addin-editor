@@ -121,8 +121,17 @@ class DefinedName:
 
     @property
     def placeholder(self) -> bool:
-        """A hidden name Excel writes for a function it does not know (_xlfn.*)."""
-        return self.name.casefold().startswith(("_xlfn.", "_xlpm.", "_xleta."))
+        """A hidden name Excel keeps for itself: for a function it does not know (_xlfn.*), or for a
+        connection of the data model (_xlcn.*), which only that workbook has."""
+        return self.name.casefold().startswith(("_xlfn.", "_xlpm.", "_xleta.", "_xlcn."))
+
+
+def _is_defined_name(elements: list[rs.RibbonElement], element: rs.RibbonElement) -> bool:
+    """Not so the <x14:definedName> of an extension, which describes a function's arguments."""
+    if rs.local_name(element.name) != "definedName" or element.parent < 0:
+        return False
+    names = elements[element.parent]
+    return names.parent >= 0 and rs.local_name(elements[names.parent].name) == "workbook"
 
 
 class Book:
@@ -192,8 +201,9 @@ class Book:
     def _read_names(self) -> list[DefinedName]:
         text = self.text()
         out: list[DefinedName] = []
-        for element in rs.element_tree(text):
-            if rs.local_name(element.name) != "definedName" or not element.complete:
+        elements = rs.element_tree(text)
+        for element in elements:
+            if not _is_defined_name(elements, element) or not element.complete:
                 continue
             inner = "" if element.end == element.open_end else text[element.open_end : text.rfind("<", 0, element.end)]
             local = element.attr("localSheetId")
@@ -692,6 +702,34 @@ class SheetCopy:
     replaces: Sheet | None = None  # the earlier copy in the target this one takes the place of
 
 
+_METADATA_REL = f"{_REL_NS}/sheetMetadata"
+_METADATA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml"
+# What Excel writes in a workbook whose only cell metadata is "this formula spills".
+_SPILL_METADATA = (
+    f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<metadata xmlns="{_MAIN_NS}" '
+    'xmlns:xda="http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray"><metadataTypes count="1">'
+    '<metadataType name="XLDAPR" minSupportedVersion="120000" copy="1" pasteAll="1" pasteValues="1" merge="1" '
+    'splitFirst="1" rowColShift="1" clearFormats="1" clearComments="1" assign="1" coerce="1" cellMeta="1"/>'
+    '</metadataTypes><futureMetadata name="XLDAPR" count="1"><bk><extLst><ext uri="{bdbb8cdc-fa1e-496e-a857-3c3f30c029c3}">'
+    '<xda:dynamicArrayProperties fDynamic="1" fCollapsed="0"/></ext></extLst></bk></futureMetadata>'
+    '<cellMetadata count="1"><bk><rc t="1" v="0"/></bk></cellMetadata></metadata>'
+)
+
+
+def _spill_marks(book: Book) -> tuple[bool, list[str]]:
+    """Has the workbook cell metadata, and which of its numbers (cm="1") mean a formula that spills?"""
+    path = book._related(_METADATA_REL)
+    text = book.part_text(path) if path else ""
+    types = [_tag_attr(t, "name") for t in re.findall(r"<metadataType\b[^>]*>", text)]
+    cells = re.search(r"<cellMetadata\b[^>]*>(.*?)</cellMetadata>", text, re.DOTALL)
+    out = []
+    for number, bk in enumerate(re.findall(r"<bk>(.*?)</bk>", cells.group(1), re.DOTALL) if cells else (), 1):
+        kinds = re.findall(r"<rc\b[^>]*\st=\"(\d+)\"", bk)
+        if kinds and all(0 < int(k) <= len(types) and types[int(k) - 1] == "XLDAPR" for k in kinds):
+            out.append(str(number))
+    return bool(text), out
+
+
 @dataclass
 class CopyContext:
     sheets: dict[str, str]  # source sheet name (casefold) -> target name
@@ -704,6 +742,10 @@ class CopyContext:
     date_shift: int = 0
     # Cell texts that name a renamed sheet (an index the code reads names from): casefold -> new.
     cells: dict[str, str] = field(default_factory=dict)
+    # Cell metadata (cm="1") of formulas that spill: the source's numbers, the target's one.
+    spills: list[str] = field(default_factory=list)
+    spill_mark: str = ""
+    spilled: bool = False
 
     def note(self, text: str) -> None:
         if text not in self.notes:
@@ -874,6 +916,14 @@ def copy_sheet_xml(
                 dates[0] += 1
         if style is not None and style.isdigit():
             attrs = rs.set_tag_attr(attrs, "s", str(styles.cell_format(int(style))))
+        mark = _tag_attr(attrs, "cm")
+        if mark is not None or _tag_attr(attrs, "vm") is not None:
+            attrs = re.sub(r'\s[cv]m="[^"]*"', "", attrs)
+            if mark in context.spills and context.spill_mark:
+                attrs += f' cm="{context.spill_mark}"'
+                context.spilled = True
+            else:
+                context.note(f"Sheet {label}: linked data types or pictures in cells were copied as plain values.")
         if _tag_attr(attrs, "t") == "s" and body is not None:
             value = re.search(r"<v>\s*(\d+)\s*</v>", body)
             index = int(value.group(1)) if value else -1
@@ -1012,11 +1062,9 @@ def _remove_names(text: str, unwanted: Callable[[str, int | None], bool]) -> str
     holder = None
     elements = rs.element_tree(text)
     for element in elements:
-        local_name = rs.local_name(element.name)
-        if local_name == "definedNames":
-            holder = element
-        if local_name != "definedName" or not element.complete:
+        if not _is_defined_name(elements, element) or not element.complete:
             continue
+        holder = elements[element.parent]
         local = element.attr("localSheetId")
         index = int(local) if local is not None and local.isdigit() else None
         if unwanted(rs.unescape(element.attr("name") or ""), index):
@@ -1071,6 +1119,9 @@ def copy_into(
         date_shift=DATE_SYSTEM_DAYS * (int(source.date1904) - int(target.date1904)),
         cells=cells or {},
     )
+    context.spills = _spill_marks(source)[1]
+    has_metadata, marks = _spill_marks(target)
+    context.spill_mark = marks[0] if marks else "" if has_metadata else "1"
     parts = sp.PartCopier(
         source.draft, draft, source.path, target.path,
         sp.PartRewrites(context.formula, context.styles.differential, macros or {}, tables or {}),
@@ -1116,6 +1167,12 @@ def copy_into(
         workbook_text = _insert_children(
             workbook_text, "externalReferences", "".join(listed), ("sheets", "functionGroups")
         )
+
+    if context.spilled and not has_metadata:
+        path = folder + "metadata.xml"
+        rels_text, _rid = rs.add_relationship(rels_text, _METADATA_REL, "metadata.xml", id_prefix="rId")
+        types_text = rs.add_override_content_type(types_text, "/" + path, _METADATA_TYPE)
+        sp.write_part(draft, path, _SPILL_METADATA, newline)
 
     # Defined names: a sheet's own names point at its place among the sheets here.
     replaced = {c.replaces.index for c in copies if c.replaces is not None}

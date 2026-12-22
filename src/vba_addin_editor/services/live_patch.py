@@ -6,9 +6,11 @@ to the add-in Excel has open:
 - code (macros, classes, UserForms, renames, deletions, references) changes in
   the loaded VBA project, through the VBA object model;
 - the whole ribbon comes from a tiny ribbon-only add-in, the *overlay*, whose
-  callbacks name the add-in's workbook. Any ribbon change is a new overlay.
+  callbacks name the add-in's workbook. Any ribbon change is a new overlay;
+- worksheets that came with an export are copied from a workbook opened for a
+  moment (``live_sheets``).
 
-Both need the add-in loaded in a special way once (*primed*): read-only, so
+All need the add-in loaded in a special way once (*primed*): read-only, so
 Excel does not lock the file, and from a copy whose own ribbon is hidden:
 buttons pinned to Excel's Quick Access Toolbar are found only there.
 The file on disk is never changed for this.
@@ -38,6 +40,7 @@ from vba_addin_editor.domain.document import (
     ModuleDraft,
     XmlPartDraft,
 )
+from vba_addin_editor.services import live_sheets
 from vba_addin_editor.services import ribbon_service as rs
 
 PREFIX = "vbaaelive"
@@ -111,10 +114,12 @@ class LivePatch:
     overlay_number: int = 0  # 0 without an overlay
     keep_overlay: bool = False  # the one that is open already shows this
     stale_pins: bool = False  # see LiveSession
+    sheets: live_sheets.SheetPatch | None = None
+    sheet_modules: tuple[ModulePatch, ...] = ()  # the code of those sheets, once they are there
 
     @property
     def changes_code(self) -> bool:
-        return bool(self.modules or self.removed or self.renamed or self.references)
+        return bool(self.modules or self.removed or self.renamed or self.references or self.sheets)
 
 
 def overlay_name(token: str, number: int) -> str:
@@ -412,14 +417,21 @@ def _overlay_of(draft: DocumentDraft, package: bytes, token: str) -> bytes | Non
         raise _NeedsReload from exc
 
 
-def _ribbon_changes(draft: DocumentDraft, changes: ChangeSet) -> bool:
-    """Does this save change the ribbon? Raises when it changes any other part of the package."""
+def _package_changes(draft: DocumentDraft, changes: ChangeSet) -> tuple[bool, set[str]]:
+    """Does this save change the ribbon, and which other parts of the package?"""
     paths = {p.path for p in draft.changed_xml_parts()} | {p.path for p in draft.binary_parts}
     paths |= {p.path for p in changes.parts_removed}
     ribbon = {p for p in paths if p.lower().startswith("customui/") or rs.is_ribbon_part(p)}
-    if paths - ribbon - ({_ROOT_RELS, _TYPES} if ribbon else set()):
-        raise _NeedsReload
-    return bool(ribbon)
+    return bool(ribbon), paths - ribbon - ({_ROOT_RELS, _TYPES} if ribbon else set())
+
+
+def _sheet_patch(draft: DocumentDraft, built: bytes, paths: set[str]) -> live_sheets.SheetPatch | None:
+    if not paths:
+        return None
+    try:
+        return live_sheets.plan_sheets(draft, built, paths)
+    except (live_sheets.CannotCarry, KeyError, zipfile.BadZipFile) as exc:
+        raise _NeedsReload from exc
 
 
 # -- the code --------------------------------------------------------------------
@@ -475,11 +487,14 @@ def _imported(draft: DocumentDraft, module: ModuleDraft, old: str | None) -> Mod
     return ModulePatch(name, old, _ATTRIBUTE_RE.sub("", module.body), source, suffix, binary)
 
 
-def _module_patches(draft: DocumentDraft) -> tuple[ModulePatch, ...]:
+def _module_patches(draft: DocumentDraft, apart: frozenset[str] = frozenset()) -> tuple[ModulePatch, ...]:
+    """Every changed or new module but those named in ``apart`` (casefolded)."""
     out: list[ModulePatch] = []
     layouts = {m.id for m in draft.changed_form_layouts()}
     edited = {m.id: m for m in [*draft.changed_existing_modules(), *draft.changed_form_layouts()]}
     for m in edited.values():
+        if m.current_name.casefold() in apart:
+            continue
         old = _HELP_ID_RE.sub("", m.original_body or "")
         new = _HELP_ID_RE.sub("", m.body)
         # The object model neither shows nor takes hidden Attribute lines; an import does.
@@ -487,15 +502,27 @@ def _module_patches(draft: DocumentDraft) -> tuple[ModulePatch, ...]:
             out.append(_imported(draft, m, old))
         else:
             out.append(ModulePatch(m.current_name, old, new))
-    out += [_imported(draft, m, None) for m in draft.new_modules()]
+    out += [_imported(draft, m, None) for m in draft.new_modules() if m.current_name.casefold() not in apart]
     return tuple(out)
 
 
-def _code_patch(draft: DocumentDraft, token: str) -> LivePatch:
+def _sheet_module(draft: DocumentDraft, code_name: str) -> ModulePatch:
+    """The whole code of a sheet Excel gets as a new one, with an empty module."""
+    module = draft.find_current(code_name)
+    if module is None or module.is_deleted or module.project_item_kind != "document":
+        raise _NeedsReload
+    body = _HELP_ID_RE.sub("", module.body)
+    if _ATTRIBUTE_RE.search(body):
+        raise _NeedsReload
+    return ModulePatch(module.current_name, "", body)
+
+
+def _code_patch(draft: DocumentDraft, token: str, sheets: live_sheets.SheetPatch | None = None) -> LivePatch:
+    sheet_modules = tuple(_sheet_module(draft, s.code_name) for s in sheets.sheets) if sheets is not None else ()
     documents = {m.id for m in draft.modules if m.project_item_kind == "document"}
     return LivePatch(
         token,
-        modules=_module_patches(draft),
+        modules=_module_patches(draft, frozenset(m.name.casefold() for m in sheet_modules)),
         removed=tuple(m.origin_name or m.current_name for m in draft.deleted_original_modules()),
         renamed=tuple((m.origin_name or "", m.current_name) for m in draft.changed_names()),
         references=tuple(draft.added_references),
@@ -507,6 +534,8 @@ def _code_patch(draft: DocumentDraft, token: str) -> LivePatch:
         open=frozenset(
             m.current_name.casefold() for m in draft.modules if m.id in documents and _OPEN_RE.search(m.body)
         ),
+        sheets=sheets,
+        sheet_modules=sheet_modules,
     )
 
 
@@ -532,8 +561,8 @@ def plan_prime(
     try:
         if not _can_live_in_place(draft):
             return None
-        _code_patch(draft, token)
-        ribbon_changes = _ribbon_changes(draft, changes)
+        ribbon_changes, others = _package_changes(draft, changes)
+        _code_patch(draft, token, _sheet_patch(draft, built, others))
         overlay = _overlay_of(draft, built, token)
         if overlay is None:
             return PrimePlan(token, None, None)
@@ -558,7 +587,9 @@ def plan_patch(
     try:
         if not _can_live_in_place(draft):
             return None
-        patch = replace(_code_patch(draft, session.token), stale_pins=session.stale_pins)
+        ribbon_changes, others = _package_changes(draft, changes)
+        sheets = _sheet_patch(draft, built, others)
+        patch = replace(_code_patch(draft, session.token, sheets), stale_pins=session.stale_pins)
         ribbon = effective_ribbon(draft)
         # Changed code loses its variables, the ribbon object onLoad gave it among
         # them, and may give other labels: such a ribbon is loaded again.
@@ -567,7 +598,7 @@ def plan_patch(
             for e in rs.element_tree(ribbon.text or "")
             for name, _v, _o in e.attrs
         )
-        if not _ribbon_changes(draft, changes) and not stale:
+        if not ribbon_changes and not stale:
             return replace(patch, overlay_number=session.overlay, keep_overlay=True)
         if session.own_ribbon:
             return None

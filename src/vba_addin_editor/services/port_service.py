@@ -1249,9 +1249,14 @@ class PortPlan:
             lines.append("Renamed so nothing clashes with this add-in or the one it came from:")
             lines += [f"  • {what} {old} → {new}" for what, old, new in self.renames]
             lines.append("")
-        if self.warnings:
+        checks = [w for w in self.warnings if w not in self.minor]
+        if checks:
             lines.append("Check after importing:")
-            lines += [f"  • {w}" for w in self.warnings]
+            lines += [f"  • {w}" for w in checks]
+            lines.append("")
+        if self.minor:
+            lines.append("Good to know:")
+            lines += [f"  • {w}" for w in self.minor]
         return "\n".join(lines).rstrip()
 
 
@@ -1883,13 +1888,12 @@ class _Porter:
         ]
 
     def _record_outcomes(self, items: list[ExportItem]) -> None:
-        rank = {SAME: 0, UPDATE: 1, NEW: 2}
         for item in items:
             states = {self._outcome(node) for node in self._item_nodes(item)}
-            if states == {NEW} or not states:
+            if states == {NEW}:
                 self.plan.outcomes[item.key] = NEW
             else:
-                self.plan.outcomes[item.key] = SAME if max(states, key=lambda x: rank[x]) == SAME else UPDATE
+                self.plan.outcomes[item.key] = SAME if states <= {SAME} else UPDATE
         for key, sheet in self.sheets.items():
             self.plan.sheets[sheet.name] = self.pieces.get(("sheet", key), NEW)
 
