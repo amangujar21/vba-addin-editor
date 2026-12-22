@@ -449,3 +449,23 @@ def test_function_descriptions_are_not_taken_for_names(tmp_path: Path):
     _rewrite(source, edit)
     draft = DocumentService().open(source)
     assert "Described" not in [n.name for n in sc.book_of(draft).names]
+
+
+def test_a_pivot_table_left_behind_is_mentioned(tmp_path: Path):
+    """The sheet's XML does not show it: only its relationships do."""
+    source = build_sheet_source(tmp_path / "Source.xlam")
+    kind = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotTable"
+
+    def edit(members: dict) -> None:
+        name = "xl/worksheets/_rels/sheet1.xml.rels"
+        members[name] = members[name].replace(
+            b"</Relationships>",
+            f'<Relationship Id="rId99" Type="{kind}" Target="../pivotTables/pivotTable1.xml"/></Relationships>'.encode(),
+        )
+
+    _rewrite(source, edit)
+    target = DocumentService().open(build_sheet_target(tmp_path / "Target.xlam"))
+    plan = ps.plan_export(
+        DocumentService().open(source), target, [ps.ExportItem.of_sheet("Data")], suffix="_T", check_references=False
+    )
+    assert plan.ok and any("pivot tables were copied as plain cells" in w for w in plan.warnings), plan.describe()

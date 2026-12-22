@@ -119,6 +119,22 @@ ribbon control onto another add-in's tab opens it too. **Export Everything to
 Another Add-in…** (File menu, Ribbon menu, or right-click empty space in the
 Ribbon view) opens it with the whole add-in ticked.
 
+The dialog fits any screen, from a small laptop at 150 % up. On the left is
+what the add-in has, with a **Find** box; on the right, in plain words, what
+will happen. **Show details** adds every rename and reference, **More options**
+the group name, the name suffix and a second copy.
+
+**Copying again updates the earlier copy.** A button, macro, module, form or
+worksheet you copied before is found and brought up to date where it is: no
+deleting first, no second copy. It keeps its place on the ribbon, its names,
+and anything you added to the copied module. The list says **changed** or **up
+to date** beside everything copied before, and a bar on top updates all that
+changed with one click. Edits you made to the copied code itself are replaced
+by the source's; a worksheet that did not change in the source is left as it
+is. To move a copy choose another place for it; for a second copy tick **Add a
+second copy** under **More options**. Copies made by older versions are
+recognised by their names and code.
+
 Tick any mix of: whole custom tabs, groups, menus, buttons and other
 controls (a ticked tab or group brings everything in it), single macros,
 whole standard or class modules, and UserForms. Each ticked ribbon control
@@ -168,8 +184,12 @@ independent:
 - **Worksheets and defined names** (Excel): code that reads its own add-in's
   sheets (`Sheet1.Range(...)`, `ThisWorkbook.Worksheets("Rates")`,
   `ThisWorkbook.Names("TaxRate")`) brings those sheets, with their cell
-  values, formulas, formats and sheet code, and the sheets and names their
-  formulas use. Defined names come along even when no sheet does (a constant
+  values, formulas, formats and sheet code, their pictures, shapes, charts,
+  notes and tables, and the sheets and names their formulas use. So do
+  templates whose names stand in cells of a sheet the code reads (an index of
+  templates), start with a text the code has (`"TPL_" & id`) or are reached
+  through a variable (`Set wb = ThisWorkbook`). A sheet that comes along is
+  marked in the list; untick it to leave it out. Defined names come along even when no sheet does (a constant
   like `TaxRate = 0.25`). A sheet whose name the other add-in already has is copied as
   `Rates (Source)` with a code name of its own, and the code follows. Copied
   sheets come after the other add-in's own, so a sheet picked by its place,
@@ -177,8 +197,9 @@ independent:
   place worked out as the code runs, a count or a loop over the sheets is
   reported. Between a workbook on the 1904 date system and one on the 1900
   system, date-formatted cells move by 1462 days so they show the same date. Formulas
-  that read other workbooks keep their values only; pictures, charts, tables
-  and controls on a sheet are not copied (the preview says so). The dialog
+  that read other workbooks keep their values only, threaded comments become
+  notes, and form controls, ActiveX controls, slicers and pivot tables on a
+  sheet are not copied (the preview says so). The dialog
   lists every worksheet and the defined names; **Export Everything** ticks
   the ones in use. A copied sheet's code module goes with its sheet: it cannot
   be renamed or deleted on its own before the save.
@@ -542,8 +563,11 @@ that much longer.
   read-only: code changed in Excel's own VBA editor cannot be saved to the file
   from there. Edit in this editor. Its ribbon comes from a small helper add-in
   (`vbaae-live-….xlam`, never saved in your folders) for as long.
-- These still reload the add-in: worksheets copied into it, edits to package
-  XML other than the ribbon, an add-in whose code saves its own file, and hidden
+- Worksheets that came with a copy show at once too: Excel copies them from a
+  file opened for a moment, which takes it a second or two. A sheet with
+  controls on it, or a workbook with a protected structure, needs a reload.
+- These still reload the add-in: other edits to package
+  XML than the ribbon and sheets, an add-in whose code saves its own file, and hidden
   `Attribute` lines in a sheet's or the workbook's module.
 - Buttons and macros pinned to Excel's Quick Access Toolbar keep working. A
   pinned button you change yourself looks and acts as before on the toolbar

@@ -825,6 +825,8 @@ def copy_sheet_xml(
         if count:
             context.note(f"Sheet {label}: its {what} were not copied.")
     text, kept = _bring_linked(source, copy, context, parts, text, prefix, part_path)
+    if any(link.tail == "pivotTable" for link in sp.links_of(source.draft, copy.sheet.part)):
+        context.note(f"Sheet {label}: its pivot tables were copied as plain cells.")
 
     # Hyperlinks: each keeps its relationship (a web address or a file); nothing else is linked.
     sheet_rels = {link.rid: (link.kind, link.target) for link in sp.links_of(source.draft, copy.sheet.part)}

@@ -138,6 +138,9 @@ def find(src: _Project, tgt: _Project, src_file: str, suffix: str,
     origins = {key: origin for key, mod in tgt.modules.items() if (origin := origin_of(mod.body)) is not None}
     ours = {key: origin for key, origin in origins.items() if origin.file.casefold() == file}
     called = {rs.split_callback_name(e.callback.name)[1].casefold() for e in rs.ribbon_entries(tgt.draft)}
+    ours, further = _one_copy(ours, tgt, tgt_book, called)
+    for key in further:
+        out.others.setdefault(origins[key].name.casefold(), []).append(tgt.modules[key].name)
     _find_modules(out, src, tgt, ours, ending, called)
     _find_startup(out, tgt, ours)
     if not ours:
@@ -163,6 +166,74 @@ def find(src: _Project, tgt: _Project, src_file: str, suffix: str,
     return out
 
 
+def _one_copy(
+    ours: dict[str, Origin], tgt: _Project, tgt_book: sc.Book | None, called: set[str]
+) -> tuple[dict[str, Origin], list[str]]:
+    """``ours`` with one copy of everything, and the modules of further copies.
+
+    The user may have several copies on purpose. The modules of one refer to one
+    another, never to those of another, so the copy to update is a set of modules
+    that hang together: the fullest, then the one the ribbon runs, then the last.
+    """
+
+    def kind(key: str) -> tuple:
+        origin = ours[key]
+        return origin.kind, origin.name.casefold(), origin.book, tgt.modules[key].kind
+
+    copies: dict[tuple, list[str]] = {}
+    for key in ours:
+        copies.setdefault(kind(key), []).append(key)
+    several = {k: keys for k, keys in copies.items() if len(keys) > 1}
+    if not several:
+        return ours, []
+    sheets = {s.code_name.casefold(): s for s in tgt_book.worksheets()} if tgt_book is not None else {}
+    called_by: dict[str, set[str]] = {}  # module -> what others refer to it by
+    words: dict[str, set[str]] = {}
+    for key in (key for keys in several.values() for key in keys):
+        mod = tgt.modules[key]
+        called_by[key] = {mod.name.casefold()}
+        if mod.kind == "standard":
+            called_by[key] |= {name for i in mod.items for name, n in i.names.items() if n.public}
+        words[key] = _words(mod) | {tok.text.casefold() for tok in mod.toks if tok.kind == "str"}
+        if key in sheets and tgt_book is not None:
+            called_by[key].add(sheets[key].name.casefold())
+            info = sc.sheet_dependencies(tgt_book.part_text(sheets[key].part))
+            words[key] |= info.sheets() | info.functions()
+
+    links: list[tuple[int, int, str, str]] = []
+    for siblings in several.values():
+        for key in siblings:
+            shared = set().union(*(words[k] for k in siblings if k != key))
+            for what, holders in several.items():
+                if what == kind(key):
+                    continue
+                for other in holders:
+                    # A name both copies of the other module have says nothing, and one that
+                    # all copies of this module mention says little.
+                    telling = called_by[other] - set().union(*(called_by[k] for k in holders if k != other))
+                    met = words[key] & telling
+                    if met:
+                        links.append((len(met - shared), len(met), key, other))
+    group = {key: {key} for key in words}
+    for _own, _all, one, other in sorted(links, key=lambda link: link[:2], reverse=True):
+        a, b = group[one], group[other]
+        if a is not b and not {kind(k) for k in a} & {kind(k) for k in b}:
+            a |= b
+            group.update(dict.fromkeys(b, a))
+    order = {key: n for n, key in enumerate(ours)}
+
+    def rank(keys: set[str]) -> tuple:
+        run = sum(1 for k in keys for i in tgt.modules[k].items for name in i.names if name in called)
+        return len(keys), run, max(order[k] for k in keys)
+
+    kept: dict[tuple, str] = {}
+    for keys in sorted({id(g): g for g in group.values()}.values(), key=rank, reverse=True):
+        for key in keys:
+            kept.setdefault(kind(key), key)
+    further = [key for keys in several.values() for key in keys if key not in kept.values()]
+    return {k: o for k, o in ours.items() if k not in further}, further
+
+
 def _find_modules(out: Earlier, src: _Project, tgt: _Project, ours: dict[str, Origin], suffix: str, called: set[str]) -> None:
     candidates: dict[str, list[tuple[tuple, _Module, dict[str, str]]]] = {}
     for order, (key, origin) in enumerate(ours.items()):
@@ -184,7 +255,7 @@ def _find_modules(out: Earlier, src: _Project, tgt: _Project, ours: dict[str, Or
         out.modules[key] = tmod
         out.names.update({(key, name): here for name, here in names.items()})
         if len(found) > 1:
-            out.others[key] = [m.name for _s, m, _n in found[:-1]]
+            out.others.setdefault(key, []).extend(m.name for _s, m, _n in found[:-1])
 
 
 def _find_startup(out: Earlier, tgt: _Project, ours: dict[str, Origin]) -> None:

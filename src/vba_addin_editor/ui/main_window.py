@@ -4171,14 +4171,19 @@ class MainWindow(TabsMixin):
         sheets = sum(1 for line in plan.summary if line.startswith("Worksheet "))
         if sheets:
             what += f" and {sheets} worksheet(s)"
-        self.status.config(
-            text=f"Copied {what} into {draft.baseline.path.name}. Nothing is written until Save File."
-        )
-        if plan.warnings:
+        name = draft.baseline.path.name
+        if ps.NEW not in {*plan.outcomes.values(), *plan.sheets.values()} and plan.outcomes:
+            done = f"Updated {len(plan.updates)} thing(s) copied to {name} before"
+        else:
+            done = f"Copied {what} into {name}"
+        self.status.config(text=f"{done}. Nothing is written until Save File.")
+        checks = [w for w in plan.warnings if w not in plan.minor]
+        if checks:
             messagebox.showinfo(
                 APP_NAME,
-                "Imported. Nothing is written until Save File. Please check:\n\n"
-                + "\n".join(f"• {w}" for w in plan.warnings),
+                f"{done}. Nothing is written until Save File. Please check:\n\n"
+                + "\n".join(f"• {w}" for w in checks[:12])
+                + (f"\n• and {len(checks) - 12} more" if len(checks) > 12 else ""),
             )
         return True
 
@@ -4352,15 +4357,24 @@ class MainWindow(TabsMixin):
         everything: bool = False,
     ):
         """The copy dialog; the confirmed plan (computed on a copy of ``target``) or None."""
+        suffix = ps.default_suffix(target)
+
+        def plan(items: list[ps.ExportItem], suffix: str, label: str = "", **options) -> ps.PortPlan:
+            return ps.plan_export(source, target, items, suffix=suffix, group_label=label, **options)
+
+        def earlier() -> ps.PortPlan | None:
+            items = ps.earlier_copies(source, target, suffix=suffix)
+            return plan(items, suffix) if items else None
+
         dialog = ExportDialog(
             self.root,
             source=source,
             target_name=target.baseline.path.name,
             targets_for=lambda control: ps.port_targets(target, control),
-            plan=lambda items, suffix, label: ps.plan_export(
-                source, target, items, suffix=suffix, group_label=label
-            ),
-            suffix=ps.default_suffix(target),
+            plan=plan,
+            earlier=earlier,
+            hold=(self._hold_gc, self._release_gc),
+            suffix=suffix,
             show_part=len([p for p in rs.ribbon_parts(target) if p.editable]) > 1,
             preselect=preselect,
             title=title or "Copy to Another Add-in",

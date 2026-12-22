@@ -230,14 +230,43 @@ def px(*values: float) -> int | tuple[int, ...]:
 def window_size(width: float, height: float, fit: tk.Misc | None = None) -> tuple[int, int]:
     """A window size designed at 96 DPI, in this screen's pixels.
 
-    With ``fit``, it is kept inside that window's screen, leaving room for the
-    title bar and the taskbar (a small screen at 150 % is under 800 px high).
+    With ``fit``, it is kept inside the screen that window is on, leaving room for
+    the title bar and the taskbar (a small screen at 150 % is under 800 px high).
     """
     w, h = _px(width), _px(height)
     if fit is not None:
-        w = min(w, fit.winfo_screenwidth() - _px(40))
-        h = min(h, fit.winfo_screenheight() - _px(100))
+        _x, _y, area_width, area_height = work_area(fit)
+        w = min(w, area_width - _px(24))
+        h = min(h, area_height - _px(56))
     return w, h
+
+
+def work_area(widget: tk.Misc) -> tuple[int, int, int, int]:
+    """(x, y, width, height) of the screen ``widget``'s window is on, without the taskbar."""
+    top = widget.winfo_toplevel()
+    owner = top.master.winfo_toplevel() if top.master is not None else top  # a dialog opens over it
+    if sys.platform == "win32":
+        try:
+            info = _MonitorInfo(cbSize=ctypes.sizeof(_MonitorInfo))
+            user32 = ctypes.windll.user32
+            user32.MonitorFromWindow.restype = ctypes.c_void_p
+            monitor = user32.MonitorFromWindow(ctypes.c_void_p(owner.winfo_id()), _MONITOR_DEFAULTTONEAREST)
+            if user32.GetMonitorInfoW(ctypes.c_void_p(monitor), ctypes.byref(info)):
+                left, upper, right, lower = info.rcWork
+                return left, upper, right - left, lower - upper
+        except (AttributeError, OSError, tk.TclError):
+            pass
+    return 0, 0, widget.winfo_screenwidth(), widget.winfo_screenheight() - _px(48)
+
+
+_MONITOR_DEFAULTTONEAREST = 2
+
+
+class _MonitorInfo(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", ctypes.c_uint32), ("rcMonitor", ctypes.c_long * 4), ("rcWork", ctypes.c_long * 4),
+        ("dwFlags", ctypes.c_uint32),
+    ]
 
 
 def size(width: float, height: float, fit: tk.Misc | None = None) -> str:
@@ -808,8 +837,9 @@ def present(window: tk.Toplevel, *, modal: bool = True) -> None:
     width, height = getattr(window, "_vbaae_size", (window.winfo_reqwidth(), window.winfo_reqheight()))
     x = parent.winfo_rootx() + (parent.winfo_width() - width) // 2
     y = parent.winfo_rooty() + max((parent.winfo_height() - height) // 3, 0)
-    x = max(min(x, window.winfo_screenwidth() - width), 0)
-    y = max(min(y, window.winfo_screenheight() - height - px(48)), 0)
+    left, top, area_width, area_height = work_area(window)
+    x = max(min(x, left + area_width - width - px(8)), left)
+    y = max(min(y, top + area_height - height - px(40)), top)  # the title bar comes on top
     window.geometry(f"+{x}+{y}")
     set_title_bar(window)
     window.deiconify()

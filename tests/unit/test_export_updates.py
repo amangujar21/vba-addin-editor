@@ -367,3 +367,33 @@ def test_everything_copied_earlier_is_listed(tmp_path: Path):
     keys = {item.key for item in ps.earlier_copies(source, target, suffix="_Target")}
     assert {"m:Templates.ApplyTemplate", "w:TPL_INDEX", "w:TPL_A"} <= keys
     assert any(key.startswith("c:") for key in keys)
+
+
+def test_with_two_copies_one_is_updated_as_a_whole(tmp_path: Path):
+    """The parts of the two are never mixed: a macro of one must not end up calling the other's."""
+    modules = {
+        "Calc": CALC.replace("Rate(1)", "Rate(1) + Level").replace("Rate(2)", 'Rate(2) & "Calc"'),
+        "Store": 'Public Level As Long\nPublic Sub Raise()\n    Dim b As New CBag\n    b.Add "Calc", Rate(3)\nEnd Sub\n',
+    }
+    bag = {"CBag": "Private m As Long\nPublic Sub Add(ByVal k As String, ByVal v As Double)\n    Level = Level + v\nEnd Sub\n"}
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+
+    def source(folder: str, calc: str):
+        return _open(_addin(tmp_path / folder / "Source.xlam", {**modules, "Calc": calc}, classes=bag, ribbon=SRC_RIBBON))
+
+    old = source("a", modules["Calc"])
+    target = _target(tmp_path / "t")
+    items = [_control(old, "btnTrend"), _control(old, "btnSum"), ps.ExportItem.of_macro("Store", "Raise")]
+    for _ in range(2):
+        target = _apply_save_reopen(target, _plan(old, target, *items, update=False))
+    before = {m.current_name: m.body for m in target.modules}
+    assert len([n for n in before if n.startswith("Store")]) == 2 == len([n for n in before if n.startswith("CBag")])
+    earlier = ps.earlier_copies(old, target, suffix=ps.default_suffix(target))
+    _nothing_changed(_plan(old, target, *earlier), target)
+
+    new = source("b", modules["Calc"].replace('"v1"', '"v2"'))
+    plan = _plan(new, target, *earlier)
+    after = {m.current_name: m.body for m in _apply_save_reopen(target, plan).modules}
+    changed = [n for n in after if after[n] != before.get(n)]
+    assert after.keys() == before.keys() and len(changed) == 1 and '"v2"' in after[changed[0]], changed

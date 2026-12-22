@@ -2378,7 +2378,7 @@ class _Porter:
 
     def _find_aliases(self) -> dict[tuple[str, int | None], set[str]]:
         found: dict[tuple[str, int | None], set[str]] = {}
-        other: set[tuple[str, int | None, str]] = set()
+        other: set[tuple[tuple[str, int | None], str]] = set()
         sets: list[tuple[str, _Module, int, int, str, bool]] = []
         for key, mod in self.src.modules.items():
             for k, tok in enumerate(mod.toks[:-3]):
@@ -2409,9 +2409,9 @@ class _Porter:
             if own:
                 found.setdefault(scope, set()).add(name)
             else:
-                other.add((*scope, name))
-        for scope, name in [((a, b), c) for a, b, c in other]:
-            found.get(scope, set()).discard(name)
+                other.add((scope, name))
+        for where, name in other:
+            found.get(where, set()).discard(name)
         return found
 
     def _with_book(self, mod: _Module, k: int) -> bool:
@@ -2717,15 +2717,31 @@ class _Porter:
         if not self.earlier:
             return None
         sheets = {here.name.casefold() for here in self.earlier.sheets.values()}
-        for wanted in (name.name, name.name + self.suffix):
-            for here in self.tgt_book.names:
-                if here.local is not None or here.name.casefold() != wanted.casefold():
-                    continue
-                refs = sc.scan_formula(here.formula).sheets()
-                plain = re.sub(re.escape(self.suffix) + r"\b", "", here.formula)  # as it was before renames
-                if (refs and refs <= sheets) or (not refs and (wanted != name.name or plain == name.formula)):
-                    return here.name
-        return None
+        found: list[str] = []
+        for here in self.tgt_book.names:
+            same = here.name.casefold() == name.name.casefold()
+            if here.local is not None or not (
+                same or re.fullmatch(re.escape(name.name + self.suffix) + r"\d*", here.name, re.IGNORECASE)
+            ):
+                continue
+            refs = sc.scan_formula(here.formula).sheets()
+            plain = re.sub(re.escape(self.suffix) + r"\d*\b", "", here.formula)  # as it was before renames
+            if (refs and refs <= sheets) or (not refs and (not same or plain == name.formula)):
+                found.append(here.name)
+        if len(found) > 1:  # several copies: the one that the copy to update uses
+            used = self._names_in_earlier()
+            found = [n for n in found if n.casefold() in used] or found
+        return min(found, key=len, default=None)
+
+    def _names_in_earlier(self) -> set[str]:
+        """The words in the code and on the sheets of the earlier copy, casefolded."""
+        assert self.tgt_book is not None
+        earlier = self.earlier
+        modules = [*earlier.modules.values(), *earlier.classes.values(), *earlier.forms.values()]
+        used = {tok.text.casefold() for mod in modules for tok in mod.toks if tok.kind in ("id", "str")}
+        for sheet in earlier.sheets.values():
+            used |= {word.casefold() for word in re.findall(r"[^\W\d][\w.]*", self.tgt_book.part_text(sheet.part))}
+        return used
 
     def _decide_table_names(self) -> None:
         """A table's name is unique in a workbook: a clash gets a new one, which code and formulas follow."""
@@ -3390,6 +3406,7 @@ class _Porter:
             if new != mod.name:
                 self.plan.renames.append(("module", mod.name, new))
 
+        stem = ""
         if self.book is not None:
             stem = re.sub(r"[^A-Za-z0-9]", "", Path(self.src_file).stem)[:18] or "Imported"
             stem = stem if stem[0].isalpha() else "A" + stem

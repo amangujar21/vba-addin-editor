@@ -707,7 +707,7 @@ def _export(window: mw.MainWindow, source_tab, target_tab, monkeypatch, *, excel
     seen: list[ps.PortPlan] = []
 
     def ask(src, tgt, *, preselect=(), title="", everything=False):
-        plan = ps.plan_export(src, tgt, _items(src, tgt, excel=excel), suffix=ps.default_suffix(tgt))
+        plan = ps.plan_export(src, tgt, _items(src, tgt, excel=excel), suffix=ps.default_suffix(tgt), update=False)
         seen.append(plan)
         return plan
 
@@ -741,6 +741,11 @@ def _workflow(root, ui, monkeypatch, source: Path, target: Path) -> list[Copy]:
     source_tab, target_tab = window.tab_for_path(source), window.tab_for_path(target)
     copies = [_export(window, source_tab, target_tab, monkeypatch, excel=excel) for _ in range(2)]
     assert rs.check_ribbon(target_tab.draft) == []
+    source_draft, draft = source_tab.draft, target_tab.draft
+    items = ps.earlier_copies(source_draft, draft, suffix=ps.default_suffix(draft))
+    again = ps.plan_export(source_draft, draft, items, suffix=ps.default_suffix(draft))
+    assert again.ok and items and set(again.outcomes.values()) == {ps.SAME}, again.describe()
+    assert [m.body for m in again.draft.modules] == [m.body for m in draft.modules]
     code = "\n".join(m.body for m in target_tab.draft.modules if not m.is_deleted)
     for copy in copies:  # the dynamic menu's item runs the copy's own macro
         assert copy.macro("OnMenuPick") != "OnMenuPick", copy.plan.renames

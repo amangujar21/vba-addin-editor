@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 import tkinter as tk
 from pathlib import Path
 
@@ -9,12 +10,14 @@ import pytest
 from conftest import build_port_source as build_source
 from conftest import build_xlam, build_xlam_with_ribbon
 from helpers import make_service
-from sheet_builders import build_sheet_source
+from sheet_builders import build_sheet_source, build_template_source
 
 from vba_addin_editor.services import port_service as ps
 from vba_addin_editor.services import ribbon_service as rs
 from vba_addin_editor.services.document_service import DocumentService
+from vba_addin_editor.ui import export_dialog as ed
 from vba_addin_editor.ui import main_window as mw
+from vba_addin_editor.ui import theme
 from vba_addin_editor.ui.export_dialog import CHECKED, INCLUDED, UNCHECKED, ExportDialog
 
 PART = "customUI/customUI14.xml"
@@ -53,18 +56,33 @@ def window(root, tmp_path: Path):
     return win
 
 
-def _dialog(win, source, target, preselect=()):
+def _dialog(win, source, target, preselect=(), **options):
+    def plan(items, suffix, label="", **more):
+        return ps.plan_export(
+            source, target, items, suffix=suffix, group_label=label, check_references=False, **more
+        )
+
+    def earlier():
+        items = ps.earlier_copies(source, target, suffix="_Ribbon")
+        return plan(items, "_Ribbon") if items else None
+
     return ExportDialog(
         win.root,
         source=source,
         target_name=target.baseline.path.name,
         targets_for=lambda c: ps.port_targets(target, c),
-        plan=lambda items, suffix, label: ps.plan_export(
-            source, target, items, suffix=suffix, group_label=label, check_references=False
-        ),
+        plan=plan,
         suffix="_Ribbon",
         preselect=preselect,
+        earlier=earlier,
+        **options,
     )
+
+
+def _shown(dialog, *, details: bool = False) -> str:
+    dialog.details_var.set(details)
+    dialog._show_plan()
+    return dialog.preview.get("1.0", "end")
 
 
 def _key(draft, control_id: str) -> str:
@@ -80,15 +98,17 @@ def test_dialog_ticks_several_things_and_plans_them_together(window):
     tab_row, group_row = _key(source, "tabSrc"), _key(source, "grpReports")
     assert dialog.tree.parent(group_row) == tab_row
     assert dialog.tree.parent(_key(source, "btnReport")) == group_row
-    assert "Tick a ribbon control" in dialog.preview.get("1.0", "end")
+    assert "Nothing ticked yet" in _shown(dialog)
     assert str(dialog.import_btn.cget("state")) == "disabled"
 
     dialog.check(_key(source, "btnReport"))
     dialog.check(_key(source, "btnOther"))
     dialog.check("m:RibbonCode.AfterReport")
     # Loose controls share one new group by default.
-    assert all(dialog.where[k] == dialog.where[_key(source, "btnReport")] for k in dialog.where)
-    text = dialog.preview.get("1.0", "end")
+    assert len(set(dialog.plan.places.values())) == 1 and len(dialog.plan.places) == 2
+    text = _shown(dialog)
+    assert text.startswith("New in Ribbon.xlam") and "Module RibbonCode (" in text and "→" not in text
+    text = _shown(dialog, details=True)
     assert "RunReport → RunReport_Ribbon" in text and "Unrelated → Unrelated_Ribbon" in text
     dialog.confirm()
     plan = dialog.result
@@ -113,7 +133,7 @@ def test_ticking_a_tab_includes_what_is_in_it(window):
     assert dialog.tree.item(_key(source, "tabSrc"), "text").startswith(CHECKED)
     items = dialog.items()
     assert [i.control.control_id for i in items] == ["tabSrc"]
-    assert items[0].where.describe() == "New tab on the ribbon"
+    assert dialog.target_box.get() == "New tab on the ribbon" == dialog.plan.places[_key(source, "tabSrc")]
     assert dialog.plan is not None and dialog.plan.ok, dialog.plan.describe()
     dialog.win.destroy()
 
@@ -122,7 +142,7 @@ def test_no_ribbon_in_target_gets_a_new_tab(window, tmp_path: Path):
     plain = DocumentService().open(build_xlam(tmp_path / "plain" / "Plain.xlam"))
     source = window.active_tab.draft
     dialog = _dialog(window, source, plain, preselect=[_key(source, "btnReport")])
-    preview = dialog.preview.get("1.0", "end")
+    preview = _shown(dialog)
     assert "A new group on a new tab of this add-in (on a new ribbon)" in preview
     assert "A ribbon for this add-in" in preview
     assert dialog.plan is not None and dialog.plan.ok
@@ -380,3 +400,170 @@ def test_copied_sheet_module_goes_with_its_sheet(window, tmp_path: Path, monkeyp
     reopened = DocumentService().open(draft.baseline.path)
     module = reopened.find_current(name)
     assert module is not None and not module.can_delete and not module.can_rename
+
+
+# -- copying again, what comes along, and any screen --------------------------------------------
+
+
+def _again(window, tmp_path: Path):
+    """The target with btnReport copied, and a source whose macro has changed since."""
+    source, target = window.active_tab.draft, window.tabs[0].draft
+    ps.apply_port(target, _dialog(window, source, target, [_key(source, "btnReport")]).plan)
+    module = source.find_current("RibbonCode")
+    return source, target, module
+
+
+def test_copying_again_offers_an_update(window, tmp_path: Path):
+    source, target, module = _again(window, tmp_path)
+    key = _key(source, "btnReport")
+    dialog = _dialog(window, source, target, [key])
+    assert dialog.count_label.cget("text") == "Already up to date: nothing to copy."
+    assert str(dialog.import_btn.cget("state")) == "disabled"
+    assert dialog.tree.set(key, "state") == "up to date" and not dialog.earlier_bar.winfo_manager()
+    dialog.win.destroy()
+
+    module.body = module.body.replace("Public Sub RunReport(control As IRibbonControl)",
+                                      "Public Sub RunReport(control As IRibbonControl)\n    Debug.Print 2")
+    dialog = _dialog(window, source, target, [key])
+    assert dialog.import_btn.cget("text") == "Update" and dialog.tree.set(key, "state") == "changed"
+    assert dialog.target_box.get().startswith("Where it is now: ")
+    assert _shown(dialog).startswith("Updated in Ribbon.xlam")
+    dialog.confirm()
+    assert window.apply_export(window.tabs[0], dialog.result)
+    assert target.xml_part_by_path(PART).text.count('onAction="RunReport_Ribbon"') == 1
+    assert "Debug.Print 2" in target.find_current("RibbonCode").body
+    assert window.status.cget("text").startswith("Updated 1 thing")
+    window.undo()  # one step
+    assert "Debug.Print 2" not in target.find_current("RibbonCode").body
+    assert target.find_current("RibbonCode") is not None
+
+
+def test_one_button_updates_all_that_was_copied_before(window, tmp_path: Path):
+    source, target, module = _again(window, tmp_path)
+    module.body = module.body.replace("Public Sub RunReport(control As IRibbonControl)",
+                                      "Public Sub RunReport(control As IRibbonControl)\n    Debug.Print 2")
+    dialog = _dialog(window, source, target)
+    label = next(c.label for c in ps.portable_controls(source) if c.control_id == "btnReport")
+    assert dialog.earlier_bar.winfo_manager() and label in dialog.earlier_label.cget("text")
+    assert not dialog.checked and str(dialog.import_btn.cget("state")) == "disabled"
+    dialog.update_btn.invoke()
+    assert not dialog.win.winfo_exists() and window.apply_export(window.tabs[0], dialog.result)
+    assert "Debug.Print 2" in target.find_current("RibbonCode").body
+    assert ps.earlier_copies(source, target, suffix="_Ribbon")
+    again = _dialog(window, source, target)
+    assert not again.earlier_bar.winfo_manager() and "up to date" in again.hint.cget("text")
+    again.win.destroy()
+
+
+def test_a_second_copy_and_another_place_on_request(window, tmp_path: Path):
+    source, target, _module = _again(window, tmp_path)
+    key = _key(source, "btnReport")
+    dialog = _dialog(window, source, target, [key])
+    dialog.again_var.set(True)
+    dialog.refresh()
+    assert dialog.import_btn.cget("text") == "Copy" and dialog.plan.outcomes == {key: ps.NEW}
+    assert not dialog.target_box.get().startswith("Where it is now")
+    dialog.again_var.set(False)
+    dialog.refresh()
+    assert not dialog.busy and str(dialog.import_btn.cget("state")) == "disabled"
+    # Another place in the list moves the copy; the first entry puts it back.
+    values = dialog.target_box.cget("values")
+    now = values[0].removeprefix("Where it is now: ").split(" › ")
+    other = next(n for n, v in enumerate(values) if n and not v.startswith("New") and now[-2] not in v)
+    dialog.target_box.current(other)
+    dialog._place_changed()
+    assert dialog.where[key] == other - 1 and dialog.import_btn.cget("text") == "Update", (now, values, _shown(dialog))
+    assert dialog.target_box.cget("values")[0].startswith("Where it is now")
+    dialog.target_box.current(0)
+    dialog._place_changed()
+    assert dialog.where[key] == ed.AUTO and str(dialog.import_btn.cget("state")) == "disabled"
+    dialog.win.destroy()
+
+
+def test_worksheets_that_come_along_can_be_unticked(window, tmp_path: Path):
+    source = DocumentService().open(build_template_source(tmp_path / "src4" / "Source.xlam"))
+    dialog = _dialog(window, source, window.tabs[0].draft, [_key(source, "btnApply")])
+    assert dialog.tree.item("w:TPL_A", "text").startswith(INCLUDED)
+    assert dialog.tree.set("w:TPL_A", "state") == "comes along" and not dialog.tree.set("w:Unrelated", "state")
+    text = _shown(dialog)
+    assert "Worksheets TPL_INDEX, TPL_A" in text and "Untick a worksheet" in text
+    dialog.toggle("w:TPL_A")
+    assert set(dialog.plan.sheets) == {"TPL_INDEX"} and dialog.tree.set("w:TPL_A", "state") == "left out"
+    dialog.toggle("w:TPL_A")
+    assert set(dialog.plan.sheets) == {"TPL_INDEX", "TPL_A"}
+    dialog.win.destroy()
+
+
+def test_find_shows_the_matching_rows_with_their_place(window):
+    source = window.active_tab.draft
+    dialog = _dialog(window, source, window.tabs[0].draft)
+    label = next(c.label for c in ps.portable_controls(source) if c.control_id == "btnReport")
+
+    def visible(parent: str = "") -> list[str]:
+        return [i for child in dialog.tree.get_children(parent) for i in (child, *visible(child))]
+
+    everything = visible()
+    dialog.find_var.set(label.upper())
+    rows = visible()
+    assert _key(source, "btnReport") in rows and _key(source, "tabSrc") in rows
+    assert _key(source, "btnOther") not in rows and len(rows) < len(everything)
+    dialog.check(_key(source, "btnReport"))  # ticking works on the short list
+    dialog.find_var.set("no such thing")
+    assert visible() == []
+    dialog._escape()  # empties the box first
+    assert visible() == everything and dialog.win.winfo_exists()
+    assert dialog.checked == [_key(source, "btnReport")]
+    dialog._escape()
+    assert not dialog.win.winfo_exists()
+
+
+def test_plans_are_worked_out_beside_the_window(window):
+    """With ``hold`` the plan comes from a thread; ticking on meanwhile gives the last state's plan."""
+    held: list[int] = []
+    source, target = window.active_tab.draft, window.tabs[0].draft
+    dialog = _dialog(window, source, target, hold=(lambda: held.append(1), lambda: held.append(-1)))
+    dialog.check(_key(source, "btnReport"))
+    assert dialog.busy and str(dialog.import_btn.cget("state")) == "disabled"
+    dialog.confirm()  # too early: nothing happens
+    assert dialog.result is None and dialog.win.winfo_exists()
+    dialog.check(_key(source, "btnOther"))
+    deadline = time.monotonic() + 20
+    while dialog.busy and time.monotonic() < deadline:
+        window.root.update()
+        time.sleep(0.005)
+    assert not dialog.busy and sum(held) == 0 and held
+    assert set(dialog.plan.outcomes) == {_key(source, "btnReport"), _key(source, "btnOther")}
+    dialog.check(_key(source, "btnOther"), False)
+    dialog.win.destroy()  # closed while a plan is worked out: it is let go
+    while sum(held) and time.monotonic() < deadline:
+        window.root.update()
+        time.sleep(0.005)
+    assert sum(held) == 0
+
+
+@pytest.mark.parametrize(
+    "width, height, scale",
+    [(1366, 768, 1.0), (1366, 768, 1.25), (1366, 768, 1.5), (1024, 600, 1.0), (1280, 720, 1.5), (1920, 1080, 1.5),
+     (3840, 2160, 2.0), (800, 600, 1.0)],
+)
+def test_the_dialog_fits_every_screen(window, monkeypatch, width: int, height: int, scale: float):
+    """Nothing it always shows may need more room than the window gets, options open or not."""
+    root = window.root
+    before = root.tk.call("tk", "scaling")
+    monkeypatch.setattr(theme, "_scale", scale)
+    monkeypatch.setattr(theme, "work_area", lambda _w: (0, 0, width, height - round(40 * scale)))
+    try:
+        root.tk.call("tk", "scaling", scale * 96 / 72)
+        source = window.active_tab.draft
+        dialog = _dialog(window, source, window.tabs[0].draft, [_key(source, "btnReport")])
+        wide, high = dialog.win._vbaae_size
+        assert wide <= width and high + round(32 * scale) <= height - round(40 * scale)
+        assert all(a <= b for a, b in zip(dialog.win.wm_minsize(), (wide, high)))
+        dialog.options_var.set(True)
+        dialog._show_options()
+        dialog.earlier_bar.pack(fill="x", side="top", before=dialog.panes)
+        dialog.win.update_idletasks()
+        assert dialog.win.winfo_reqwidth() <= wide and dialog.win.winfo_reqheight() <= high
+        dialog.win.destroy()
+    finally:
+        root.tk.call("tk", "scaling", before)
