@@ -80,6 +80,7 @@ Layers under `src/vba_addin_editor/`. **Read `docs/architecture.md` before worki
 ## Project state
 
 - `README.md` holds user-facing behavior, the safety model and the release gate. Code comments cite "plan N.N" sections from plans removed from the tree (in git history before this file was added).
+- 0.21.0: `test_live_paste.py` passed in Excel and PowerPoint; six older Excel live tests could not run (the user's Excel was open, which blocks their saves). Live tests take over the screen: ask before running them.
 - Last full live-gate pass: 0.20.0; before that 0.19.0, 0.18.0 and 0.15.2 (incl. `test_live_export_edges.py`; PowerPoint needs "Trust access to the VBA project object model" for it); 0.15.3, 0.15.4, 0.15.5, 0.15.6, 0.16.0, 0.16.1 and 0.17.0 were not run live. Per-version history is in `docs/architecture.md`.
 - `-Release` still fails on pre-existing pyright errors (22), so releases are `-Onefile` dev builds from the GitHub workflow.
 - A module's code may start with a blank line or a pasted `Attribute VB_Name` line: `_set_body`/`_new_module_source` then put a blank line after the header (`needs_separator`). `host.set_module` alone takes such code for a whole source and drops the module's own header.

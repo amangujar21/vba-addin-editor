@@ -7,6 +7,8 @@
 .PARAMETER ProcessId  Office process whose main window holds the ribbon.
 .PARAMETER Tab        Label of the ribbon tab to select first.
 .PARAMETER Button     Label of the button to look for.
+.PARAMETER Menu       Menus to open on the way to the button, outermost first, separated by |.
+.PARAMETER Picture    File for a picture of the Office window's top part with the menus open.
 .PARAMETER Click      Invoke the button once found.
 
 FOUND is followed by the labels of the button's group in the order Office shows
@@ -17,6 +19,8 @@ param(
     [Parameter(Mandatory = $true)][int]$ProcessId,
     [Parameter(Mandatory = $true)][string]$Tab,
     [Parameter(Mandatory = $true)][string]$Button,
+    [string]$Menu = "",
+    [string]$Picture = "",
     [switch]$Click,
     [int]$TimeoutSeconds = 20
 )
@@ -74,6 +78,46 @@ $window = $found[0]
 $selection = $found[1].GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
 if ($selection.Current.IsSelected) { Write-Output "WAS SELECTED" }
 $found[1].GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+
+function Find-Doing([string]$name, $pattern) {
+    # An open menu is a window of its own, and Office gives its items various control types.
+    $byName = New-Object System.Windows.Automation.PropertyCondition($ae::NameProperty, $name)
+    foreach ($w in $ae::RootElement.FindAll($tree::Children, $byPid)) {
+        try {
+            foreach ($e in $w.FindAll($tree::Descendants, $byName)) {
+                $can = $null
+                if ($e.TryGetCurrentPattern($pattern, [ref]$can)) { return @($e, $can) }
+            }
+        } catch { }
+    }
+    return $null
+}
+
+if ($Menu) {
+    foreach ($name in $Menu.Split("|")) {
+        $open = Wait-For { Find-Doing $name ([System.Windows.Automation.ExpandCollapsePattern]::Pattern) }
+        if (-not $open) { Write-Output "MISSING: menu $name"; Describe-Windows; exit 1 }
+        $open[1].Expand()
+        Start-Sleep -Milliseconds 500
+        Write-Output "OPENED $name"
+    }
+    $item = Wait-For { Find-Doing $Button ([System.Windows.Automation.InvokePattern]::Pattern) }
+    if (-not $item) { Write-Output "MISSING: button $Button"; Describe-Windows; exit 1 }
+    Write-Output "FOUND"
+    if ($Picture) {
+        Add-Type -AssemblyName System.Drawing
+        Add-Type -Name Dpi -Namespace Native -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetProcessDPIAware();'
+        [Native.Dpi]::SetProcessDPIAware() | Out-Null
+        $box = $window.Current.BoundingRectangle
+        $size = New-Object System.Drawing.Size([int][Math]::Min($box.Width, 1100), [int][Math]::Min($box.Height, 520))
+        $image = New-Object System.Drawing.Bitmap($size.Width, $size.Height)
+        $draw = [System.Drawing.Graphics]::FromImage($image)
+        $draw.CopyFromScreen([int]$box.X, [int]$box.Y, 0, 0, $size)
+        $image.Save($Picture)
+    }
+    if ($Click) { $item[1].Invoke(); Write-Output "CLICKED" }
+    exit 0
+}
 
 $target = Wait-For { Find-Named $window $Button ([System.Windows.Automation.ControlType]::Button) }
 if (-not $target) { Write-Output "MISSING: button $Button"; Describe-Windows; exit 1 }
