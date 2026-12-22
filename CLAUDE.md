@@ -18,7 +18,7 @@ python -m pytest tests -m live -v          # live Office gate; needs tests/fixtu
 python scripts/make_office_fixtures.py     # Excel/PowerPoint author those fixtures (Office installed)
 $env:VBAAE_LIVE_OFFICE=1; python -m pytest tests -m live   # also load each saved file in real Office
 python -m ruff check .
-python -m pyright src                      # baseline has 24 errors, all read and harmless; look at every new one: an ignored one was a dead Save button
+python -m pyright src                      # baseline has 22 errors, all read (None checks and dynamic attributes); look at every new one: an ignored one was a dead Save button
 python -m vba_addin_editor                 # run the GUI
 python -m vba_addin_editor --self-test path\to\file.xlam
 python -m vba_addin_editor --self-roundtrip path\to\file.ppam
@@ -81,5 +81,5 @@ Layers under `src/vba_addin_editor/`. **Read `docs/architecture.md` before worki
 
 - `README.md` holds user-facing behavior, the safety model and the release gate. Code comments cite "plan N.N" sections from plans removed from the tree (in git history before this file was added).
 - Last full live-gate pass: 0.19.0; before that 0.18.0 and 0.15.2 (incl. `test_live_export_edges.py`; PowerPoint needs "Trust access to the VBA project object model" for it); 0.15.3, 0.15.4, 0.15.5, 0.15.6, 0.16.0, 0.16.1 and 0.17.0 were not run live. Per-version history is in `docs/architecture.md`.
-- `-Release` still fails on pre-existing pyright errors (24), so releases are `-Onefile` dev builds from the GitHub workflow.
-- Known bug: a module body starting with a blank line fails candidate verification ("Body mismatch"; `split_attribute_header` drops it on re-read). The save is refused; the original is untouched.
+- `-Release` still fails on pre-existing pyright errors (22), so releases are `-Onefile` dev builds from the GitHub workflow.
+- A module's code may start with a blank line or a pasted `Attribute VB_Name` line: `_set_body`/`_new_module_source` then put a blank line after the header (`needs_separator`). `host.set_module` alone takes such code for a whole source and drops the module's own header.

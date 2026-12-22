@@ -78,6 +78,16 @@ def synthesize_standard_header(current_name: str) -> str:
     return f'Attribute VB_Name = "{current_name}"'
 
 
+_READ_AS_HEADER = re.compile(r"\r?\n|[ \t]*(?:Attribute |VERSION )")
+
+
+def needs_separator(body: str) -> bool:
+    """``body`` right after a header would be read back without its start: a blank line there
+    counts as the separator, a pasted ``Attribute VB_Name`` as part of the header. A blank
+    line between the two (which the VBE writes too) keeps them apart."""
+    return _READ_AS_HEADER.match(body) is not None
+
+
 def join_header_body(header: str, body: str) -> str:
     header = header.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
     body = body.replace("\r\n", "\n").replace("\r", "\n")

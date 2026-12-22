@@ -129,8 +129,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.self_roundtrip:
         return self_roundtrip(Path(args.self_roundtrip))
 
+    from vba_addin_editor.app import setup_logging
     from vba_addin_editor.ui.main_window import run_gui
 
+    try:
+        setup_logging()
+    except OSError:
+        pass  # no log is no reason not to start
     if args.file:
         import tkinter as tk
 

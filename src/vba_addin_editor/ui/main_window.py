@@ -12,6 +12,7 @@ import threading
 import time
 import tkinter as tk
 from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import TypeVar
@@ -213,6 +214,14 @@ def _export_key(draft: DocumentDraft, module: ModuleDraft) -> str:
     return ("f:" if draft.is_form(module) else "mod:") + module.current_name
 
 
+def _local_time(utc: str) -> str:
+    """``2026-12-22T19:36:16Z`` as the clock here shows it."""
+    try:
+        return datetime.fromisoformat(utc.replace("Z", "+00:00")).astimezone().strftime("%d %b %Y, %H:%M")
+    except ValueError:
+        return utc
+
+
 class MainWindow(TabsMixin):
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
@@ -322,7 +331,9 @@ class MainWindow(TabsMixin):
     def _startup(self) -> None:
         """After the window is up: offer recovered drafts, then reopen last time's tabs."""
         self._recovery_after = None
+        last = list(self.settings.open_tabs), self.settings.active_tab
         self._offer_recovery()
+        self.settings.open_tabs, self.settings.active_tab = last  # a recovered tab was noted as the only one
         self.reopen_tabs()
 
     # -- construction ------------------------------------------------------
@@ -4906,14 +4917,20 @@ class MainWindow(TabsMixin):
             return
         choice = messagebox.askyesnocancel(
             APP_NAME,
-            f"A recovered draft was found for {first.filename} "
-            f"(revision {first.revision}, {first.checkpoint_utc}).\n\n"
-            "Yes = Recover now, No = Keep for later, Cancel = Delete recovery.",
+            f"{first.filename} has changes from {_local_time(first.checkpoint_utc)} that were not saved.\n\n"
+            "Open them?\n\n"
+            "Yes: open them now\nNo: delete them\nCancel: ask again next time",
         )
         if choice is None:
-            self.recovery_service.delete_recovery(first.directory)
             return
         if choice is False:
+            if messagebox.askyesno(
+                APP_NAME,
+                f"Delete the unsaved changes to {first.filename}? This cannot be undone.",
+                icon="warning",
+                default="no",
+            ):
+                self.recovery_service.delete_recovery(first.directory)
             return
         opened = self.recovery_open.open_recoverable(first.directory)
         if opened.status == "invalid" or opened.session is None:

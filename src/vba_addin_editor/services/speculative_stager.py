@@ -153,6 +153,7 @@ class SpeculativeStager:
         self._in_flight_key: str | None = None
         self._staged: StagedCandidate | None = None
         self._thread: threading.Thread | None = None
+        self._sweeps: list[threading.Thread] = []
 
     @property
     def ready_key(self) -> str | None:
@@ -163,7 +164,11 @@ class SpeculativeStager:
         """Build, verify, write, and pre-scan ``draft`` on a background thread."""
         changes = compute_changes(draft)
         if changes.is_empty:
-            self.discard()
+            with self._lock:
+                self._generation += 1
+                self._in_flight_key = None
+                old, self._staged = self._staged, None
+            self._sweep(old)
             return
         key = draft_state_key(draft)
         with self._lock:
@@ -176,8 +181,7 @@ class SpeculativeStager:
             self._in_flight_key = key
             old = self._staged
             self._staged = None
-        if old is not None:
-            old.discard()
+        self._sweep(old)
 
         cloned = _clone_draft_for_staging(draft)
         thread = threading.Thread(
@@ -188,6 +192,15 @@ class SpeculativeStager:
         )
         with self._lock:
             self._thread = thread
+        thread.start()
+
+    def _sweep(self, old: StagedCandidate | None) -> None:
+        """Delete ``old``'s file on a thread: while the antivirus still reads the file, deleting
+        it waits, up to a second for a large add-in, and the caller is the window's thread."""
+        if old is None:
+            return
+        thread = threading.Thread(target=old.discard, name="vbaae-sweep", daemon=True)
+        self._sweeps = [t for t in self._sweeps if t.is_alive()] + [thread]
         thread.start()
 
     def _is_current(self, gen: int) -> bool:
@@ -279,6 +292,8 @@ class SpeculativeStager:
             self._staged = None
         if staged is not None:
             staged.discard()
+        for thread in self._sweeps:  # the program may be about to end
+            thread.join(timeout=5)
 
     def wait_idle(self, timeout: float = 5.0) -> None:
         """Wait for the current background staging thread to finish (for tests)."""

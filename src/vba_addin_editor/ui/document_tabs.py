@@ -417,7 +417,7 @@ class TabsMixin:
             self.select_tab(tab.key)
             self._refresh_host_status()
             extra = ""
-            if self._live_host_running:
+            if self._live_host_running and not self._live_enabled():
                 extra = (
                     f"\n\nClose {self._host_label} before saving this add-in. "
                     "Saving now will be blocked until that application is closed."

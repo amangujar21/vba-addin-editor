@@ -65,7 +65,10 @@ from pyopenvba.vba import (
     parse_project_stream,
     parse_projectwm,
     serialize_project_stream,
+    synthesize_class_header,
+    synthesize_standard_header,
 )
+from pyopenvba.vba import split_attribute_header as _split_header
 
 from vba_addin_editor.adapters.ooxml_package_adapter import (
     OoxmlPackageAdapter,
@@ -75,6 +78,7 @@ from vba_addin_editor.adapters.ooxml_package_adapter import (
 )
 from vba_addin_editor.adapters.source_codec import (
     join_header_body,
+    needs_separator,
     replace_vb_name,
     split_attribute_header,
     to_editor_text,
@@ -681,7 +685,7 @@ class PyOpenVBAAdapter:
 
                 # 4. Body changes on surviving originals.
                 for item in draft.changed_existing_modules():
-                    host.set_module(item.current_name, to_vba_crlf(item.body))
+                    _set_body(host, item.current_name, to_vba_crlf(item.body))
 
                 with warnings.catch_warnings(record=True) as caught:
                     warnings.simplefilter("always")
@@ -811,7 +815,7 @@ class PyOpenVBAAdapter:
                         problems.append("VBA payload changed during an XML-only save.")
         except zipfile.BadZipFile as exc:
             return CandidateVerificationResult(
-                False, ("Candidate is not a valid Office package.", {"exception": repr(exc)})
+                False, ("Candidate is not a valid Office package.",), {"exception": repr(exc)}
             )
 
         if vba_unchanged:
@@ -824,7 +828,7 @@ class PyOpenVBAAdapter:
             cand_host = _open_host(host_path, cand_data)
         except Exception as exc:  # noqa: BLE001 - translated below
             return CandidateVerificationResult(
-                False, ("Candidate could not be reopened.", {"exception": repr(exc)})
+                False, ("Candidate could not be reopened.",), {"exception": repr(exc)}
             )
         with cand_host:
             project = cand_host.vba_project()
@@ -1049,6 +1053,22 @@ def _verify_references(ref_vba: bytes, cand_host: VBAHostFile, expected: Documen
     return problems
 
 
+def _set_body(host: Any, name: str, body: str) -> None:
+    """Replace a module's visible code. ``host.set_module`` takes code that starts with an
+    ``Attribute`` line for a whole source and drops the module's own header."""
+    module = next((m for m in host.vba_project().modules if m.name.casefold() == name.casefold()), None)
+    if module is None:
+        raise KeyError(f"Module not found: {name!r}")
+    if not needs_separator(body):
+        host.set_module(name, body)
+        return
+    header = module.attribute_header or _split_header(module.source)[0]
+    header = header.rstrip("\r\n") + "\r\n\r\n" if header else ""
+    module.attribute_header = header
+    module.source = header + body
+    module.dirty = True
+
+
 def _new_module_source(item: ModuleDraft) -> str:
     """Source handed to pyOpenVBA for a module the draft adds.
 
@@ -1058,7 +1078,11 @@ def _new_module_source(item: ModuleDraft) -> str:
     """
     header = item.hidden_header or ""
     if item.pyopenvba_kind != "standard" and "attribute vb_base" in header.casefold():
-        return to_vba_crlf(join_header_body(replace_vb_name(header, item.current_name), item.body))
+        separator = "\n" if needs_separator(item.body) else ""
+        return to_vba_crlf(join_header_body(replace_vb_name(header, item.current_name), separator + item.body))
+    if needs_separator(item.body):
+        make = synthesize_standard_header if item.pyopenvba_kind == "standard" else synthesize_class_header
+        return make(item.current_name).rstrip("\r\n") + "\r\n\r\n" + to_vba_crlf(item.body)
     return to_vba_crlf(item.body)
 
 
