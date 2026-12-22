@@ -38,7 +38,7 @@ if release_mode and dirty:
     raise SystemExit("Release builds require a clean git tree.")
 mode = "onefile" if ONEFILE else "onedir"
 identity = {
-    "version": "0.17.0",
+    "version": "0.18.0",
     "source_commit": commit,
     "dirty_tree": dirty,
     "build_time_utc": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
@@ -130,6 +130,7 @@ if ONEFILE:
         a.zipfiles,
         a.datas,
         name="VBAAddinEditor",
+        icon=str(_SPEC_DIR / "app.ico"),
         console=False,
         upx=False,
     )
@@ -139,6 +140,7 @@ else:
         a.scripts,
         exclude_binaries=True,
         name="VBAAddinEditor",
+        icon=str(_SPEC_DIR / "app.ico"),
         console=False,
         upx=False,
     )
