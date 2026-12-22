@@ -90,15 +90,21 @@ from vba_addin_editor.ui.ribbon_dialogs import (
 from vba_addin_editor.ui.search_dialog import ProjectSearchDialog
 from vba_addin_editor.ui.theme import px
 from vba_addin_editor.ui.widgets import (
+    SIDEBAR_WIDTH,
     CommandBox,
     EmptyState,
-    RailButton,
+    Ground,
+    RecentRow,
     Sidebar,
     Spinner,
     Toast,
     Tooltip,
-    hover_row,
+    ViewSwitch,
+    app_mark,
     icon,
+    list_icon,
+    repaint_shared,
+    see_row,
 )
 from vba_addin_editor.ui.xml_editor import XmlEditor
 from vba_addin_editor.version import APP_NAME, PYOPENVBA_PIN, VERSION, build_identity
@@ -141,12 +147,20 @@ _PROC_DECL = re.compile(
     re.IGNORECASE,
 )
 CURSOR_FOLLOW_MS = 150
-HEADER_COMMAND_MIN_WIDTH = 1000  # narrower: the command box becomes a search icon
+HEADER_REST_WIDTH = 400  # the menu button, search in full and Save, beside the open files
+# In notebook page order: (name on the view switch, its tooltip).
+VIEWS = (
+    ("Code", "Modules and macros   Ctrl+1"),
+    ("Ribbon", "Tabs, groups and buttons   Ctrl+2"),
+    ("Forms", "UserForms   Ctrl+3"),
+    ("XML", "The file's XML parts   Ctrl+4"),
+)
+BAR_HEIGHT = 42  # of the line above each view's content
 EDGE = 18  # left edge of every view's content: breadcrumbs, the ribbon preview, its form
-WELCOME_WIDTH = 600  # the start screen's column, px
+WELCOME_WIDTH = 560  # the start screen's column, px
 WELCOME_EDGE = 12  # its left edge inside that column (room for the recent rows' hover fill)
 OUTLINE_REFRESH_MS = 400
-# Badge in the PROCEDURES list; short so the narrow column never truncates it.
+# Badge in the procedure list; short so the narrow column never truncates it.
 OUTLINE_MARKS = {"Sub": "", "Function": "fn", "Property Get": "get", "Property Let": "let", "Property Set": "set"}
 
 
@@ -247,6 +261,8 @@ class MainWindow(TabsMixin):
         self.auto_backup_var = tk.BooleanVar(master=root, value=self.settings.auto_backup)
         self.live_reload_var = tk.BooleanVar(master=root, value=self.settings.live_reload)
         self.reopen_tabs_var = tk.BooleanVar(master=root, value=self.settings.reopen_tabs)
+        self.review_var = tk.BooleanVar(master=root, value=self.settings.review_before_save)
+        self._linked_names: set[str] = set()  # casefolded macros the ribbon runs, as of the last outline
         if root_path is None:
             enable_source_disk_cache(appdata_root() / "source-cache" / f"pyopenvba-{PYOPENVBA_PIN}")
 
@@ -259,11 +275,12 @@ class MainWindow(TabsMixin):
         # Before any widget exists: classic Tk widgets read the option database once.
         theme.apply_theme(root, self.settings.theme, self.settings.editor_font_size)
         theme.set_title_bar(root)
+        theme.set_window_icon(root, app_mark(root, 32), app_mark(root, 16))
         self._build_menu()
         self._build_toolbar()
         self._build_panes()
         self._build_statusbar()
-        self.command_palette = CommandPalette(root, self._palette_items)
+        self.command_palette = CommandPalette(root, self._palette_commands, self._palette_places)
         self.toast = Toast(root)
         self._bind_shortcuts()
         for tree in (self.tree, self.outline, self.xml_tree, self.forms_tree):
@@ -294,33 +311,38 @@ class MainWindow(TabsMixin):
     # -- construction ------------------------------------------------------
 
     def _header_menu(self, label: str) -> tk.Menu:
-        """A header button with its drop-down menu (the dark stand-in for a Win32 menu bar)."""
-        button = ttk.Menubutton(self.header, text=label, style="Header.TMenubutton", takefocus=False)
-        button.pack(side="left")
-        menu = tk.Menu(button, tearoff=0)
-        button.configure(menu=menu)
-        self._header_buttons.append(button)
+        """One of the menus behind the top left button; Alt+<first letter> opens it directly."""
+        menu = tk.Menu(self.app_menu, tearoff=0)
+        self.app_menu.add_cascade(label=label, menu=menu)
+        self._menu_groups.append((label, menu))
         self._menus.append(menu)
-        # Alt+<first letter> opens it, as on a native menu bar; F10 opens the first.
-        self.root.bind(f"<Alt-KeyPress-{label[0].lower()}>", lambda _e: self._post_header_menu(button))
+        self.root.bind(f"<Alt-KeyPress-{label[0].lower()}>", lambda _e: self._post_header_menu(menu))
         return menu
 
-    def _post_header_menu(self, button: ttk.Menubutton) -> str:
+    def _post_header_menu(self, menu: tk.Menu) -> str:
+        button = self.app_btn
         if str(button.cget("state")) != "disabled":
-            menu = self.root.nametowidget(button.cget("menu"))
             menu.tk_popup(button.winfo_rootx(), button.winfo_rooty() + button.winfo_height())
         return "break"
 
     def _build_menu(self) -> None:
-        self.header = ttk.Frame(self.root, style="Chrome.TFrame", padding=px(10, 7, 10, 7))
+        """The top row: the menu button, the open files, then search and Save.
+
+        One row, so the code starts as high as it can. The menus hold everything;
+        what a view needs often is in that view.
+        """
+        self.header = ttk.Frame(self.root, style="Chrome.TFrame", padding=px(8, 7, 10, 7))
         self.header.pack(fill="x", side="top")
-        self.header_line = ttk.Frame(self.root, style="Line.TFrame", height=1)
-        self.header_line.pack(fill="x", side="top")
-        ttk.Label(self.header, text="V", style="Logo.TLabel").pack(side="left", padx=px(4, 12))
-        self._header_buttons: list[ttk.Menubutton] = []
         self._menus: list[tk.Menu] = []
+        self._menu_groups: list[tuple[str, tk.Menu]] = []
         self._sidebars: list[Sidebar] = []
-        self.root.bind("<F10>", lambda _e: self._post_header_menu(self._header_buttons[0]))
+        self.app_btn = ttk.Menubutton(self.header, text=icon("app"), style="Header.TMenubutton", takefocus=False)
+        self.app_btn.pack(side="left")
+        Tooltip(self.app_btn, "Menu   F10")
+        self.app_menu = tk.Menu(self.app_btn, tearoff=0)
+        self.app_btn.configure(menu=self.app_menu)
+        self._menus.append(self.app_menu)
+        self.root.bind("<F10>", lambda _e: self._post_header_menu(self.app_menu))
 
         file_menu = self._header_menu("File")
         file_menu.add_command(label="New Add-in…", accelerator="Ctrl+N", command=self.new_file)
@@ -332,23 +354,8 @@ class MainWindow(TabsMixin):
         file_menu.add_command(label="Save All", accelerator="Ctrl+Alt+S", command=self.save_all)
         file_menu.add_command(label="Save a Copy…", accelerator="Ctrl+Shift+S", command=self.save_copy)
         file_menu.add_command(label="Close Tab", accelerator="Ctrl+W", command=self.close_active_tab)
-        file_menu.add_checkbutton(
-            label="Reopen Tabs on Start",
-            variable=self.reopen_tabs_var,
-            command=self._on_reopen_tabs_toggled,
-        )
         file_menu.add_separator()
         file_menu.add_command(label="Back Up Now", command=self.backup_now)
-        file_menu.add_checkbutton(
-            label="Back Up Automatically on Save",
-            variable=self.auto_backup_var,
-            command=self._on_auto_backup_toggled,
-        )
-        file_menu.add_checkbutton(
-            label="Save While Office Is Open (Reload the Add-in)",
-            variable=self.live_reload_var,
-            command=self._on_live_reload_toggled,
-        )
         file_menu.add_command(label="Restore Backup…", command=self.restore_backup)
         file_menu.add_command(label="Backup Browser…", command=self.backup_browser)
         file_menu.add_command(label="Compare External Changes…", command=self.compare_external_changes)
@@ -459,17 +466,24 @@ class MainWindow(TabsMixin):
                 label=label, accelerator=f"Ctrl+{index + 1}", command=lambda i=index: self._show_view(i)
             )
         view_menu.add_separator()
-        self.theme_var = tk.StringVar(master=self.root, value=theme.palette().name)
-        view_menu.add_radiobutton(
-            label="Dark Theme", value="dark", variable=self.theme_var, command=self._on_theme_chosen
-        )
-        view_menu.add_radiobutton(
-            label="Light Theme", value="light", variable=self.theme_var, command=self._on_theme_chosen
-        )
-        view_menu.add_separator()
         view_menu.add_command(label="Zoom In", accelerator="Ctrl+=", command=lambda: self.zoom(1))
         view_menu.add_command(label="Zoom Out", accelerator="Ctrl+-", command=lambda: self.zoom(-1))
         view_menu.add_command(label="Reset Zoom", accelerator="Ctrl+0", command=lambda: self.zoom(0))
+
+        settings_menu = self._header_menu("Settings")
+        self.theme_var = tk.StringVar(master=self.root, value=theme.palette().name)
+        for label, value in (("Dark Theme", "dark"), ("Light Theme", "light")):
+            settings_menu.add_radiobutton(
+                label=label, value=value, variable=self.theme_var, command=self._on_theme_chosen
+            )
+        settings_menu.add_separator()
+        for label, variable, command in (
+            ("Review Changes Before Saving", self.review_var, self._on_review_toggled),
+            ("Back Up Automatically on Save", self.auto_backup_var, self._on_auto_backup_toggled),
+            ("Save While Office Is Open (Reload the Add-in)", self.live_reload_var, self._on_live_reload_toggled),
+            ("Reopen Tabs on Start", self.reopen_tabs_var, self._on_reopen_tabs_toggled),
+        ):
+            settings_menu.add_checkbutton(label=label, variable=variable, command=command)
 
         help_menu = self._header_menu("Help")
         help_menu.add_command(label="About", command=self.show_about)
@@ -477,70 +491,37 @@ class MainWindow(TabsMixin):
         self._last_result = None
 
     def _build_toolbar(self) -> None:
-        """The header's middle and right: the command box, then Office's state, changes and Save.
-
-        The open file's name is its tab; its folder is at the tab strip's right end.
-        """
-        bar = self.header
-        colors = theme.palette()
+        """The top row's right end: search, and Save, which also says how much is unsaved."""
         self.save_btn = ttk.Button(
-            bar, text="Save", style="Accent.TButton", command=self.save, state="disabled", takefocus=False
+            self.header, text="Save", style="Flat.TButton", command=self.save, state="disabled", takefocus=False
         )
-        Tooltip(self.save_btn, "Save File   Ctrl+S")
-        self.review_btn = ttk.Button(
-            bar, text="", style="Changes.TButton", command=self.review_changes, state="disabled", takefocus=False
-        )
-        Tooltip(self.review_btn, "Review changes")
-        # Whether the Office host that would load the file is running.
-        self.host_pill = tk.Frame(bar, background=colors.bg0, highlightthickness=0)
-        self.host_dot = tk.Label(
-            self.host_pill, text="●", font=theme.SMALL_FONT, background=colors.bg0, foreground=colors.ok
-        )
-        self.host_dot.pack(side="left", padx=px(0, 5))
-        self.host_text = tk.Label(
-            self.host_pill, text="", font=theme.SMALL_FONT, background=colors.bg0, foreground=colors.muted
-        )
-        self.host_text.pack(side="left", pady=px(1))
-        self.command_btn = CommandBox(
-            bar, "Search modules, code or commands", "Ctrl+K", lambda: self.open_command_palette()
-        )
-        # Last: when the header is narrow, the command box gives way first.
-        self.command_btn.pack(side="left", expand=True, padx=px(16))
-        bar.bind("<Configure>", lambda _e: self._fit_header(), add=True)
+        self.save_tip = Tooltip(self.save_btn, "")
+        self.command_btn = CommandBox(self.header, "Search", "Ctrl+K", lambda: self.open_command_palette())
+        self.command_btn.pack(side="right", padx=px(8, 0))
+        self.header.bind("<Configure>", lambda _e: self._fit_header(), add=True)
 
     def _fit_header(self) -> None:
-        """On a narrow window the command box shrinks to its search icon."""
-        self.command_btn.set_compact(self.header.winfo_width() < px(HEADER_COMMAND_MIN_WIDTH))
+        """Search shrinks to its icon when the open files need the room."""
+        tabs = self.tab_strip.natural_width() if self._tabs else 0
+        self.command_btn.set_compact(self.header.winfo_width() - tabs < px(HEADER_REST_WIDTH))
 
     def _show_header_actions(self, show: bool) -> None:
-        """Office's state, changes and Save appear once a file is open."""
-        right = (self.save_btn, self.review_btn, self.host_pill)
+        """Save appears once a file is open."""
         if not show:
-            for widget in right:
-                widget.pack_forget()
+            self.save_btn.pack_forget()
         elif not self.save_btn.winfo_manager():
-            # Packed ahead of the command box: when the header is narrow the box gives way, not Save.
-            self.save_btn.pack(side="right", padx=px(4, 0), before=self.command_btn)
-            self.review_btn.pack(side="right", padx=px(10, 0), before=self.command_btn)
-            self.host_pill.pack(side="right", padx=px(6, 0), before=self.command_btn)
-            self._fit_header()
+            self.save_btn.pack(side="right", padx=px(8, 0), before=self.command_btn)
 
     def _build_panes(self) -> None:
-        # One browser-style tab per open add-in, under the header (packed once a file is open).
-        self._build_tab_strip()
-        self.tab_strip_line.configure(background=theme.palette().border)
-        # The activity rail picks the view; the notebook keeps the pages but shows no tabs.
-        self.rail = ttk.Frame(self.root, style="Chrome.TFrame", padding=px(0, 6, 0, 6))
-        self.rail.pack(side="left", fill="y")
-        self.rail_line = ttk.Frame(self.root, style="Line.TFrame", width=1)
-        self.rail_line.pack(side="left", fill="y")
+        self._build_tab_strip()  # in the top row, once a file is open
+        # The view switch picks the page; the notebook keeps the pages but shows no tabs.
         self.editor_notebook = ttk.Notebook(self.root, style="Hidden.TNotebook")
-        self.vba_tab = ttk.Frame(self.editor_notebook)
+        self.vba_tab = Ground(self.editor_notebook)
         self._build_vba_tab(self.vba_tab)
-        self.ribbon_tab = ttk.Frame(self.editor_notebook)
+        self.ribbon_tab = Ground(self.editor_notebook)
         self.ribbon_designer = RibbonDesigner(self.ribbon_tab, self)
         self.ribbon_designer.pack(fill="both", expand=True)
-        self.forms_tab = ttk.Frame(self.editor_notebook)
+        self.forms_tab = Ground(self.editor_notebook)
         self.form_designer = FormDesigner(self.forms_tab, self)
         self.form_designer.pack(fill="both", expand=True)
         # Names the rest of the window (and its tests) use for the view's parts.
@@ -548,7 +529,7 @@ class MainWindow(TabsMixin):
         self.form_props = self.form_designer.props
         self.form_code_btn = self.form_designer.code_btn
         self.form_heading = self.form_designer.heading
-        self.xml_tab = ttk.Frame(self.editor_notebook)
+        self.xml_tab = Ground(self.editor_notebook)
         self._build_xml_tab(self.xml_tab)
         self.editor_notebook.add(self.vba_tab, text="Code")
         self.editor_notebook.add(self.ribbon_tab, text="Ribbon")
@@ -556,7 +537,6 @@ class MainWindow(TabsMixin):
         self.editor_notebook.add(self.xml_tab, text="Package XML")
         self.editor_notebook.pack(fill="both", expand=True)
         self.editor_notebook.bind("<<NotebookTabChanged>>", lambda _e: self._on_view_changed(), add=True)
-        self._build_rail()
         self._build_welcome()
         self.banner = ttk.Label(self.root, text="", style="Banner.TLabel", padding=px(14, 7))
         # Shown while a save waits for the Office host to release the file.
@@ -574,57 +554,20 @@ class MainWindow(TabsMixin):
         self.wait_cancel_btn.pack(side="right")
         self.wait_sub = ttk.Label(
             self.wait_bar,
-            text="Keep this window open · edits made meanwhile are reviewed again",
+            text="Keep this window open. Edits made meanwhile are reviewed again.",
             style="BannerSub.TLabel",
         )
         self.wait_sub.pack(side="left", padx=px(14, 0))
         self._install_ribbon_actions()
 
-    def _build_rail(self) -> None:
-        # In notebook page order: the rail button at index i shows page i.
-        views = (
-            ("code", "Code  ·  modules and macros"),
-            ("ribbon", "Ribbon  ·  tabs, groups and buttons"),
-            ("form", "UserForms"),
-            ("xml", "Package XML  ·  ribbon source and other parts"),
-        )
-        self.rail_buttons: list[RailButton] = []
-        for index, (name, tip) in enumerate(views):
-            button = RailButton(self.rail, icon(name), tip, lambda i=index: self._show_view(i))
-            button.pack(side="top", pady=px(1))
-            self.rail_buttons.append(button)
-        self._rail_extra = [
-            RailButton(self.rail, icon("search"), "Find in project  Ctrl+Shift+F", self.project_search),
-            RailButton(self.rail, icon("history"), "Backups", self.backup_browser),
-        ]
-        for button in self._rail_extra:
-            button.pack(side="top", pady=px(1))
-        settings = RailButton(self.rail, icon("gear"), "Settings", lambda: self._post_settings_menu(settings))
-        settings.pack(side="bottom", pady=px(1))
-        self._rail_extra.append(settings)
-        menu = self.settings_menu = tk.Menu(self.rail, tearoff=0)
-        self._menus.append(menu)
-        menu.add_radiobutton(label="Dark Theme", value="dark", variable=self.theme_var, command=self._on_theme_chosen)
-        menu.add_radiobutton(
-            label="Light Theme", value="light", variable=self.theme_var, command=self._on_theme_chosen
-        )
-        menu.add_separator()
-        menu.add_checkbutton(
-            label="Back Up Automatically on Save", variable=self.auto_backup_var, command=self._on_auto_backup_toggled
-        )
-        menu.add_checkbutton(
-            label="Save While Office Is Open (Reload the Add-in)",
-            variable=self.live_reload_var,
-            command=self._on_live_reload_toggled,
-        )
-        menu.add_separator()
-        menu.add_command(label="Zoom In", accelerator="Ctrl+=", command=lambda: self.zoom(1))
-        menu.add_command(label="Zoom Out", accelerator="Ctrl+-", command=lambda: self.zoom(-1))
-        menu.add_command(label="Reset Zoom", accelerator="Ctrl+0", command=lambda: self.zoom(0))
-        self._sync_rail()
+    def _view_sidebars(self) -> list[Sidebar]:
+        """The sidebars with a view switch, in page order."""
+        sides = [side for side in [*self._sidebars, self.ribbon_designer.sidebar] if side.switch is not None]
+        return sorted(sides, key=lambda side: side.switch.current if side.switch else 0)
 
-    def _post_settings_menu(self, button) -> None:
-        self.settings_menu.tk_popup(button.winfo_rootx() + button.winfo_width(), button.winfo_rooty())
+    def _view_switch(self, index: int):
+        """Makes the switch for page ``index``'s sidebar; each shows its own page as the current one."""
+        return lambda master: ViewSwitch(master, VIEWS, index, self._show_view)
 
     def _show_view(self, index: int) -> None:
         if self.draft is None:
@@ -645,7 +588,6 @@ class MainWindow(TabsMixin):
         """A view was picked: bring it up to date with the draft."""
         view = self._current_view()
         if view == self._shown_view:
-            self._sync_rail()
             return
         self._shown_view = view
         if view == str(self.ribbon_tab):
@@ -657,16 +599,7 @@ class MainWindow(TabsMixin):
             self.form_designer.refresh()
         elif view == str(self.xml_tab) and rs.is_ribbon_part(self.current_xml_part_path or ""):
             self._ribbon_surface = "xml"
-        self._sync_rail()
-
-    def _sync_rail(self) -> None:
-        try:
-            current = self.editor_notebook.index("current")
-        except tk.TclError:
-            current = 0
-        for index, button in enumerate(getattr(self, "rail_buttons", [])):
-            button.set_active(index == current)
-        if hasattr(self, "cursor_label"):  # the status bar is built after the rail
+        if hasattr(self, "cursor_label"):  # the status bar is built after the pages
             self._update_cursor_label()
 
     def _build_sidebar(
@@ -674,19 +607,27 @@ class MainWindow(TabsMixin):
         parent,
         title: str,
         *,
+        view: int | None = None,
         add=None,
         add_tip: str = "",
         filter_var: tk.StringVar | None = None,
     ):
-        """Sidebar column: heading, optional filter box and a tree."""
-        side = Sidebar(parent, title, add=add, add_tip=add_tip, filter_var=filter_var)
+        """Sidebar column: the view switch (for page ``view``), a filter box or a caption, and a tree."""
+        side = Sidebar(
+            parent, title, switch=None if view is None else self._view_switch(view),
+            add=add, add_tip=add_tip, filter_var=filter_var,
+        )
         self._sidebars.append(side)
         return side, side.tree
 
     def _crumb_bar(self, parent):
-        bar = ttk.Frame(parent, style="Editor.TFrame", padding=px(EDGE, 5, 10, 5))
+        """The line above a view's content: where you are, and what can be done there."""
+        bar = ttk.Frame(parent, style="Editor.TFrame", padding=px(EDGE, 7, 10, 6), height=px(BAR_HEIGHT))
         bar.pack(fill="x", side="top")
-        ttk.Frame(parent, style="Line.TFrame", height=1).pack(fill="x", side="top")
+        bar.pack_propagate(False)  # the same height in every view, whatever it holds
+        # The sheet's rounded corner, where the frame's two sides meet.
+        corner = tk.Label(parent, image=theme.sheet_corner(parent), borderwidth=0, padx=0, pady=0)
+        corner.place(x=0, y=0)
         return bar
 
     def _build_welcome(self) -> None:
@@ -696,7 +637,7 @@ class MainWindow(TabsMixin):
         inner.place(relx=0.5, rely=0.42, anchor="center")
         # One left edge for everything: the recent rows need inner padding for their hover fill.
         edge = px(WELCOME_EDGE)
-        ttk.Label(inner, text="V", style="LogoBig.TLabel").pack(anchor="w", padx=(edge, 0))
+        ttk.Label(inner, image=app_mark(self.root, px(44)), style="EditorInfo.TLabel").pack(anchor="w", padx=(edge, 0))
         ttk.Label(inner, text="Open an add-in", style="EditorHero.TLabel").pack(anchor="w", padx=(edge, 0), pady=px(20, 0))
         # Text set by _show_welcome: it depends on the backup setting.
         self.welcome_note = ttk.Label(
@@ -705,77 +646,37 @@ class MainWindow(TabsMixin):
         self.welcome_note.pack(anchor="w", padx=(edge, 0), pady=px(6, 22))
         buttons = ttk.Frame(inner, style="Editor.TFrame")
         buttons.pack(anchor="w", padx=(edge, 0))
-        open_btn = ttk.Button(buttons, text="Open file…", style="Accent.TButton", command=self.open_file)
+        open_btn = ttk.Button(buttons, text="Open file…", style="EditorAccent.TButton", command=self.open_file)
         open_btn.pack(side="left")
         Tooltip(open_btn, "Ctrl+O")
         new_btn = ttk.Button(buttons, text="New add-in…", style="EditorGhost.TButton", command=self.new_file)
         new_btn.pack(side="left", padx=px(8, 0))
         Tooltip(new_btn, "Ctrl+N")
-        ttk.Label(
-            inner, text="Ctrl+O  open    ·    Ctrl+N  new add-in    ·    Ctrl+K  any command",
-            style="EditorFaint.TLabel",
-        ).pack(anchor="w", padx=(edge, 0), pady=px(12, 0))
         self.welcome_recent = ttk.Frame(inner, style="Editor.TFrame", width=px(WELCOME_WIDTH))
-        self.welcome_recent.pack(fill="x", pady=px(34, 0))
+        self.welcome_recent.pack(fill="x", pady=px(36, 0))
         self.welcome.place(in_=self.editor_notebook, x=0, y=0, relwidth=1, relheight=1)
 
     def _show_welcome(self, show: bool) -> None:
         if not show:
             self.welcome.place_forget()
-            if not self.rail.winfo_manager():
-                self.rail.pack(side="left", fill="y", before=self.editor_notebook)
-                self.rail_line.pack(side="left", fill="y", before=self.editor_notebook)
             return
-        self.rail.pack_forget()
-        self.rail_line.pack_forget()
-        backup_note = " The original is kept as a backup when you save." if self.settings.auto_backup else ""
+        backup_note = " The old file is kept as a backup when you save." if self.settings.auto_backup else ""
         self.welcome_note.config(
-            text="Edit the VBA and ribbon XML inside .xlam, .ppam and .pptm files in place, "
-            "without the VBA editor. Office doesn't need to be installed or running." + backup_note
+            text="Edit the macros and ribbon inside .xlam, .ppam and .pptm files, right where "
+            "they are installed." + backup_note
         )
         for child in self.welcome_recent.winfo_children():
             child.destroy()
         recent = self._recent_files()
-        colors = theme.palette()
         if recent:
-            ttk.Label(self.welcome_recent, text="RECENT", style="EditorCaption.TLabel").pack(
+            ttk.Label(self.welcome_recent, text="Recent", style="EditorCaption.TLabel").pack(
                 anchor="w", pady=px(0, 6), padx=px(WELCOME_EDGE, 0)
             )
-            ttk.Frame(self.welcome_recent, style="Line.TFrame", height=1).pack(fill="x", padx=px(WELCOME_EDGE, 0))
         for path in recent[:5]:
-            row = tk.Frame(self.welcome_recent, background=colors.bg2)
-            row.pack(fill="x")
-            tag_bg, tag_fg = colors.file_tag(path.suffix)
-            tag = tk.Label(
-                row,
-                text=path.suffix.lstrip(".").upper() or "FILE",
-                font=theme.TAG_FONT,
-                width=6,
-                background=tag_bg,
-                foreground=tag_fg,
-                pady=px(2),
-            )
-            tag.pack(side="left", padx=px(WELCOME_EDGE, 12), pady=px(9))
-            # A fixed name column, so the folders below one another start at one edge.
-            name = tk.Label(
-                row, text=_shorten(path.name, 26), font=theme.BOLD_FONT, background=colors.bg2,
-                foreground=colors.text, width=22, anchor="w",
-            )
-            name.pack(side="left")
-            when = tk.Label(
-                row, text=_when(path), font=theme.SMALL_FONT, background=colors.bg2, foreground=colors.faint
-            )
-            when.pack(side="right", padx=px(12, WELCOME_EDGE))
-            where = tk.Label(
-                row,
-                text=_shorten(str(path.parent), 44),
-                font=theme.SMALL_FONT,
-                background=colors.bg2,
-                foreground=colors.faint,
-                anchor="w",
-            )
-            where.pack(side="left", padx=px(12, 0), fill="x", expand=True)
-            hover_row([row, name, where, when], colors.bg2, colors.bg3, lambda p=path: self.open_recent(p))
+            RecentRow(
+                self.welcome_recent, path.stem, path.suffix, _shorten(str(path.parent), 44), _when(path),
+                lambda p=path: self.open_recent(p), edge=WELCOME_EDGE,
+            ).pack(fill="x")
         self.welcome.place(in_=self.editor_notebook, x=0, y=0, relwidth=1, relheight=1)
         self.welcome.lift()
 
@@ -849,18 +750,14 @@ class MainWindow(TabsMixin):
             editor.apply_palette()
         for tree in (self.tree, self.outline, self.xml_tree, self.forms_tree):
             self._configure_tree_tags(tree)
-        for button in self.rail_buttons + self._rail_extra:
-            button.apply_palette()
+        theme.sheet_corner(self.root)
+        repaint_shared(self.root)
         for side in self._sidebars:
             side.apply_palette()
         self.form_designer.apply_palette()
-        self.host_pill.configure(background=colors.bg0)
         self.command_btn.apply_palette()
-        self.host_text.configure(background=colors.bg0)
-        self.host_dot.configure(background=colors.bg0)
         self.ribbon_designer.apply_palette()
         self.tab_strip.apply_palette()
-        self.tab_strip_line.configure(background=colors.border)
         palette_window = self.command_palette.window
         if palette_window is not None:
             palette_window.destroy()  # rebuilt with the new colours when next opened
@@ -941,13 +838,14 @@ class MainWindow(TabsMixin):
             label="Import UserForm from Another Add-in…", command=self.import_userform
         )
         # Two lists share the sidebar: the modules, and the procedures of the open one.
-        side = ttk.Frame(panes, width=px(264))
+        side = Ground(panes, "bg1", width=px(SIDEBAR_WIDTH))
         side.pack_propagate(False)
         lists = ttk.Panedwindow(side, orient="vertical")
         lists.pack(fill="both", expand=True)
         modules, self.tree = self._build_sidebar(
             lists,
-            "MODULES",
+            "Find a module",
+            view=0,
             add=self._post_add_module_menu,
             add_tip="Add module",
             filter_var=self.tree_filter,
@@ -956,9 +854,10 @@ class MainWindow(TabsMixin):
         self.tree_filter.trace_add("write", lambda *_a: self._refresh_tree())
         lists.add(modules, weight=3)
         outline, self.outline = self._build_sidebar(
-            lists, "PROCEDURES", add=self.add_procedure, add_tip="New Sub in this module"
+            lists, "Procedures", add=self.add_procedure, add_tip="New Sub in this module"
         )
-        self.outline.column("badge", width=px(44), anchor="e")
+        self.outline.column("badge", width=px(40), anchor="e")
+        self._build_module_menu()
         self.outline.bind("<<TreeviewSelect>>", self._on_outline_selected)
         self.outline.bind("<Button-3>", self._on_outline_right_click)
         self.outline_menu = tk.Menu(self.root, tearoff=0)
@@ -974,17 +873,15 @@ class MainWindow(TabsMixin):
         self._bind_drag_to_tab(self.tree, self._module_drag_keys)
         lists.add(outline, weight=2)
         self._outline_rows: dict[str, int] = {}
+        self._runnable: set[str] = set()  # casefolded names of the open module's own Subs
         self._outline_signature: tuple | None = None
         self._outline_after = None
         self._outline_idle = None
         self._outline_selecting = False
         panes.add(side, weight=0)
 
-        main = ttk.Frame(panes, style="Editor.TFrame")
+        main = Ground(panes)
         bar = self._crumb_bar(main)
-        self.crumb_group = ttk.Label(bar, text="", style="Crumb.TLabel")
-        self.crumb_group.pack(side="left")
-        ttk.Label(bar, text=icon("right"), style="CrumbSep.TLabel").pack(side="left", padx=px(6))
         self.crumb_module = ttk.Label(bar, text="", style="CrumbStrong.TLabel")
         self.crumb_module.pack(side="left")
         self.crumb_proc_sep = ttk.Label(bar, text=icon("right"), style="CrumbSep.TLabel")
@@ -996,9 +893,48 @@ class MainWindow(TabsMixin):
         self._menus.append(self.proc_menu)
         self.crumb_note = ttk.Label(bar, text="", style="CrumbMuted.TLabel")
         self.crumb_note.pack(side="right", padx=px(8, 4))
+        # The macro under the cursor on the ribbon: put it there, or show where it is.
+        self.macro_btn = ttk.Button(
+            bar, text="", style="EditorText.TButton", command=self._on_macro_button, takefocus=False
+        )
         self.editor = CodeEditor(main)
         self.editor.pack(fill="both", expand=True)
         panes.add(main, weight=1)
+
+    def _build_module_menu(self) -> None:
+        """Right-click on a module: what can be done with it, where it is."""
+        menu = self.tree_menu = tk.Menu(self.root, tearoff=0)
+        self._menus.append(menu)
+        menu.add_command(label="Rename…", accelerator="F2", command=self.rename_module)
+        menu.add_command(label="Delete", accelerator="Del", command=self.delete_module)
+        menu.add_separator()
+        menu.add_command(label="Export to File…", command=self.export_module)
+        menu.add_command(label="Copy to Another Add-in…", command=self.export_current_module)
+        self.tree.bind("<F2>", lambda _e: self.rename_module())
+        self.tree.bind("<Delete>", lambda _e: self.delete_module())
+        self.tree.bind("<Button-3>", self._on_tree_right_click)
+
+    def prepare_module_menu(self, module_id: str) -> tk.Menu:
+        """The module menu for ``module_id``, which it selects; items that cannot apply are greyed."""
+        self.tree.selection_set(module_id)
+        mod = self.draft.module_by_id(module_id) if self.draft else None
+        sheet = mod is not None and mod.is_new and mod.project_item_kind == "document"
+        allowed = {
+            "Rename…": mod is not None and (mod.is_new or mod.can_rename) and not sheet,
+            "Delete": mod is not None and (mod.is_new or mod.can_delete) and not sheet,
+        }
+        for label, on in allowed.items():
+            self.tree_menu.entryconfigure(label, state="normal" if on else "disabled")
+        return self.tree_menu
+
+    def _on_tree_right_click(self, event) -> str:
+        iid = self.tree.identify_row(event.y)
+        if self.draft is not None:
+            if iid and self.draft.module_by_id(iid) is not None:
+                self.prepare_module_menu(iid).tk_popup(event.x_root, event.y_root)
+            else:
+                self.add_module_menu.tk_popup(event.x_root, event.y_root)
+        return "break"
 
     def _post_add_module_menu(self) -> None:
         if self.draft is None:
@@ -1010,12 +946,12 @@ class MainWindow(TabsMixin):
         panes = ttk.Panedwindow(parent, orient="horizontal")
         panes.pack(fill="both", expand=True)
         self.xml_filter = tk.StringVar(master=self.root)
-        side, self.xml_tree = self._build_sidebar(panes, "PACKAGE PARTS", filter_var=self.xml_filter)
+        side, self.xml_tree = self._build_sidebar(panes, "Find a part", view=3, filter_var=self.xml_filter)
         self.xml_tree.bind("<<TreeviewSelect>>", self.on_xml_part_selected)
         self.xml_filter.trace_add("write", lambda *_a: self._refresh_xml_tree())
         panes.add(side, weight=0)
 
-        main = ttk.Frame(panes, style="Editor.TFrame")
+        main = Ground(panes)
         bar = self._crumb_bar(main)
         self.xml_crumb_folder = ttk.Label(bar, text="", style="Crumb.TLabel")
         self.xml_crumb_folder.pack(side="left")
@@ -1024,7 +960,7 @@ class MainWindow(TabsMixin):
         self.xml_crumb_file = ttk.Label(bar, text="", style="CrumbStrong.TLabel")
         self.xml_crumb_file.pack(side="left")
         self.validate_xml_btn = ttk.Button(
-            bar, text="Validate XML", style="EditorText.TButton", command=self._validate_selected_xml,
+            bar, text="Validate", style="EditorText.TButton", command=self._validate_selected_xml,
             state="disabled", takefocus=False,
         )
         self.validate_xml_btn.pack(side="right")
@@ -1055,10 +991,8 @@ class MainWindow(TabsMixin):
 
     def _build_statusbar(self) -> None:
         self.statusbar = ttk.Frame(self.root, style="Chrome.TFrame", padding=px(6, 0))
-        # Packed ahead of the rail and the pages, so a small window shrinks the editor, not
-        # the status bar, and the bar runs the whole width under the rail.
-        self.statusbar.pack(fill="x", side="bottom", before=self.rail)
-        ttk.Frame(self.root, style="Line.TFrame", height=1).pack(fill="x", side="bottom", before=self.rail)
+        # Packed ahead of the pages, so a small window shrinks the editor, not the status bar.
+        self.statusbar.pack(fill="x", side="bottom", before=self.editor_notebook)
 
         def cell(text: str = "", command=None, tip: str = "") -> ttk.Label:
             label = ttk.Label(self.statusbar, text=text, padding=px(8, 4), style="Status.TLabel")
@@ -1072,7 +1006,8 @@ class MainWindow(TabsMixin):
 
         self.zoom_label = cell(command=lambda: self.zoom(0), tip="Code size · click to reset")
         self.backup_label = cell(command=self._toggle_auto_backup, tip="Click to switch automatic backup on or off")
-        self.lang_label = cell()
+        # Only while the program that would load the file is running.
+        self.host_label = cell()
         self.cursor_label = cell()
         # Whether antivirus has finished with the last saved file.
         self.scan_status = ttk.Label(self.statusbar, text="", padding=px(0, 4, 8, 4), anchor="e", style="Status.TLabel")
@@ -1092,10 +1027,10 @@ class MainWindow(TabsMixin):
     def _update_status_cells(self) -> None:
         open_file = self.draft is not None
         self.backup_label.config(
-            text=("Backup on save" if self.settings.auto_backup else "No backup on save") if open_file else ""
+            text=("Backup on" if self.settings.auto_backup else "Backup off") if open_file else ""
         )
         percent = round(100 * self.settings.editor_font_size / theme.CODE_SIZE)
-        self.zoom_label.config(text=f"{percent}%" if open_file else "")
+        self.zoom_label.config(text=f"{percent}%" if open_file and percent != 100 else "")
 
     def _update_cursor_label(self) -> None:
         try:
@@ -1104,22 +1039,18 @@ class MainWindow(TabsMixin):
             return
         if self.draft is None:
             self.cursor_label.config(text="")
-            self.lang_label.config(text="")
             return
         if tab in (str(self.forms_tab), str(self.ribbon_tab)):
             self.cursor_label.config(text="")
-            self.lang_label.config(text="UserForm" if tab == str(self.forms_tab) else "Ribbon")
             return
         editor = self._active_text_editor()
         if (editor is self.editor and self.current_module_id is None) or (
             editor is self.xml_editor and self.current_xml_part_path is None
         ):
             self.cursor_label.config(text="")
-            self.lang_label.config(text="")
             return
         line, column = editor.cursor_position().split(".")
-        self.cursor_label.config(text=f"Ln {line}, Col {int(column) + 1}")
-        self.lang_label.config(text="VBA" if editor is self.editor else "XML")
+        self.cursor_label.config(text=f"Line {line}, column {int(column) + 1}")
         if self._follow_after is None:
             self._follow_after = self.root.after(CURSOR_FOLLOW_MS, self._follow_cursor)
 
@@ -1153,16 +1084,15 @@ class MainWindow(TabsMixin):
         self._refresh_outline()
         mod = draft.module_by_id(self.current_module_id) if draft and self.current_module_id else None
         if mod is None or mod.is_deleted:
-            self.crumb_group.config(text=draft.baseline.path.name if draft else "")
             self.crumb_module.config(text="No module open" if draft else "")
             self.crumb_proc_sep.pack_forget()
             self.proc_button.pack_forget()
             self.crumb_note.config(text="", style="CrumbMuted.TLabel")
+            self.macro_btn.pack_forget()
         else:
-            self.crumb_group.config(text=self._module_group(mod))
             self.crumb_module.config(text=mod.current_name)
             if not self.proc_button.winfo_manager():
-                self.crumb_proc_sep.pack(side="left", padx=px(6, 0), after=self.crumb_module)
+                self.crumb_proc_sep.pack(side="left", padx=px(8, 0), after=self.crumb_module)
                 self.proc_button.pack(side="left", after=self.crumb_proc_sep)
             self._update_procedure_crumb()
             note, style = "", "CrumbMuted.TLabel"
@@ -1173,7 +1103,7 @@ class MainWindow(TabsMixin):
             elif mod.origin_name and mod.current_name.casefold() != mod.origin_name.casefold():
                 note, style = f"Renamed from {mod.origin_name}", "CrumbInfo.TLabel"
             elif not (mod.can_delete or mod.can_rename):
-                note = "🔒 Code is editable; this module can't be renamed or deleted"
+                note = "Belongs to the file: can't be renamed or deleted"
             self.crumb_note.config(text=note, style=style)
         part = draft.xml_part_by_path(self.current_xml_part_path) if draft and self.current_xml_part_path else None
         if part is None:
@@ -1222,8 +1152,29 @@ class MainWindow(TabsMixin):
     def _update_procedure_crumb(self) -> None:
         if self.current_module_id is None:
             return
-        name = self._current_procedure() or "(General)"
-        self.proc_button.config(text=f"{name}  ▾")
+        name = self._current_procedure()
+        self.proc_button.config(text=f"{name or '(General)'}  ▾")
+        self._update_macro_button(name)
+
+    def _update_macro_button(self, name: str | None) -> None:
+        """Offer the ribbon for the macro the cursor is in."""
+        key = (name or "").casefold()
+        if key and (key in self._linked_names or key + "callback" in self._linked_names):
+            text = "Show on ribbon"
+        elif key in self._runnable:
+            text = "Add to ribbon"
+        else:
+            self.macro_btn.pack_forget()
+            return
+        self.macro_btn.config(text=text)
+        if not self.macro_btn.winfo_manager():
+            self.macro_btn.pack(side="right", before=self.crumb_note)
+
+    def _on_macro_button(self) -> None:
+        if str(self.macro_btn.cget("text")).startswith("Show"):
+            self.show_buttons_for_macro()
+        else:
+            self.add_ribbon_button()
 
     def _fill_procedure_menu(self) -> None:
         menu = self.proc_menu
@@ -1271,14 +1222,18 @@ class MainWindow(TabsMixin):
                 tree.delete(*tree.get_children())
                 self._outline_rows.clear()
                 self._outline_signature = None
+            self._runnable.clear()
             return
-        linked = self._linked_macro_names()
+        linked = self._linked_names = self._linked_macro_names()
+        self._runnable.clear()
         rows = []
         for proc in parse_procedures(self.editor.get_text(), mod.id):
             name = proc.name.casefold()
             on_ribbon = name in linked or name + "callback" in linked
-            mark = icon("ribbon") if on_ribbon else OUTLINE_MARKS.get(proc.kind, "")
-            rows.append((proc.name, proc.line, mark, proc.visibility.casefold() == "private"))
+            private = proc.visibility.casefold() == "private"
+            if proc.kind == "Sub" and not private:
+                self._runnable.add(name)
+            rows.append((proc.name, proc.line, OUTLINE_MARKS.get(proc.kind, ""), private, on_ribbon))
         signature = (mod.id, tuple(rows))
         if signature != self._outline_signature:
             self._outline_signature = signature
@@ -1287,13 +1242,19 @@ class MainWindow(TabsMixin):
             try:
                 tree.delete(*tree.get_children())
                 self._outline_rows.clear()
-                for name, line, mark, private in rows:
-                    iid = tree.insert("", "end", text=name, values=(mark,), tags=("locked",) if private else ())
+                on, off = list_icon(tree, "button", "accent_text"), list_icon(tree, "dot", "gutter")
+                for name, line, mark, private, on_ribbon in rows:
+                    iid = tree.insert(
+                        "", "end", text=name, values=(mark,),
+                        image=on if on_ribbon else off, tags=("locked",) if private else (),
+                    )
                     self._outline_rows[iid] = line
                 tree.yview_moveto(top)
             finally:
                 self._outline_selecting = False
         self._follow_outline()
+        if self._active_text_editor() is self.editor:
+            self._update_macro_button(self._current_procedure())
 
     def _follow_outline(self) -> None:
         """Highlight the procedure the VBA cursor is in."""
@@ -1311,7 +1272,7 @@ class MainWindow(TabsMixin):
                 self.outline.selection_set(())
             elif self.outline.selection() != (current,):
                 self.outline.selection_set(current)
-                self.outline.see(current)
+                see_row(self.outline, current)
         finally:
             if self._outline_idle is None:
                 self._outline_idle = self.root.after_idle(self._end_outline_selecting)
@@ -1399,12 +1360,10 @@ class MainWindow(TabsMixin):
             self.command_palette.open(prefix)
         return "break"
 
-    def _palette_items(self) -> list[PaletteItem]:
-        """Every enabled menu command, plus the open file's modules, parts and procedures."""
+    def _palette_commands(self) -> list[PaletteItem]:
+        """Every enabled menu command, the other tabs and the recent files."""
         items: list[PaletteItem] = []
-        for button in self._header_buttons:
-            menu = self.root.nametowidget(button.cget("menu"))
-            group = str(button.cget("text"))
+        for group, menu in self._menu_groups:
             last = menu.index("end")
             for index in range(0 if last is None else last + 1):
                 kind = menu.type(index)
@@ -1432,6 +1391,11 @@ class MainWindow(TabsMixin):
             )
         for path in self._recent_files():
             items.append(PaletteItem(COMMAND, f"Open {path.name}", "Recent", "", lambda p=path: self.open_recent(p)))
+        return items
+
+    def _palette_places(self) -> list[PaletteItem]:
+        """The open file's modules, parts and procedures."""
+        items: list[PaletteItem] = []
         draft = self.draft
         if draft is None:
             return items
@@ -1519,13 +1483,13 @@ class MainWindow(TabsMixin):
             if stage:
                 self.status.config(text=f"{label} {stage}")
             if thread.is_alive():
-                self.root.after(50, poll)
+                self.root.after(15, poll)
             else:
                 self.root.setvar(done, "1")
 
         try:
             thread.start()
-            self.root.after(50, poll)
+            self.root.after(15, poll)
             self.root.wait_variable(done)
         finally:
             if thread.is_alive():
@@ -1612,11 +1576,10 @@ class MainWindow(TabsMixin):
         self._set_menubar_state("normal")
 
     def _set_menubar_state(self, state: str) -> None:
-        for button in self._header_buttons:
-            try:
-                button.configure(state=state)
-            except tk.TclError:
-                pass
+        try:
+            self.app_btn.configure(state=state)
+        except tk.TclError:
+            pass
         self.command_btn.enabled = state != "disabled"
 
     def _refresh_state(self) -> None:
@@ -1626,8 +1589,7 @@ class MainWindow(TabsMixin):
         self._update_status_cells()
         if draft is None:
             self.save_btn.config(state="disabled")
-            self.review_btn.config(state="disabled")
-            self.status.config(text="Open an add-in to begin.")
+            self.status.config(text="")
             self._show_header_actions(False)
             self._show_welcome(True)
             self._update_cursor_label()
@@ -1636,9 +1598,13 @@ class MainWindow(TabsMixin):
         self._show_welcome(False)
         self._show_header_actions(True)
         n = dirty_count(draft)
-        self.review_btn.config(text=f"●  {n} change{'s' if n != 1 else ''}" if n else "No changes")
-        self.save_btn.config(text="Waiting…" if self._queued_save is not None else "Save")
-        self._update_host_pill()
+        if self._queued_save is not None:
+            text = "Waiting…"
+        else:
+            text = f"Save {n} change{'s' if n != 1 else ''}" if n else "Saved"
+        self.save_btn.config(text=text, style="Accent.TButton" if n else "Flat.TButton")
+        self.save_tip.text = "Save   Ctrl+S" if n else "No unsaved changes"
+        self._update_host_label()
         self._update_cursor_label()
         self._update_crumbs()
         inplace_ok = (
@@ -1646,7 +1612,6 @@ class MainWindow(TabsMixin):
             and (self.session is None or (self.session.original_exists and not self.session.conflicts_pending))
         )
         self.save_btn.config(state="normal" if inplace_ok else "disabled")
-        self.review_btn.config(state="normal" if n and inplace_ok else "disabled")
         if self.session is not None and not self.session.original_exists:
             self._set_banner(
                 "The original add-in is missing. In-place Save is disabled. "
@@ -1680,19 +1645,18 @@ class MainWindow(TabsMixin):
         self.wait_label.config(
             text=f"Close it and {self.draft.baseline.path.name} will be saved automatically."
         )
-        self.wait_bar.pack(fill="x", side="top", after=self.header_line)
+        self.wait_bar.pack(fill="x", side="top", after=self.header)
 
-    def _update_host_pill(self) -> None:
-        colors = theme.palette()
+    def _update_host_label(self) -> None:
         label = self._host_label or "Office"
         if self._live_host_probe_failed:
-            text, dot = f"Can't check {label}", colors.faint
+            text, tone = f"Can't check {label}", "faint"
         elif self._live_host_running:
-            text, dot = f"{label} running", colors.warn
+            text, tone = f"{label} is open", "ok" if self._live_enabled() else "warn"
         else:
-            text, dot = f"{label} closed", colors.ok
-        self.host_text.config(text=text)
-        self.host_dot.config(foreground=dot)
+            self.host_label.config(text="", image="")
+            return
+        self.host_label.config(text=text, image=list_icon(self.root, "dot", tone), compound="left")
 
     def _refresh_tree(self) -> None:
         draft = self.draft
@@ -1720,8 +1684,7 @@ class MainWindow(TabsMixin):
                 m.is_new and m.project_item_kind == "document"
             )
             if locked:
-                tags = tags or ("locked",)
-                badge = badge or "🔒"
+                tags = tags or ("locked",)  # muted; opening it says why
             groups.setdefault(self._module_group(m), []).append((m.id, label, badge, tags))
         for group, items in groups.items():
             if not items:
@@ -1733,7 +1696,7 @@ class MainWindow(TabsMixin):
         if current and self.tree.exists(current):
             # on_module_selected ignores re-selection of the module already shown.
             self.tree.selection_set(current)
-            self.tree.see(current)
+            see_row(self.tree, current)
 
     # -- editor plumbing ------------------------------------------------------
 
@@ -1856,7 +1819,7 @@ class MainWindow(TabsMixin):
         current = "xml::" + (self.current_xml_part_path or "")
         if self.current_xml_part_path and self.xml_tree.exists(current):
             self.xml_tree.selection_set(current)
-            self.xml_tree.see(current)
+            see_row(self.xml_tree, current)
 
     def _active_text_editor(self):
         if str(self.editor_notebook.select()) == str(self.xml_tab):
@@ -2604,7 +2567,9 @@ class MainWindow(TabsMixin):
                 "This save removes the VBA digital signature. Office or your organization's "
                 "security policy may then block the add-in.",
             )
-        extra = [f"VBA changes: {model.vba_count}   ·   XML changes: {model.xml_count}"]
+        if in_place and not warnings and self.settings.auto_backup and not self.settings.review_before_save:
+            return True  # nothing to warn about, and the old file stays as a backup
+        extra = []
         if not in_place:
             extra.append(model.backup_policy)
         view = ReviewView(
@@ -2627,6 +2592,8 @@ class MainWindow(TabsMixin):
             view,
             backup_var=self.auto_backup_var if in_place else None,
             on_backup_toggled=self._on_auto_backup_toggled,
+            review_var=self.review_var if in_place else None,
+            on_review_toggled=self._on_review_toggled,
         )
         if choice == REVERT:
             self.confirm_revert_all()
@@ -2931,10 +2898,7 @@ class MainWindow(TabsMixin):
         self._refresh_state()
 
     def _prompt_name(self, title: str, initial: str, action: str | None = None) -> str | None:
-        win = tk.Toplevel(self.root)
-        win.title(title)
-        win.transient(self.root)
-        win.grab_set()
+        win = theme.dialog(self.root, title)
         var = tk.StringVar(value=initial)
         frame = ttk.Frame(win, padding=px(20, 16, 20, 16))
         frame.pack(fill="both", expand=True)
@@ -2955,6 +2919,8 @@ class MainWindow(TabsMixin):
         win.bind("<Return>", lambda _e: confirm())
         win.bind("<Escape>", lambda _e: win.destroy())
         entry.focus_set()
+        entry.select_range(0, "end")
+        theme.present(win)
         self.root.wait_window(win)
         return result[0]
 
@@ -3057,6 +3023,15 @@ class MainWindow(TabsMixin):
                 else "Automatic backup on save is off. Use File → Back Up Now when you want one."
             )
             + ("" if saved else " (This choice could not be saved for next time.)")
+        )
+
+    def _on_review_toggled(self) -> None:
+        self.settings.review_before_save = bool(self.review_var.get())
+        save_settings(self.settings, self._settings_path)
+        self.status.config(
+            text="Save shows your changes first."
+            if self.settings.review_before_save
+            else "Save goes straight ahead when a backup is kept and there is nothing to warn about."
         )
 
     def _on_live_reload_toggled(self) -> None:
@@ -3192,7 +3167,7 @@ class MainWindow(TabsMixin):
     # -- misc ------------------------------------------------------------------------
 
     def review_changes(self) -> None:
-        """The header's "N changes": the review step of Save, where Save, Revert or Cancel follow."""
+        """The review step of Save, where Save, Revert or Cancel follow."""
         if self.draft is None:
             return
         self.save()
@@ -3441,7 +3416,7 @@ class MainWindow(TabsMixin):
             self.editor.set_text(mod.body)
         try:
             self.tree.selection_set(module_id)
-            self.tree.see(module_id)
+            see_row(self.tree, module_id)
         except tk.TclError:
             pass
         self.editor.goto_position(line, column, length)
@@ -3469,7 +3444,7 @@ class MainWindow(TabsMixin):
             self._refresh_ribbon_views()
         try:
             self.xml_tree.selection_set("xml::" + part_path)
-            self.xml_tree.see("xml::" + part_path)
+            see_row(self.xml_tree, "xml::" + part_path)
         except tk.TclError:
             pass
         self.xml_editor.goto_position(line, column, length)
@@ -4769,12 +4744,13 @@ class MainWindow(TabsMixin):
         )
         self.root.clipboard_clear()
         self.root.clipboard_append(report)
-        preview = tk.Toplevel(self.root)
-        preview.title("Diagnostic Report")
+        preview = theme.dialog(self.root, "Diagnostic Report")
         text = tk.Text(preview, width=90, height=24)
         text.pack(fill="both", expand=True)
         text.insert("1.0", report)
         text.config(state="disabled")
+        preview.bind("<Escape>", lambda _e: preview.destroy())
+        theme.present(preview, modal=False)
 
     def _adopt_session(self, session) -> None:
         """Show a recovered session: in its own tab, or in place of the same file's tab."""

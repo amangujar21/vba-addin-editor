@@ -85,9 +85,14 @@ def ask_review(
     *,
     backup_var: tk.BooleanVar | None = None,
     on_backup_toggled: Callable[[], object] | None = None,
+    review_var: tk.BooleanVar | None = None,
+    on_review_toggled: Callable[[], object] | None = None,
 ) -> str:
     """Show the review; SAVE, CANCEL or REVERT. Tests replace this function."""
-    dialog = ReviewDialog(parent, view, backup_var=backup_var, on_backup_toggled=on_backup_toggled)
+    dialog = ReviewDialog(
+        parent, view, backup_var=backup_var, on_backup_toggled=on_backup_toggled,
+        review_var=review_var, on_review_toggled=on_review_toggled,
+    )
     return dialog.wait()
 
 
@@ -99,34 +104,25 @@ class ReviewDialog:
         *,
         backup_var: tk.BooleanVar | None = None,
         on_backup_toggled: Callable[[], object] | None = None,
+        review_var: tk.BooleanVar | None = None,
+        on_review_toggled: Callable[[], object] | None = None,
     ) -> None:
         self.view = view
         self.result = CANCEL
         colors = theme.palette()
-        win = self.win = tk.Toplevel(parent)
-        win.title("Review changes")
-        win.transient(parent.winfo_toplevel())
+        win = self.win = theme.dialog(parent, "Save changes" if view.in_place else "Save a copy", (940, 580))
         win.configure(background=colors.bg1)
         win.minsize(*theme.window_size(640, 400, fit=win))
 
         # Header, footer and notes are packed before the expanding body.
-        head = ttk.Frame(win, padding=px(20, 12, 12, 12))
+        head = ttk.Frame(win, padding=px(20, 14, 20, 12))
         head.pack(fill="x", side="top")
-        ttk.Label(head, text="Review changes", font=theme.TITLE_FONT).pack(side="left")
         count = len(view.entries)
-        ttk.Label(
-            head,
-            text=f"{count} change{'s' if count != 1 else ''} · {view.file_type} · {view.file_name}",
-            style="Faint.TLabel",
-        ).pack(side="left", padx=px(10, 0))
-        ttk.Button(head, text=icon("x"), style="Icon.TButton", command=self._cancel, takefocus=False).pack(
-            side="right"
-        )
-        ttk.Frame(win, style="Line.TFrame", height=1).pack(fill="x", side="top")
+        ttk.Label(head, text=f"{count} change{'s' if count != 1 else ''}", style="Title.TLabel").pack(side="left")
+        ttk.Label(head, text=view.file_name, style="Faint.TLabel").pack(side="left", padx=px(10, 0), pady=px(3, 0))
 
-        foot = ttk.Frame(win, padding=px(20, 12, 14, 12))
+        foot = ttk.Frame(win, padding=px(20, 12, 16, 14))
         foot.pack(fill="x", side="bottom")
-        ttk.Frame(win, style="Line.TFrame", height=1).pack(fill="x", side="bottom")
         if view.warnings:
             notes = ttk.Frame(win, style="Banner.TFrame", padding=px(20, 8))
             notes.pack(fill="x", side="bottom")
@@ -137,44 +133,46 @@ class ReviewDialog:
 
         self.save_btn = ttk.Button(foot, text=view.confirm_label, style="Accent.TButton", command=self._save)
         self.save_btn.pack(side="right")
-        ttk.Button(foot, text="Cancel", style="Panel.TButton", command=self._cancel).pack(
-            side="right", padx=px(0, 8)
-        )
+        ttk.Button(foot, text="Cancel", command=self._cancel).pack(side="right", padx=px(0, 8))
         if view.in_place:
-            ttk.Button(foot, text="Revert all…", style="Panel.TButton", command=self._revert).pack(
+            ttk.Button(foot, text="Revert all…", style="Flat.TButton", command=self._revert).pack(
                 side="right", padx=px(0, 8)
             )
         if view.in_place and backup_var is not None:
             self.backup_check = ttk.Checkbutton(
                 foot,
-                text="Keep a backup of the current file",
+                text="Keep a backup",
                 variable=backup_var,
                 command=lambda: self._backup_toggled(on_backup_toggled),
             )
             self.backup_check.pack(side="left")
-        self.where = ttk.Label(foot, text="", style="Faint.TLabel")
-        self.where.pack(side="left", padx=px(14, 8), fill="x", expand=True)
+        if view.in_place and review_var is not None:
+            self.review_check = ttk.Checkbutton(
+                foot, text="Always show this", variable=review_var, command=on_review_toggled or (lambda: None)
+            )
+            self.review_check.pack(side="left", padx=px(18, 0))
+        self.where = ttk.Label(head, text="", style="Faint.TLabel", anchor="e")
+        self.where.pack(side="right", padx=px(14, 0), pady=px(3, 0), fill="x", expand=True)
         self.where.config(
-            text=("Saves in place to " if view.in_place else "Writes a copy to ") + _shorten(view.destination)
+            text=("Saves in place to " if view.in_place else "Writes a copy to ") + _shorten(view.destination, 60)
         )
 
         body = ttk.Frame(win)
         body.pack(fill="both", expand=True, side="top")
-        left = ttk.Frame(body, padding=px(8, 8, 0, 8), width=290)
+        left = ttk.Frame(body, padding=px(12, 0, 8, 8), width=px(270))
         left.pack(side="left", fill="y")
         left.pack_propagate(False)
         self.list = ttk.Treeview(left, show="", columns=("badge", "name", "stats"), selectmode="browse")
         self.list.column("badge", width=px(26), stretch=False, anchor="center")
-        self.list.column("name", width=px(170), stretch=True)
-        self.list.column("stats", width=px(76), stretch=False, anchor="e")
+        self.list.column("name", width=px(120), stretch=True)
+        self.list.column("stats", width=px(70), stretch=False, anchor="e")
         self.list.pack(fill="both", expand=True)
         for badge, color in (("M", colors.warn), ("A", colors.ok), ("R", colors.info), ("D", colors.danger)):
             self.list.tag_configure(badge, foreground=color)
         if view.extra:
             ttk.Label(
-                left, text="\n".join(view.extra), style="Faint.TLabel", justify="left", wraplength=px(270)
-            ).pack(fill="x", pady=px(8, 0))
-        ttk.Frame(body, style="Line.TFrame", width=1).pack(side="left", fill="y")
+                left, text="\n".join(view.extra), style="Faint.TLabel", justify="left", wraplength=px(240)
+            ).pack(fill="x", padx=px(8, 0), pady=px(8, 0))
 
         right = ttk.Frame(body, style="Editor.TFrame")
         right.pack(side="left", fill="both", expand=True)
@@ -190,19 +188,20 @@ class ReviewDialog:
             spacing1=px(1),
             spacing3=px(1),
         )
-        vsb = ttk.Scrollbar(right, orient="vertical", command=self.diff.yview)
-        hsb = ttk.Scrollbar(right, orient="horizontal", command=self.diff.xview)
-        self.diff.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
-        hsb.pack(side="bottom", fill="x")
-        vsb.pack(side="right", fill="y")
+        vsb = ttk.Scrollbar(right, orient="vertical", command=self.diff.yview, style="Editor.Vertical.TScrollbar")
+        hsb = ttk.Scrollbar(right, orient="horizontal", command=self.diff.xview, style="Editor.Horizontal.TScrollbar")
+        self.diff.configure(
+            yscrollcommand=theme.autohide(vsb, manager="place", relx=1, relheight=1, anchor="ne"),
+            xscrollcommand=theme.autohide(hsb, manager="place", rely=1, relwidth=1, anchor="sw"),
+        )
         self.diff.pack(side="left", fill="both", expand=True)
         self.diff.tag_configure("add", background=colors.diff_add_bg)
         self.diff.tag_configure("del", background=colors.diff_del_bg)
         self.diff.tag_configure("addsign", foreground=colors.ok)
         self.diff.tag_configure("delsign", foreground=colors.danger)
         self.diff.tag_configure("num", foreground=colors.gutter)
-        self.diff.tag_configure("hunk", foreground=colors.faint, background=colors.bg1, spacing1=px(6), spacing3=px(6))
-        self.diff.tag_configure("info", foreground=colors.muted, lmargin1=20, lmargin2=20, spacing1=px(8))
+        self.diff.tag_configure("hunk", foreground=colors.faint, spacing1=px(10), spacing3=px(4))
+        self.diff.tag_configure("info", foreground=colors.muted, lmargin1=px(18), lmargin2=px(18), spacing1=px(8))
 
         for index, entry in enumerate(view.entries):
             stats = "" if not (entry.added or entry.removed) else f"+{entry.added} −{entry.removed}"
@@ -217,17 +216,7 @@ class ReviewDialog:
         win.bind("<Escape>", lambda _e: self._cancel())
         win.bind("<Return>", lambda _e: self._save())
         win.protocol("WM_DELETE_WINDOW", self._cancel)
-        self._place(parent)
         self.save_btn.focus_set()
-
-    def _place(self, parent: tk.Misc) -> None:
-        top = parent.winfo_toplevel()
-        top.update_idletasks()
-        width = min(px(920), max(top.winfo_width() - px(60), px(640)))
-        height = min(px(580), max(top.winfo_height() - px(60), px(420)))
-        x = top.winfo_rootx() + max((top.winfo_width() - width) // 2, 0)
-        y = top.winfo_rooty() + max((top.winfo_height() - height) // 3, 0)
-        self.win.geometry(f"{width}x{height}+{x}+{y}")
 
     def _backup_toggled(self, callback) -> None:
         if callback is not None:
@@ -301,9 +290,6 @@ class ReviewDialog:
         self._finish(REVERT)
 
     def wait(self) -> str:
-        try:
-            self.win.grab_set()
-        except tk.TclError:
-            pass
+        theme.present(self.win)
         self.win.wait_window()
         return self.result

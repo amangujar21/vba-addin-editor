@@ -16,12 +16,7 @@ class ConflictDialog:
     def __init__(self, parent, proposal: ConflictProposal) -> None:
         self.proposal = proposal
         self.result: str | None = None
-        self.win = tk.Toplevel(parent)
-        self.win.title("Compare External Changes")
-        self.win.geometry(theme.size(920, 560, fit=self.win))
-        self.win.transient(parent)
-        if not os.environ.get("PYTEST_CURRENT_TEST"):
-            self.win.grab_set()
+        self.win = theme.dialog(parent, "Compare External Changes", (920, 560))
 
         ttk.Label(
             self.win,
@@ -66,7 +61,7 @@ class ConflictDialog:
         ttk.Button(btns, text="Keep Draft", command=lambda: self._choose("keep_draft")).pack(side="left", padx=px(8, 0))
         ttk.Button(btns, text="Edit Merged Text…", command=self._edit_merged).pack(side="left", padx=px(8, 0))
 
-        self.merge = tk.Text(self.win, height=8, wrap="none")
+        self.merge = tk.Text(self.win, height=8, wrap="none", font=theme.code_font(self.win))
         self.merge.pack(fill="both", expand=False, padx=px(20), pady=px(4), side="bottom", before=self.tree)
         btns.pack(fill="x", padx=px(20), pady=px(8), side="bottom", before=self.tree)
         self._refresh_apply()
@@ -74,6 +69,7 @@ class ConflictDialog:
     def wait(self) -> str | None:
         if os.environ.get("PYTEST_CURRENT_TEST"):
             return self.result
+        theme.present(self.win)
         self.win.wait_window()
         return self.result
 

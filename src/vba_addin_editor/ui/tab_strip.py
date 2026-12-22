@@ -1,7 +1,8 @@
-"""Browser-style tabs: one per open add-in, under the header.
+"""Browser-style tabs in the top row: one per open add-in, the open one on a pill.
 
 The strip only draws and reports: ``on_select(key)``, ``on_close(key)``,
-``on_move(key, index)`` and ``on_new()`` are the window's. A tab is dragged
+``on_move(key, index)``, ``on_new()`` and ``on_menu(key, event)`` are the
+window's. Tabs that do not fit share the width and shorten their names. A tab is dragged
 along the strip to reorder it. ``tab_at(x_root, y_root)`` and
 ``show_drop(key)`` let other views drop things (a ribbon control, a macro)
 onto a tab. Event handlers take event-like objects (``x_root``/``y_root``),
@@ -14,12 +15,15 @@ import tkinter as tk
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from vba_addin_editor.ui import theme
+from vba_addin_editor.ui import shapes, theme
 from vba_addin_editor.ui.theme import px
-from vba_addin_editor.ui.widgets import Tooltip, icon
+from vba_addin_editor.ui.widgets import Tooltip, icon, list_icon
 
 DRAG_START_PX = 6
-MAX_TITLE = 28
+HEIGHT = 30
+NEW_WIDTH = 40  # the + after the tabs
+MIN_WIDTH, MAX_WIDTH = 84, 260
+LEFT, MARK = 12, 30  # the name's left edge; room for the close mark on the right
 
 
 @dataclass(frozen=True)
@@ -32,75 +36,93 @@ class TabInfo:
     waiting: bool = False  # a save is queued until Office lets go of the file
 
 
-class _Chip(tk.Frame):
+class _Chip(tk.Canvas):
     def __init__(self, strip: TabStrip, info: TabInfo) -> None:
-        super().__init__(strip.row, highlightthickness=0, borderwidth=0)
+        super().__init__(strip.row, height=px(HEIGHT), highlightthickness=0, borderwidth=0)
         self.strip = strip
         self.info = info
         self.active = False
         self.hover = False
         self.drop = False
-        self.top_bar = tk.Frame(self, height=px(2))
-        self.top_bar.pack(side="top", fill="x")
-        body = self.body = tk.Frame(self)
-        body.pack(side="top", fill="both", expand=True)
-        self.tag = tk.Label(body, font=theme.TAG_FONT, width=5, pady=px(1))
-        self.tag.pack(side="left", padx=px(12, 8), pady=px(7))
-        title = info.title if len(info.title) <= MAX_TITLE else info.title[: MAX_TITLE - 1] + "…"
-        self.title = tk.Label(body, text=title, font="TkDefaultFont", anchor="w")
-        self.title.pack(side="left")
-        # A dot while there are unsaved changes; the close button on hover (as browsers do).
-        self.close_btn = tk.Label(body, text="", font="TkDefaultFont", width=2, cursor="hand2")
-        self.close_btn.pack(side="left", padx=px(8, 6))
-        self.tooltip = Tooltip(self.title, info.tip)
-        for widget in (self, body, self.tag, self.title, self.close_btn, self.top_bar):
-            widget.bind("<Enter>", self._enter, add=True)
-            widget.bind("<Leave>", self._leave, add=True)
-            widget.bind("<Button-2>", lambda _e: strip.on_close(self.info.key))
-            if widget is not self.close_btn:
-                widget.bind("<ButtonPress-1>", lambda e: strip.press(self.info.key, e))
-                widget.bind("<B1-Motion>", strip.motion)
-                widget.bind("<ButtonRelease-1>", strip.release)
-        self.close_btn.bind("<Button-1>", lambda _e: strip.on_close(self.info.key))
-        self.apply_palette()
+        self.limit = px(MAX_WIDTH)
+        self.tooltip = Tooltip(self, info.tip)
+        self._drawn: tuple | None = None
+        self.bind("<Enter>", lambda _e: self._set_hover(True), add=True)
+        self.bind("<Leave>", lambda _e: self._set_hover(False), add=True)
+        self.bind("<Button-2>", lambda _e: strip.on_close(info.key))
+        self.bind("<Button-3>", lambda e: strip.on_menu(info.key, e))
+        self.bind("<ButtonPress-1>", self._press, add=True)
+        self.bind("<B1-Motion>", strip.motion)
+        self.bind("<ButtonRelease-1>", strip.release)
 
-    def _enter(self, _event=None) -> None:
-        self.hover = True
-        self.apply_palette()
+    def _press(self, event) -> str:
+        if event.x >= int(self.cget("width")) - px(MARK) and self.mark() == "×":
+            self.strip.on_close(self.info.key)
+            return "break"
+        return self.strip.press(self.info.key, event)
 
-    def _leave(self, _event=None) -> None:
-        self.hover = False
+    def _set_hover(self, hover: bool) -> None:
+        self.hover = hover
         self.apply_palette()
 
     def mark(self) -> str:
+        """What stands right of the name: unsaved changes, a save that waits, or the close button."""
         if self.hover:
-            return "✕"
+            return "×"
         if self.info.waiting:
-            return "⏳"
+            return "…"
         if self.info.dirty:
             return "●"
-        return "✕" if self.active else ""
+        return "×" if self.active else ""
+
+    def _measure(self, text: str) -> int:
+        return int(self.tk.call("font", "measure", "TkDefaultFont", text))
+
+    def natural_width(self) -> int:
+        return min(px(LEFT + MARK) + self._measure(self.info.title), px(MAX_WIDTH))
+
+    def _shortened(self, room: int) -> tuple[str, str]:
+        """(name, extension) as they fit in ``room`` pixels."""
+        title, extension = self.info.title, self.info.extension
+        stem = title[: -len(extension)] if extension and title.endswith(extension) else title
+        if self._measure(title) <= room:
+            return stem, title[len(stem) :]
+        while len(stem) > 1 and self._measure(stem + "…") > room:
+            stem = stem[:-1]
+        return stem + "…", ""
 
     def apply_palette(self) -> None:
         colors = theme.palette()
-        # Only the open tab is a surface (it joins the view below); the rest sit on the strip.
-        bg = colors.bg2 if self.active else colors.bg3 if (self.hover or self.drop) else colors.bg0
-        for widget in (self, self.body):
-            widget.configure(background=bg)
-        bar = colors.accent if (self.active or self.drop) else bg
-        self.top_bar.configure(background=bar)
-        tag_bg, tag_fg = colors.file_tag(self.info.extension)
-        self.tag.configure(
-            text=self.info.extension.lstrip(".").upper() or "FILE", background=tag_bg, foreground=tag_fg
-        )
-        self.title.configure(background=bg, foreground=colors.text if self.active else colors.faint)
-        mark = self.mark()
-        dirty_mark = mark in ("●", "⏳")
-        self.close_btn.configure(
-            text=mark,
-            background=bg,
-            foreground=colors.warn if dirty_mark else colors.faint,
-        )
+        width = min(self.natural_width(), self.limit)
+        state = (colors.name, width, self.active, self.hover, self.drop, self.mark(), theme.scale())
+        if state == self._drawn:
+            return
+        self._drawn = state
+        height, middle = px(HEIGHT), px(HEIGHT) // 2
+        self.delete("all")
+        self.configure(background=colors.bg0, width=width)
+        fill = colors.accent_bg if self.drop else colors.bg4 if self.active else colors.bg3 if self.hover else ""
+        if fill:
+            kind = "drop" if self.drop else "on" if self.active else "hover"
+            pill = shapes.rounded_box(
+                width, height, px(theme.RADIUS), fill, colors.bg0, colors.accent if self.drop else ""
+            )
+            self.create_image(0, 0, anchor="nw", image=shapes.put(self, f"vbaae.tab.{kind}.{width}", pill))
+        stem, extension = self._shortened(width - px(LEFT + MARK))
+        ink = colors.text if self.active or self.hover else colors.muted
+        self.create_text(px(LEFT), middle, anchor="w", text=stem, fill=ink, font="TkDefaultFont")
+        if extension:
+            self.create_text(
+                px(LEFT) + self._measure(stem), middle, anchor="w", text=extension, font="TkDefaultFont",
+                fill=colors.file_color(extension) if self.active or self.hover else colors.faint,
+            )
+        mark, x = self.mark(), width - px(MARK) // 2
+        if mark == "×":
+            self.create_text(x, middle, text=icon("x"), font=theme.ICON_SMALL_FONT, fill=colors.faint)
+        elif mark == "●":
+            self.create_image(x, middle, image=list_icon(self, "dot", "warn", gap=0))
+        elif mark:
+            self.create_text(x, middle, text=mark, font=theme.BOLD_FONT, fill=colors.warn)
 
 
 class TabStrip(tk.Frame):
@@ -112,7 +134,7 @@ class TabStrip(tk.Frame):
         on_close: Callable[[str], object],
         on_move: Callable[[str, int], object],
         on_new: Callable[[], object],
-        on_trail: Callable[[], object] | None = None,
+        on_menu: Callable[[str, tk.Event], object],
     ) -> None:
         colors = theme.palette()
         super().__init__(master, background=colors.bg0)
@@ -120,18 +142,7 @@ class TabStrip(tk.Frame):
         self.on_close = on_close
         self.on_move = on_move
         self.on_new = on_new
-        self.on_trail = on_trail
-        # Right end: the open file's folder (click: show it in Explorer). Packed first, so a
-        # narrow window shortens the tabs' row, not the folder.
-        self.trail = tk.Label(
-            self, text="", font=theme.SMALL_FONT, cursor="hand2", anchor="e", background=colors.bg0,
-            foreground=colors.faint,
-        )
-        self.trail.pack(side="right", padx=px(12, 14))
-        self.trail.bind("<Button-1>", lambda _e: self.on_trail() if self.on_trail is not None else None)
-        self.trail_tip = Tooltip(self.trail, "")
-        self.trail.bind("<Enter>", lambda _e: self._paint_trail(True), add=True)
-        self.trail.bind("<Leave>", lambda _e: self._paint_trail(False), add=True)
+        self.on_menu = on_menu
         self.row = tk.Frame(self, background=colors.bg0)
         self.row.pack(side="left", fill="y")
         self.new_btn = tk.Label(
@@ -143,7 +154,7 @@ class TabStrip(tk.Frame):
         self.new_btn.bind("<Enter>", lambda _e: self.new_btn.configure(foreground=theme.palette().text), add=True)
         self.new_btn.bind("<Leave>", lambda _e: self.new_btn.configure(foreground=theme.palette().faint), add=True)
         Tooltip(self.new_btn, "Open another add-in   Ctrl+O")
-        self.line = tk.Frame(self, height=1, background=colors.border)
+        self.bind("<Configure>", lambda _e: self._fit(), add=True)
         self.chips: dict[str, _Chip] = {}
         self.order: list[str] = []
         self.active: str | None = None
@@ -161,30 +172,34 @@ class TabStrip(tk.Frame):
             self.chips = {}
             for info in tabs:
                 chip = _Chip(self, info)
-                chip.pack(side="left", fill="y", padx=px(0, 1))
+                chip.pack(side="left", padx=px(0, 2))
                 self.chips[info.key] = chip
             self.order = keys
         self.active = active
         for key, chip in self.chips.items():
             chip.active = key == active
             chip.drop = key == self._drop
+        self._fit()
+
+    def natural_width(self) -> int:
+        """Pixels the strip needs to show every name whole."""
+        return sum(chip.natural_width() + px(2) for chip in self.chips.values()) + px(NEW_WIDTH)
+
+    def _fit(self) -> None:
+        """Share the width: names shorten together once they do not all fit."""
+        room = self.winfo_width() - px(NEW_WIDTH)
+        limit = px(MAX_WIDTH)
+        if self.chips and self.winfo_width() > 1 and self.natural_width() - px(NEW_WIDTH) > room:
+            limit = max(room // len(self.chips) - px(2), px(MIN_WIDTH))
+        for chip in self.chips.values():
+            chip.limit = limit
             chip.apply_palette()
-
-    def set_trail(self, text: str, tip: str = "") -> None:
-        """What the strip's right end says (the open file's folder)."""
-        self.trail.configure(text=text)
-        self.trail_tip.text = tip
-
-    def _paint_trail(self, hover: bool) -> None:
-        colors = theme.palette()
-        self.trail.configure(foreground=colors.muted if hover else colors.faint)
 
     def apply_palette(self) -> None:
         colors = theme.palette()
         self.configure(background=colors.bg0)
         self.row.configure(background=colors.bg0)
         self.new_btn.configure(background=colors.bg0, foreground=colors.faint)
-        self.trail.configure(background=colors.bg0, foreground=colors.faint)
         for chip in self.chips.values():
             chip.apply_palette()
 

@@ -1,4 +1,4 @@
-"""GUI: activity rail, breadcrumbs, change bars, command palette, review dialog, ribbon panel."""
+"""GUI: view switch, breadcrumbs, change bars, command palette, review dialog, ribbon panel."""
 
 from __future__ import annotations
 
@@ -54,31 +54,76 @@ def test_palette_filters_by_section_and_prefix():
         PaletteItem(MODULE, "ReportTools", "Modules", "", noop),
         PaletteItem(PROCEDURE, "ExportReport", "ReportTools · Sub", "", noop),
     ]
-    assert [title for title, _ in filter_items(items, "")] == ["COMMANDS"]
+    assert [title for title, _ in filter_items(items, "")] == ["Commands"]
     sections = dict(filter_items(items, "report"))
-    assert [i.label for i in sections["MODULES"]] == ["ReportTools"]
-    assert [i.label for i in sections["PROCEDURES"]] == ["ExportReport"]
-    assert "COMMANDS" not in sections
-    assert [t for t, _ in filter_items(items, "@")] == ["PROCEDURES"]
+    assert [i.label for i in sections["Modules"]] == ["ReportTools"]
+    assert [i.label for i in sections["Procedures"]] == ["ExportReport"]
+    assert "Commands" not in sections
+    assert [t for t, _ in filter_items(items, "@")] == ["Procedures"]
     assert [i.label for _t, group in filter_items(items, ">ribbon") for i in group] == ["Add Ribbon Menu"]
 
 
-def test_rail_switches_views_and_welcome_hides_it(window):
-    assert window.rail.winfo_manager() == "pack"
-    window.rail_buttons[1].command()
+def test_view_switch_names_the_views_and_moves_between_them(window):
+    code, ribbon, _forms, xml = switches = [side.switch for side in window._view_sidebars()]
+    assert [name for name, _tip in code.names] == ["Code", "Ribbon", "Forms", "XML"]
+    assert [s.current for s in switches] == [0, 1, 2, 3]  # each page's own switch shows that page
+    left, right = code._edges[1]
+    assert code.index_at((left + right) // 2) == 1
+    code.press(1)
     assert str(window.editor_notebook.select()) == str(window.ribbon_tab)
-    assert window.rail_buttons[1]._active and not window.rail_buttons[0]._active
-    window.rail_buttons[3].command()
+    ribbon.press(3)
     assert str(window.editor_notebook.select()) == str(window.xml_tab)
-    window.rail_buttons[0].command()
+    xml.press(0)
     assert window.editor_notebook.index("current") == 0
+
+
+def test_macro_button_shows_or_adds_the_macro_on_the_ribbon(window, monkeypatch):
+    module = window.draft.find_current("Module1")
+    window._open_module_at(module.id, 1)
+    window.editor.set_text("Public Sub Hello()\nEnd Sub\n\nPublic Sub Plain()\nEnd Sub\n\nPrivate Sub Own()\nEnd Sub\n")
+    window._refresh_outline()
+    calls: list[str] = []
+    monkeypatch.setattr(window, "show_buttons_for_macro", lambda: calls.append("show"))
+    monkeypatch.setattr(window, "add_ribbon_button", lambda: calls.append("add"))
+    for line, text in ((1, "Show on ribbon"), (4, "Add to ribbon")):
+        window.editor.goto_position(line, 1)
+        window._update_procedure_crumb()
+        assert window.macro_btn.winfo_manager() == "pack" and window.macro_btn.cget("text") == text
+        window.macro_btn.invoke()
+    assert calls == ["show", "add"]
+    window.editor.goto_position(7, 1)  # a private Sub cannot be a callback
+    window._update_procedure_crumb()
+    assert not window.macro_btn.winfo_manager()
+
+
+def test_module_menu_offers_only_what_the_module_allows(window):
+    module = window.draft.find_current("Module1")
+    locked = next(m for m in window.draft.modules if not (m.can_delete or m.can_rename))
+    for mod, state in ((module, "normal"), (locked, "disabled")):
+        menu = window.prepare_module_menu(mod.id)
+        assert window.tree.selection() == (mod.id,)
+        assert [str(menu.entrycget(label, "state")) for label in ("Rename…", "Delete")] == [state, state]
+
+
+def test_save_can_skip_the_review_when_a_backup_is_kept(window, monkeypatch):
+    asked: list[object] = []
+    monkeypatch.setattr(mw, "ask_review", lambda *a, **k: asked.append(a) or rd.CANCEL)
+    window.review_var.set(False)
+    window._on_review_toggled()
+    window._open_module_at(window.draft.find_current("Module1").id, 1)
+    window.settings.auto_backup = False
+    window.editor.text.insert("end", "\n' one\n")
+    window.save()
+    assert len(asked) == 1 and window.draft.is_dirty()  # no backup: the changes are shown
+    window.settings.auto_backup = True
+    window.save()
+    assert len(asked) == 1 and not window.draft.is_dirty()
 
 
 def test_breadcrumb_follows_module_and_procedure(window):
     module = next(m for m in window.draft.modules if m.pyopenvba_kind == "standard")
     window._open_module_at(module.id, 1)
     assert window.crumb_module.cget("text") == module.current_name
-    assert window.crumb_group.cget("text") == mw.GROUP_MODULES
     body = window.editor.get_text().split("\n")
     line = next(i for i, text in enumerate(body, 1) if text.lstrip().lower().startswith(("sub ", "public sub ")))
     window.editor.goto_position(line + 1, 1)
@@ -105,7 +150,7 @@ def test_review_dialog_lists_changes_with_diff(window, monkeypatch):
     try:
         shown = dialog.diff.get("1.0", "end")
         assert "+ ' added line" in shown
-        assert dialog.backup_check.cget("text") == "Keep a backup of the current file"
+        assert dialog.backup_check.cget("text") == "Keep a backup"
     finally:
         dialog.win.destroy()
 
@@ -168,3 +213,13 @@ def test_review_diff_numbers_lines_from_the_hunk(window):
         assert (added, removed) == (2, 1)
     finally:
         dialog.win.destroy()
+
+
+def test_a_long_module_list_shows_its_scroll_bar(window):
+    body = window.tree.master
+    window.tree.tk.call(window.tree.cget("yscrollcommand"), "0.0", "0.5")
+    # Bottom to top: the bar must not lie under the frame that keeps its room.
+    stacked = [w for w in body.winfo_children() if w.winfo_manager()]
+    assert stacked[-1].winfo_class() == "TScrollbar"
+    window.tree.tk.call(window.tree.cget("yscrollcommand"), "0.0", "1.0")
+    assert not any(w.winfo_class() == "TScrollbar" for w in body.winfo_children() if w.winfo_manager())

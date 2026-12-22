@@ -72,10 +72,7 @@ class ExportDialog:
         self._pending: str | None = None
         self._focused_control: str | None = None
 
-        win = self.win = tk.Toplevel(root)
-        win.title(title)
-        win.transient(root)
-        win.geometry(theme.size(980, 700, fit=win))
+        win = self.win = theme.dialog(root, title, (980, 700))
         buttons = ttk.Frame(win, padding=px(20, 4, 20, 16))
         buttons.pack(fill="x", side="bottom")  # before the form: a short window keeps these
         ttk.Button(buttons, text="Cancel", command=win.destroy).pack(side="right", padx=px(8, 0))
@@ -117,15 +114,15 @@ class ExportDialog:
         self.place_caption = ttk.Label(right, text="Put it in", style="Form.TLabel")
         self.place_caption.grid(row=0, column=0, sticky="w", padx=px(0, 16), pady=px(4))
         self.target_box = ttk.Combobox(right, state="readonly", width=52)
-        self.target_box.grid(row=0, column=1, sticky="ew", padx=px(4))
+        self.target_box.grid(row=0, column=1, sticky="ew", padx=px(4), pady=px(3))
         self.target_box.bind("<<ComboboxSelected>>", lambda _e: self._place_changed())
         ttk.Label(right, text="New group label", style="Form.TLabel").grid(row=1, column=0, sticky="w", padx=px(0, 16), pady=px(4))
         self.group_var = tk.StringVar(master=win)
-        ttk.Entry(right, textvariable=self.group_var, width=30).grid(row=1, column=1, sticky="w", padx=px(4))
+        ttk.Entry(right, textvariable=self.group_var, width=30).grid(row=1, column=1, sticky="w", padx=px(4), pady=px(3))
         self.group_var.trace_add("write", lambda *_a: self._schedule())
         ttk.Label(right, text="Name suffix", style="Form.TLabel").grid(row=2, column=0, sticky="w", padx=px(0, 16), pady=px(4))
         self.suffix_var = tk.StringVar(master=win, value=suffix)
-        ttk.Entry(right, textvariable=self.suffix_var, width=24).grid(row=2, column=1, sticky="w", padx=px(4))
+        ttk.Entry(right, textvariable=self.suffix_var, width=24).grid(row=2, column=1, sticky="w", padx=px(4), pady=px(3))
         self.suffix_var.trace_add("write", lambda *_a: self._schedule())
         ttk.Label(
             right,
@@ -394,6 +391,6 @@ class ExportDialog:
         self.win.destroy()
 
     def wait(self) -> ps.PortPlan | None:
-        self.win.grab_set()
+        theme.present(self.win)
         self.root.wait_window(self.win)
         return self.result

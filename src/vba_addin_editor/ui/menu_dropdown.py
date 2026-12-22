@@ -24,6 +24,7 @@ from vba_addin_editor.services import ribbon_service as rs
 from vba_addin_editor.ui import theme
 from vba_addin_editor.ui.ribbon_preview import element_label
 from vba_addin_editor.ui.theme import px
+from vba_addin_editor.ui.widgets import pill
 
 # Sizes in pixels at 96 DPI; the panels use them through px().
 ROW_H = 26
@@ -205,7 +206,7 @@ class DropPanel(tk.Frame):
             if self.hover == ("row", i):
                 fill = colors.bg4
             if fill is not None:
-                canvas.create_rectangle(px(2), row.top, width - px(3), row.bottom - 1, fill=fill, outline="")
+                pill(canvas, px(4), row.top, width - px(5), row.bottom, fill, colors.bg3, radius=5)
             middle = (row.top + row.bottom) // 2
             self._icon(element, px(10), middle)
             canvas.create_text(px(34), middle, anchor="w", text=row.label, font="TkDefaultFont", fill=colors.text)
@@ -232,10 +233,10 @@ class DropPanel(tk.Frame):
         local = rs.local_name(element.name)
         if local in ("checkBox", "toggleButton"):
             half = px(6)
-            self.canvas.create_rectangle(x + 1, middle - half, x + 1 + 2 * half, middle + half, outline=colors.faint)
+            pill(self.canvas, x + 1, middle - half, x + 1 + 2 * half, middle + half, colors.bg3, colors.bg3, colors.faint, radius=3)
             return
         half = px(7)
-        self.canvas.create_rectangle(x, middle - half, x + 2 * half, middle + half, outline=colors.border_strong, fill=colors.bg4)
+        pill(self.canvas, x, middle - half, x + 2 * half, middle + half, colors.bg4, colors.bg3, colors.border_strong, radius=3)
 
     def slot_y(self, slot: int) -> int:
         items = self.items()
@@ -251,11 +252,11 @@ class DropPanel(tk.Frame):
         x2 = x1 + width
         y1, y2 = middle - px(9), middle + px(9)
         if solid:
-            self.canvas.create_rectangle(x1, y1, x2, y2, fill=colors.accent, outline=colors.accent)
+            pill(self.canvas, x1, y1, x2, y2, colors.accent, colors.bg3, radius=5)
             self.canvas.create_text((x1 + x2) // 2, middle, text=text, font=theme.SMALL_FONT, fill=colors.on_accent)
         else:
-            self.canvas.create_rectangle(x1, y1, x2, y2, fill=colors.bg3, outline=colors.border_strong)
-            self.canvas.create_text((x1 + x2) // 2, middle, text=text, font=theme.SMALL_FONT, fill=colors.accent)
+            pill(self.canvas, x1, y1, x2, y2, colors.bg3, colors.bg3, colors.border_strong, radius=5)
+            self.canvas.create_text((x1 + x2) // 2, middle, text=text, font=theme.SMALL_FONT, fill=colors.muted)
         self.chips.append((x1, y1, x2, y2, kind, slot))
         return x1 if right else x2
 
@@ -355,7 +356,7 @@ class DropPanel(tk.Frame):
         self.end_rename()
         row = self.rows[index]
         var = tk.StringVar(master=self, value=row.label)
-        entry = ttk.Entry(self.canvas, textvariable=var)
+        entry = ttk.Entry(self.canvas, textvariable=var, style="Raised.TEntry")
         self.canvas.create_window(
             px(30), row.top + px(2), anchor="nw", window=entry, width=self.width - px(60), height=px(ROW_H - 4)
         )
@@ -398,7 +399,7 @@ class MacroPicker(tk.Frame):
         self.title = tk.Label(self, anchor="w", font=theme.SMALL_BOLD_FONT)
         self.title.pack(fill="x", side="top")
         self.var = tk.StringVar(master=self)
-        self.entry = ttk.Entry(self, textvariable=self.var, width=36)
+        self.entry = ttk.Entry(self, textvariable=self.var, width=36, style="Raised.TEntry")
         self.entry.pack(fill="x", side="top", pady=px(6, 6))
         self.hint = tk.Label(self, anchor="w", font=theme.SMALL_FONT, text="Enter adds  ·  Esc cancels")
         self.hint.pack(fill="x", side="bottom", pady=px(6, 0))
@@ -428,8 +429,7 @@ class MacroPicker(tk.Frame):
         self.title.configure(background=colors.bg3, foreground=colors.muted)
         self.hint.configure(background=colors.bg3, foreground=colors.faint)
         self.list.configure(
-            background=colors.bg2, foreground=colors.text, selectbackground=colors.select,
-            selectforeground=colors.select_text,
+            background=colors.bg3, foreground=colors.text, selectbackground=colors.bg4, selectforeground=colors.text,
         )
 
     @property

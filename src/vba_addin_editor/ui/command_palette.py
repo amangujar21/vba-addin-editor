@@ -16,7 +16,7 @@ from vba_addin_editor.ui.theme import px
 from vba_addin_editor.ui.widgets import icon
 
 COMMAND, MODULE, PROCEDURE = "command", "module", "procedure"
-_SECTIONS = ((MODULE, "MODULES"), (PROCEDURE, "PROCEDURES"), (COMMAND, "COMMANDS"))
+_SECTIONS = ((MODULE, "Modules"), (PROCEDURE, "Procedures"), (COMMAND, "Commands"))
 _LIMITS = {MODULE: 6, PROCEDURE: 8, COMMAND: 200}
 WIDTH = 600
 MAX_ROWS = 12
@@ -59,9 +59,16 @@ def filter_items(items: list[PaletteItem], raw: str) -> list[tuple[str, list[Pal
 class CommandPalette:
     """A borderless box near the top of the window; built once, shown on demand."""
 
-    def __init__(self, root: tk.Tk, provider: Callable[[], list[PaletteItem]]) -> None:
+    def __init__(
+        self,
+        root: tk.Tk,
+        commands: Callable[[], list[PaletteItem]],
+        places: Callable[[], list[PaletteItem]],
+    ) -> None:
         self.root = root
-        self.provider = provider
+        self.commands = commands
+        self.places = places  # modules and procedures: read only once something is typed
+        self._places_read = False
         self._items: list[PaletteItem] = []
         self._rows: dict[str, PaletteItem] = {}
         self.window: tk.Toplevel | None = None
@@ -102,7 +109,7 @@ class CommandPalette:
         self.tree.column("#0", width=px(WIDTH - 260), stretch=True)
         self.tree.column("detail", width=px(120), stretch=False, anchor="w")
         self.tree.column("key", width=px(120), stretch=False, anchor="e")
-        self.tree.tag_configure("section", foreground=colors.faint, font=theme.CAPTION_FONT)
+        self.tree.tag_configure("section", foreground=colors.faint, font=theme.SMALL_FONT)
         self.tree.tag_configure("item", foreground=colors.text)
         self.tree.tag_configure("empty", foreground=colors.faint)
         self.tree.pack(fill="both", expand=True)
@@ -112,7 +119,7 @@ class CommandPalette:
         foot.pack(fill="x")
         ttk.Label(
             foot,
-            text="↑ ↓  move      Enter  run      >  commands only      @  procedures",
+            text="Type a name.   >  commands only   @  procedures only",
             style="Faint.TLabel",
             background=colors.bg3,
         ).pack(side="left")
@@ -134,14 +141,15 @@ class CommandPalette:
     def open(self, prefix: str = "") -> None:
         if self.window is None or not self.window.winfo_exists():
             self.window = self._build()
-        self._items = self.provider()
+        self._items = self.commands()
+        self._places_read = False
         self.query.set(prefix)
         self.refresh()
         root = self.root
         root.update_idletasks()
         width = min(px(WIDTH), max(root.winfo_width() - px(40), px(360)))
         x = root.winfo_rootx() + (root.winfo_width() - width) // 2
-        y = root.winfo_rooty() + px(56)
+        y = root.winfo_rooty() + px(52)
         self.window.geometry(f"{width}x{self.window.winfo_reqheight()}+{x}+{y}")
         self.window.deiconify()
         self.window.lift()
@@ -167,6 +175,9 @@ class CommandPalette:
     # -- results ------------------------------------------------------------
 
     def refresh(self) -> None:
+        if self.query.get() and not self._places_read:
+            self._places_read = True
+            self._items += self.places()
         tree = self.tree
         tree.delete(*tree.get_children())
         self._rows.clear()
@@ -175,15 +186,15 @@ class CommandPalette:
             tree.insert("", "end", text=title, tags=("section",))
             for item in items:
                 iid = tree.insert(
-                    "", "end", text="   " + item.label, values=(item.detail, item.shortcut), tags=("item",)
+                    "", "end", text=item.label, values=(item.detail, item.shortcut), tags=("item",)
                 )
                 self._rows[iid] = item
                 first = first or iid
         if first is None:
-            tree.insert("", "end", text="   No matches", tags=("empty",))
+            tree.insert("", "end", text="No matches", tags=("empty",))
         else:
             tree.selection_set(first)
-            tree.see(first)
+            tree.yview_moveto(0)
 
     def _move(self, step: int) -> str:
         rows = [iid for iid in self.tree.get_children() if iid in self._rows]

@@ -3,7 +3,9 @@
 Colouring a whole 10,000-line module takes a quarter of a second, too slow to
 redo on every keystroke; the visible lines plus a margin take a few
 milliseconds. Lines outside that window may keep stale colours, but they are
-recoloured before they can scroll into view.
+recoloured before they can scroll into view. Of the visible lines only those
+whose text or colours differ from last time are touched: Tk redraws every line
+whose tags change, which is most of the cost of a keystroke.
 """
 
 from __future__ import annotations
@@ -57,9 +59,22 @@ class Highlighter:
         self.text = text
         self.language = language
         self.pattern = LANGUAGES[language]
+        # Line number -> (text, colours) as last applied. Text put back by an
+        # undo or a paste can equal what is recorded and yet carry no tags, so
+        # those call forget(), and a changed number of lines does too.
+        self._applied: dict[int, tuple[str, tuple]] = {}
+        self._line_count = ""
+
+    def forget(self) -> None:
+        """Colour everything visible again next time (the text was replaced)."""
+        self._applied.clear()
 
     def refresh(self) -> None:
         text = self.text
+        line_count = text.index("end")
+        if line_count != self._line_count:
+            self._line_count = line_count
+            self.forget()
         first = int(text.index("@0,0").split(".")[0])
         last = int(text.index(f"@0,{max(text.winfo_height(), 1)}").split(".")[0])
         start = max(first - MARGIN_LINES, 1)
@@ -67,21 +82,38 @@ class Highlighter:
             start = self._comment_start(start)
         end = f"{last + MARGIN_LINES}.end"
         begin = f"{start}.0"
-        for tag in TAGS:
-            text.tag_remove(tag, begin, end)
         chunk = text.get(begin, end)
-        if not chunk:
-            return
-        line_starts = [0] + [m.end() for m in re.finditer("\n", chunk)]
-
-        def index(offset: int) -> str:
-            line = bisect.bisect_right(line_starts, offset) - 1
-            return f"{start + line}.{offset - line_starts[line]}"
-
+        lines = chunk.split("\n")
+        line_starts = [0]
+        for line in lines:
+            line_starts.append(line_starts[-1] + len(line) + 1)
+        colours: list[list[tuple[str, int, int]]] = [[] for _ in lines]
         for match in self.pattern.finditer(chunk):
             kind = match.lastgroup
-            if kind is not None and match.end() > match.start():
-                text.tag_add(kind, index(match.start()), index(match.end()))
+            begins, ends = match.span()
+            if kind is None or ends == begins:
+                continue
+            row = bisect.bisect_right(line_starts, begins) - 1
+            while begins < ends:  # an XML comment or string can cover several lines
+                stop = min(ends, line_starts[row + 1])
+                colours[row].append((kind, begins - line_starts[row], stop - line_starts[row]))
+                begins, row = stop, row + 1
+        applied = self._applied
+        fresh: dict[int, tuple[str, tuple]] = {}
+        changed: dict[str, list[str]] = {}
+        for row, line in enumerate(lines):
+            number = start + row
+            state = fresh[number] = (line, tuple(colours[row]))
+            if applied.get(number) == state:
+                continue
+            row_begin, row_end = f"{number}.0", f"{number + 1}.0"
+            for tag in TAGS:
+                text.tag_remove(tag, row_begin, row_end)
+            for kind, x0, x1 in state[1]:
+                changed.setdefault(kind, []).extend((f"{number}.{x0}", f"{number}.{x1}"))
+        for kind, ranges in changed.items():
+            text.tag_add(kind, *ranges)  # one call takes all ranges of a colour
+        self._applied = fresh
 
     def _comment_start(self, line: int) -> int:
         """Back up to the line of an XML comment still open at ``line``."""

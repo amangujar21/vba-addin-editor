@@ -51,7 +51,7 @@ def test_ctrl_f_shows_one_bar_and_no_window(window):
     window.find_in_editor()
     window.find_in_editor()
     window.root.update()
-    assert editor.find_bar.winfo_manager() == "grid"
+    assert editor.find_bar.winfo_manager() == "place"  # floats: the code does not move
     assert _toplevels(window) == []
     assert not editor.replace_entry.winfo_manager()
     window.find_in_editor(replace=True)
@@ -131,5 +131,5 @@ def test_xml_editor_has_its_own_bar(window):
     window.editor_notebook.select(window.xml_tab)
     window.root.update()
     window.find_in_editor()
-    assert window.xml_editor.find_bar.winfo_manager() == "grid"
+    assert window.xml_editor.find_bar.winfo_manager() == "place"
     assert not window.editor.find_bar.winfo_manager()

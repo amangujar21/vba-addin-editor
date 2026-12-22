@@ -22,7 +22,7 @@ from vba_addin_editor.domain.document import FormControlSnapshot, FormDesignSnap
 from vba_addin_editor.services import form_service as fs
 from vba_addin_editor.ui import theme
 from vba_addin_editor.ui.theme import px
-from vba_addin_editor.ui.widgets import EmptyState, Tooltip, icon
+from vba_addin_editor.ui.widgets import EmptyState, Ground, Tooltip
 
 if TYPE_CHECKING:
     from vba_addin_editor.ui.main_window import MainWindow
@@ -63,7 +63,7 @@ class _Row:
         self.loaded = ""
         self.var = tk.StringVar(master=parent)
         self.label = ttk.Label(parent, text=caption, style="Field.TLabel")
-        self.entry = ttk.Entry(parent, textvariable=self.var, width=24)
+        self.entry = ttk.Entry(parent, textvariable=self.var, width=24, style="Editor.TEntry")
         self.label.grid(row=row, column=0, sticky="w", padx=px(0, 10), pady=px(2))
         self.entry.grid(row=row, column=1, sticky="we", pady=px(2))
         self.entry.bind("<Return>", lambda _e: self.commit())
@@ -94,9 +94,9 @@ class _Row:
             self.var.set(self.loaded)
 
 
-class FormDesigner(ttk.Frame):
+class FormDesigner(Ground):
     def __init__(self, parent, window: MainWindow) -> None:
-        super().__init__(parent, style="Editor.TFrame")
+        super().__init__(parent)
         self.window = window
         self.module_id: str | None = None
         self.control_name: str | None = None  # None: the form itself
@@ -110,14 +110,13 @@ class FormDesigner(ttk.Frame):
         panes = ttk.Panedwindow(self, orient="horizontal")
         panes.pack(fill="both", expand=True)
         side, self.tree = window._build_sidebar(
-            panes, "USERFORMS", add=window.new_userform, add_tip="New UserForm"
+            panes, "UserForms", view=2, add=window.new_userform, add_tip="New UserForm"
         )
         self.tree.bind("<<TreeviewSelect>>", self._on_tree_select)
         panes.add(side, weight=0)
 
-        main = ttk.Frame(panes, style="Editor.TFrame")
+        main = Ground(panes)
         bar = window._crumb_bar(main)
-        ttk.Label(bar, text=icon("form"), style="CrumbSep.TLabel").pack(side="left", padx=px(0, 6))
         self.heading = ttk.Label(bar, text="", style="CrumbStrong.TLabel", anchor="w")
         self.heading.pack(side="left", fill="x", expand=True)
         self.code_btn = ttk.Button(
@@ -145,20 +144,19 @@ class FormDesigner(ttk.Frame):
         self.hint = ttk.Label(
             main,
             text=(
-                "Click to select  ·  drag to move  ·  drag the corner square to resize  ·  "
-                "double-click for the event code  ·  nothing is written until you save"
+                "Drag a control to move it, or its corner to resize it. Double-click for its event code."
             ),
             style="EditorInfo.TLabel",
             padding=px(14, 6),
         )
         self.hint.pack(fill="x", side="bottom")
 
-        body = ttk.Panedwindow(main, orient="horizontal")
+        body = ttk.Panedwindow(main, orient="horizontal", style="Editor.TPanedwindow")
         body.pack(fill="both", expand=True)
-        holder = ttk.Frame(body, style="Editor.TFrame")
+        holder = Ground(body)
         self.canvas = tk.Canvas(holder, highlightthickness=0, borderwidth=0)
-        xs = ttk.Scrollbar(holder, orient="horizontal", command=self.canvas.xview)
-        ys = ttk.Scrollbar(holder, orient="vertical", command=self.canvas.yview)
+        xs = ttk.Scrollbar(holder, orient="horizontal", command=self.canvas.xview, style="Editor.Horizontal.TScrollbar")
+        ys = ttk.Scrollbar(holder, orient="vertical", command=self.canvas.yview, style="Editor.Vertical.TScrollbar")
         self.canvas.configure(
             xscrollcommand=theme.autohide(xs, side="bottom", fill="x"),
             yscrollcommand=theme.autohide(ys, side="right", fill="y"),
@@ -193,9 +191,11 @@ class FormDesigner(ttk.Frame):
         )
         self.rows = {key: _Row(self, grid, i, caption, key) for i, (caption, key) in enumerate(rows)}
         self.bold_var = tk.BooleanVar(master=grid, value=False)
-        self.bold = ttk.Checkbutton(grid, text="Bold", variable=self.bold_var, command=self._bold_toggled)
+        self.bold = ttk.Checkbutton(
+            grid, text="Bold", variable=self.bold_var, command=self._bold_toggled, style="Editor.TCheckbutton"
+        )
         self.bold.grid(row=len(rows), column=1, sticky="w", pady=px(2))
-        ttk.Label(inspector, text="STORED PROPERTIES", style="EditorCaption.TLabel").pack(anchor="w", pady=px(14, 4))
+        ttk.Label(inspector, text="Stored properties", style="EditorCaption.TLabel").pack(anchor="w", pady=px(14, 4))
         props = ttk.Frame(inspector, style="Editor.TFrame")
         props.pack(fill="both", expand=True)
         self.props = ttk.Treeview(
@@ -205,7 +205,7 @@ class FormDesigner(ttk.Frame):
         self.props.heading("value", text="Value", anchor="w")
         self.props.column("#0", width=px(150), stretch=False)
         self.props.column("value", width=px(140))
-        sb = ttk.Scrollbar(props, orient="vertical", command=self.props.yview)
+        sb = ttk.Scrollbar(props, orient="vertical", command=self.props.yview, style="Editor.Vertical.TScrollbar")
         self.props.configure(yscrollcommand=theme.autohide(sb, side="right", fill="y"))
         self.props.pack(side="left", fill="both", expand=True)
         panes.add(main, weight=1)
@@ -223,7 +223,7 @@ class FormDesigner(ttk.Frame):
     # -- state ------------------------------------------------------------------------
 
     def apply_palette(self) -> None:
-        self.canvas.configure(background=theme.palette().bg1)
+        self.canvas.configure(background=theme.palette().bg2)
         self._fonts.clear()
         self.redraw()
 
@@ -352,7 +352,8 @@ class FormDesigner(ttk.Frame):
         design_text = ""
         if design is not None:
             if control is None:
-                design_text = f"{form_name}  ·  {design.control_count()} control(s)"
+                count = design.control_count()
+                design_text = f"{form_name}  ·  {count} control{'' if count == 1 else 's'}"
                 if design.problem:
                     design_text += f"  ·  the layout could not be read: {design.problem}"
             else:
@@ -608,7 +609,7 @@ class FormDesigner(ttk.Frame):
         title, handle = px(TITLE), px(HANDLE)
         canvas.create_rectangle(x0, y0, x0 + w + 2, y0 + title + h + 2, outline=colors.border_strong, fill=colors.bg3)
         canvas.create_text(x0 + px(8), y0 + title / 2, anchor="w", text=design.caption, fill=colors.text, font=theme.SMALL_FONT)
-        canvas.create_text(x0 + w - px(8), y0 + title / 2, anchor="e", text="✕", fill=colors.faint, font=theme.SMALL_FONT)
+        canvas.create_text(x0 + w - px(8), y0 + title / 2, anchor="e", text="×", fill=colors.faint, font=theme.SMALL_FONT)
         cx, cy = x0 + 1, y0 + title + 1
         self.form_box = (cx, cy, cx + w, cy + h)
         canvas.create_rectangle(cx, cy, cx + w, cy + h, outline="", fill=colors.bg2, tags=("form",))
@@ -716,7 +717,7 @@ class FormDesigner(ttk.Frame):
         elif kind == "Image":
             canvas.create_rectangle(x0, y0, x1, y1, outline=colors.border_strong, fill=colors.bg3, tags=tag)
             has_picture = any(name == "Picture" for name, _v in item.properties)
-            canvas.create_text((x0 + x1) / 2, (y0 + y1) / 2, text="🖼" if has_picture else "Image",
+            canvas.create_text((x0 + x1) / 2, (y0 + y1) / 2, text="Picture" if has_picture else "Image",
                                fill=colors.faint, font=theme.SMALL_FONT, tags=tag)
         elif kind in ("ScrollBar", "SpinButton"):
             canvas.create_rectangle(x0, y0, x1, y1, outline=colors.border_strong, fill=colors.bg3, tags=tag)

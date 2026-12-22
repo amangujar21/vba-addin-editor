@@ -33,7 +33,9 @@ def _settings(win):
 def test_window_is_dark_without_a_native_menu_bar(window):
     assert theme.palette() is theme.DARK
     assert str(window.root.cget("menu")) == ""
-    assert [b.cget("text") for b in window._header_buttons] == ["File", "Edit", "Module", "Ribbon", "View", "Help"]
+    assert [name for name, _menu in window._menu_groups] == [
+        "File", "Edit", "Module", "Ribbon", "View", "Settings", "Help"
+    ]
     assert window.editor.text.cget("background") == theme.DARK.bg2
     assert ttk_style_lookup(window.root, "TButton", "background") == theme.DARK.bg3
 
@@ -52,9 +54,9 @@ def test_status_bar_and_banner_are_packed_ahead_of_the_tabs(window):
 
 def test_header_menus_follow_the_busy_state(window):
     window._set_menubar_state("disabled")
-    assert all(str(b.cget("state")) == "disabled" for b in window._header_buttons)
+    assert str(window.app_btn.cget("state")) == "disabled"
     window._set_menubar_state("normal")
-    assert all(str(b.cget("state")) == "normal" for b in window._header_buttons)
+    assert str(window.app_btn.cget("state")) == "normal"
 
 
 def test_start_screen_until_a_file_is_open(window, work_xlam: Path):
@@ -63,11 +65,11 @@ def test_start_screen_until_a_file_is_open(window, work_xlam: Path):
     window.load_path(work_xlam)
     assert window.welcome.winfo_manager() == ""
     assert window.save_btn.winfo_manager() == "pack"
-    # The file's name is its tab; its folder is at the tab strip's right end.
+    # The file's name is its tab; pointing at the tab shows where it is.
     (chip,) = window.tab_strip.chips.values()
     assert chip.info.title == work_xlam.name
-    assert window.tab_strip.trail.cget("text").endswith(work_xlam.parent.name)
-    assert window.tab_strip.trail_tip.text.startswith(str(work_xlam.parent))
+    assert str(work_xlam) in chip.tooltip.text
+    assert str(window.tab_strip.master) == str(window.header)  # one row for menu, files and Save
     assert _settings(window).recent_files == [str(work_xlam)]
 
 
@@ -118,6 +120,6 @@ def test_tree_marks_edited_and_locked_modules(window, work_xlam: Path):
     assert window.tree.item(module.id, "values") == ("M",)
     assert window.tree.item(module.id, "tags") == ("dirty",)
     locked = next(m for m in window.draft.modules if not (m.can_delete or m.can_rename))
-    assert window.tree.item(locked.id, "values") == ("🔒",)
+    assert window.tree.item(locked.id, "values") == ("",)
     assert window.tree.item(locked.id, "tags") == ("locked",)
-    assert window.review_btn.cget("text") == "●  1 change"
+    assert window.save_btn.cget("text") == "Save 1 change"

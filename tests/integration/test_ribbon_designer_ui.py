@@ -87,7 +87,7 @@ def test_selection_fills_the_inspector(designer):
     d = designer
     _select(d, "btnHello")
     form = d.inspector
-    assert form.heading.cget("text") == "BUTTON"
+    assert form.heading.cget("text") == "Button"
     assert form.label.var.get() == "Say Hello"
     assert form.macro.var.get() == "Hello"
     assert form.macro.link.cget("text") == "Open"
@@ -104,7 +104,7 @@ def test_selection_fills_the_inspector(designer):
 
     # Containers have no macro.
     _select(d, "grpMain")
-    assert form.heading.cget("text") == "GROUP" and not form.macro.shown
+    assert form.heading.cget("text") == "Group" and not form.macro.shown
 
 
 def test_label_commit_is_one_undo_step(window, designer):
@@ -248,7 +248,7 @@ def test_multi_select_delete(window, designer):
     d = designer
     d._select_iids([f"e{_el(d, 'btnHello').index}", f"e{_el(d, 'btnMissing').index}"])
     d._show_selection()
-    assert d.inspector.heading.cget("text") == "2 CONTROLS SELECTED"
+    assert d.inspector.heading.cget("text") == "2 controls selected"
     assert d.delete_selected()
     assert _children(d, "grpMain") == []
 
@@ -451,9 +451,10 @@ def test_outline_rows_and_marks(window):
         "Public Sub Plain()\nEnd Sub\n",
     )
     assert [name for name, _mark in _outline(window)] == ["Hello", "Total", "Count", "Count", "Plain"]
-    marks = [mark for _name, mark in _outline(window)]
-    assert marks[0] == mw.icon("ribbon")  # btnHello runs it
-    assert marks[1:] == ["fn", "get", "let", ""]
+    assert [mark for _name, mark in _outline(window)] == ["", "fn", "get", "let", ""]
+    images = [str(window.outline.item(i, "image")[0]) for i in window.outline.get_children()]
+    assert ".button." in images[0]  # btnHello runs it
+    assert all(".dot." in image for image in images[1:])
     private = [i for i in window.outline.get_children() if "locked" in window.outline.item(i, "tags")]
     assert [window.outline.item(i, "text") for i in private] == ["Count"]
 

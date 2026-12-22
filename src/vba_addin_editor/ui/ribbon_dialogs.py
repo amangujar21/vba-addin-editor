@@ -21,10 +21,7 @@ _ID_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*$")
 
 def choose(root, title: str, prompt: str, options: list[str], initial: int = 0) -> int | None:
     """Modal single-choice list. Returns the chosen index or None."""
-    win = tk.Toplevel(root)
-    win.title(title)
-    win.transient(root)
-    win.grab_set()
+    win = theme.dialog(root, title)
     ttk.Label(win, text=prompt, padding=px(20, 16, 20, 8), wraplength=px(460)).pack(anchor="w")
     listbox = tk.Listbox(win, height=min(max(len(options), 3), 14), width=60, exportselection=False)
     listbox.pack(fill="both", expand=True, padx=px(20))
@@ -49,6 +46,7 @@ def choose(root, title: str, prompt: str, options: list[str], initial: int = 0) 
     win.bind("<Return>", confirm)
     win.bind("<Escape>", lambda _e: win.destroy())
     listbox.focus_set()
+    theme.present(win)
     root.wait_window(win)
     return result[0]
 
@@ -152,9 +150,7 @@ class AddButtonDialog:
         self.containers = containers
         self.existing_ids = {item.casefold() for item in existing_ids}
         self.result: ButtonSpec | None = None
-        win = self.win = tk.Toplevel(root)
-        win.title("Add Ribbon Button")
-        win.transient(root)
+        win = self.win = theme.dialog(root, "Add Ribbon Button")
         win.resizable(True, False)
         frame = ttk.Frame(win, padding=px(20, 16, 20, 16))
         frame.pack(fill="both", expand=True)
@@ -175,7 +171,7 @@ class AddButtonDialog:
         ttk.Label(frame, text="Label", style="Form.TLabel").grid(row=row, column=0, sticky="w", padx=px(0, 16), pady=px(4))
         self.label_var = tk.StringVar(value=default_label)
         self.label_entry = ttk.Entry(frame, textvariable=self.label_var, width=50)
-        self.label_entry.grid(row=row, column=1, sticky="ew", padx=px(4))
+        self.label_entry.grid(row=row, column=1, sticky="ew", padx=px(4), pady=px(3))
 
         row += 1
         ttk.Label(frame, text="Put it in", style="Form.TLabel").grid(row=row, column=0, sticky="w", padx=px(0, 16), pady=px(4))
@@ -185,7 +181,7 @@ class AddButtonDialog:
             for c in containers
         ]
         self.container_box = ttk.Combobox(frame, values=names, state="readonly", width=60)
-        self.container_box.grid(row=row, column=1, sticky="ew", padx=px(4))
+        self.container_box.grid(row=row, column=1, sticky="ew", padx=px(4), pady=px(3))
         if names:
             self.container_box.current(0)
         self.container_box.bind("<<ComboboxSelected>>", lambda _e: self._sync_size())
@@ -193,7 +189,7 @@ class AddButtonDialog:
         row += 1
         ttk.Label(frame, text="Icon", style="Form.TLabel").grid(row=row, column=0, sticky="w", padx=px(0, 16), pady=px(4))
         self.icon_picker = IconPicker(frame, image_suggestions)
-        self.icon_picker.frame.grid(row=row, column=1, sticky="w", padx=px(4))
+        self.icon_picker.frame.grid(row=row, column=1, sticky="w", padx=px(4), pady=px(3))
         self.image_var = self.icon_picker.image_var
 
         row += 1
@@ -202,22 +198,22 @@ class AddButtonDialog:
         self.size_box = ttk.Combobox(
             frame, textvariable=self.size_var, values=["large", "normal"], state="readonly", width=10
         )
-        self.size_box.grid(row=row, column=1, sticky="w", padx=px(4))
+        self.size_box.grid(row=row, column=1, sticky="w", padx=px(4), pady=px(3))
 
         row += 1
         ttk.Label(frame, text="Screentip", style="Form.TLabel").grid(row=row, column=0, sticky="w", padx=px(0, 16), pady=px(4))
         self.screentip_var = tk.StringVar()
-        ttk.Entry(frame, textvariable=self.screentip_var).grid(row=row, column=1, sticky="ew", padx=px(4))
+        ttk.Entry(frame, textvariable=self.screentip_var).grid(row=row, column=1, sticky="ew", padx=px(4), pady=px(3))
 
         row += 1
         ttk.Label(frame, text="Supertip", style="Form.TLabel").grid(row=row, column=0, sticky="w", padx=px(0, 16), pady=px(4))
         self.supertip_var = tk.StringVar()
-        ttk.Entry(frame, textvariable=self.supertip_var).grid(row=row, column=1, sticky="ew", padx=px(4))
+        ttk.Entry(frame, textvariable=self.supertip_var).grid(row=row, column=1, sticky="ew", padx=px(4), pady=px(3))
 
         row += 1
         ttk.Label(frame, text="Control id", style="Form.TLabel").grid(row=row, column=0, sticky="w", padx=px(0, 16), pady=px(4))
         self.id_var = tk.StringVar(value=default_id)
-        ttk.Entry(frame, textvariable=self.id_var, width=40).grid(row=row, column=1, sticky="w", padx=px(4))
+        ttk.Entry(frame, textvariable=self.id_var, width=40).grid(row=row, column=1, sticky="w", padx=px(4), pady=px(3))
 
         row += 1
         buttons = ttk.Frame(frame)
@@ -272,7 +268,7 @@ class AddButtonDialog:
         self.win.destroy()
 
     def wait(self) -> ButtonSpec | None:
-        self.win.grab_set()
+        theme.present(self.win)
         self.root.wait_window(self.win)
         return self.result
 
@@ -309,9 +305,7 @@ class AddMenuDialog:
         self._taken = set(existing_ids)
         self.existing_ids = {item.casefold() for item in existing_ids}
         self.result: MenuSpec | None = None
-        win = self.win = tk.Toplevel(root)
-        win.title("Add Ribbon Menu")
-        win.transient(root)
+        win = self.win = theme.dialog(root, "Add Ribbon Menu")
         frame = ttk.Frame(win, padding=px(20, 16, 20, 16))
         frame.pack(fill="both", expand=True)
         frame.columnconfigure(1, weight=1)
@@ -320,7 +314,7 @@ class AddMenuDialog:
         ttk.Label(frame, text="Label", style="Form.TLabel").grid(row=row, column=0, sticky="w", padx=px(0, 16), pady=px(4))
         self.label_var = tk.StringVar(value="Menu")
         self.label_entry = ttk.Entry(frame, textvariable=self.label_var, width=50)
-        self.label_entry.grid(row=row, column=1, sticky="ew", padx=px(4))
+        self.label_entry.grid(row=row, column=1, sticky="ew", padx=px(4), pady=px(3))
 
         row += 1
         ttk.Label(frame, text="Put it in", style="Form.TLabel").grid(row=row, column=0, sticky="w", padx=px(0, 16), pady=px(4))
@@ -330,7 +324,7 @@ class AddMenuDialog:
             for c in containers
         ]
         self.container_box = ttk.Combobox(frame, values=names, state="readonly", width=60)
-        self.container_box.grid(row=row, column=1, sticky="ew", padx=px(4))
+        self.container_box.grid(row=row, column=1, sticky="ew", padx=px(4), pady=px(3))
         if names:
             self.container_box.current(min(max(initial_container, 0), len(names) - 1))
         self.container_box.bind("<<ComboboxSelected>>", lambda _e: self._sync_size())
@@ -345,7 +339,7 @@ class AddMenuDialog:
         row += 1
         ttk.Label(frame, text="Size", style="Form.TLabel").grid(row=row, column=0, sticky="w", padx=px(0, 16), pady=px(4))
         sizes = ttk.Frame(frame)
-        sizes.grid(row=row, column=1, sticky="w", padx=px(4))
+        sizes.grid(row=row, column=1, sticky="w", padx=px(4), pady=px(3))
         self.size_var = tk.StringVar(value="large")
         self.size_box = ttk.Combobox(
             sizes, textvariable=self.size_var, values=["large", "normal"], state="readonly", width=10
@@ -364,13 +358,13 @@ class AddMenuDialog:
         row += 1
         ttk.Label(frame, text="Screentip", style="Form.TLabel").grid(row=row, column=0, sticky="w", padx=px(0, 16), pady=px(4))
         self.screentip_var = tk.StringVar()
-        ttk.Entry(frame, textvariable=self.screentip_var).grid(row=row, column=1, sticky="ew", padx=px(4))
+        ttk.Entry(frame, textvariable=self.screentip_var).grid(row=row, column=1, sticky="ew", padx=px(4), pady=px(3))
 
         row += 1
         ttk.Label(frame, text="Control id", style="Form.TLabel").grid(row=row, column=0, sticky="w", padx=px(0, 16), pady=px(4))
         self.id_var = tk.StringVar(value=rs.unique_control_id(self._taken, "Menu", "mnu"))
         self._auto_id = self.id_var.get()
-        ttk.Entry(frame, textvariable=self.id_var, width=40).grid(row=row, column=1, sticky="w", padx=px(4))
+        ttk.Entry(frame, textvariable=self.id_var, width=40).grid(row=row, column=1, sticky="w", padx=px(4), pady=px(3))
         self.label_var.trace_add("write", lambda *_a: self._sync_id())
 
         row += 1
@@ -401,7 +395,7 @@ class AddMenuDialog:
             style="Faint.TLabel",
             wraplength=px(460),
             justify="left",
-        ).grid(row=row, column=1, sticky="w", padx=px(4))
+        ).grid(row=row, column=1, sticky="w", padx=px(4), pady=px(3))
 
         row += 1
         buttons = ttk.Frame(frame)
@@ -463,7 +457,7 @@ class AddMenuDialog:
         self.win.destroy()
 
     def wait(self) -> MenuSpec | None:
-        self.win.grab_set()
+        theme.present(self.win)
         self.root.wait_window(self.win)
         return self.result
 
@@ -495,9 +489,7 @@ class GroupMenuDialog:
         self.existing_ids = {item.casefold() for item in existing_ids}
         self.in_group = in_group
         self.result: GroupMenuSpec | None = None
-        win = self.win = tk.Toplevel(root)
-        win.title("Group into Menu")
-        win.transient(root)
+        win = self.win = theme.dialog(root, "Group into Menu")
         frame = ttk.Frame(win, padding=px(20, 16, 20, 16))
         frame.pack(fill="both", expand=True)
         frame.columnconfigure(1, weight=1)
@@ -511,17 +503,17 @@ class GroupMenuDialog:
         ttk.Label(frame, text="Menu label", style="Form.TLabel").grid(row=row, column=0, sticky="w", padx=px(0, 16), pady=px(4))
         self.label_var = tk.StringVar(value="Menu")
         self.label_entry = ttk.Entry(frame, textvariable=self.label_var, width=50)
-        self.label_entry.grid(row=row, column=1, sticky="ew", padx=px(4))
+        self.label_entry.grid(row=row, column=1, sticky="ew", padx=px(4), pady=px(3))
 
         row += 1
         ttk.Label(frame, text="Icon", style="Form.TLabel").grid(row=row, column=0, sticky="w", padx=px(0, 16), pady=px(4))
         self.icon_picker = IconPicker(frame, image_suggestions)
-        self.icon_picker.frame.grid(row=row, column=1, sticky="w", padx=px(4))
+        self.icon_picker.frame.grid(row=row, column=1, sticky="w", padx=px(4), pady=px(3))
 
         row += 1
         ttk.Label(frame, text="Size", style="Form.TLabel").grid(row=row, column=0, sticky="w", padx=px(0, 16), pady=px(4))
         sizes = ttk.Frame(frame)
-        sizes.grid(row=row, column=1, sticky="w", padx=px(4))
+        sizes.grid(row=row, column=1, sticky="w", padx=px(4), pady=px(3))
         self.size_var = tk.StringVar(value="large")
         ttk.Combobox(
             sizes,
@@ -544,7 +536,7 @@ class GroupMenuDialog:
         ttk.Label(frame, text="Control id", style="Form.TLabel").grid(row=row, column=0, sticky="w", padx=px(0, 16), pady=px(4))
         self.id_var = tk.StringVar(value=rs.unique_control_id(self._taken, "Menu", "mnu"))
         self._auto_id = self.id_var.get()
-        ttk.Entry(frame, textvariable=self.id_var, width=40).grid(row=row, column=1, sticky="w", padx=px(4))
+        ttk.Entry(frame, textvariable=self.id_var, width=40).grid(row=row, column=1, sticky="w", padx=px(4), pady=px(3))
         self.label_var.trace_add("write", lambda *_a: self._sync_id())
 
         row += 1
@@ -597,7 +589,7 @@ class GroupMenuDialog:
         self.win.destroy()
 
     def wait(self) -> GroupMenuSpec | None:
-        self.win.grab_set()
+        theme.present(self.win)
         self.root.wait_window(self.win)
         return self.result
 
@@ -613,9 +605,7 @@ class StarterRibbonDialog:
         self.root = root
         self.result: ss.StarterRibbonSpec | None = None
         self.skipped = False
-        win = self.win = tk.Toplevel(root)
-        win.title(title)
-        win.transient(root)
+        win = self.win = theme.dialog(root, title)
         frame = ttk.Frame(win, padding=px(20, 16, 20, 16))
         frame.pack(fill="both", expand=True)
         frame.columnconfigure(1, weight=1)
@@ -626,7 +616,7 @@ class StarterRibbonDialog:
         ttk.Label(frame, text="Tab label", style="Form.TLabel").grid(row=1, column=0, sticky="w", padx=px(0, 16), pady=px(4))
         self.tab_var = tk.StringVar(master=win, value=ss.DEFAULT_TAB_LABEL)
         self.tab_entry = ttk.Entry(frame, textvariable=self.tab_var, width=40)
-        self.tab_entry.grid(row=1, column=1, sticky="ew", padx=px(4))
+        self.tab_entry.grid(row=1, column=1, sticky="ew", padx=px(4), pady=px(3))
         ttk.Label(frame, text="Group label", style="Form.TLabel").grid(row=2, column=0, sticky="w", padx=px(0, 16), pady=px(4))
         self.group_var = tk.StringVar(master=win, value=ss.DEFAULT_GROUP_LABEL)
         ttk.Entry(frame, textvariable=self.group_var, width=40).grid(
@@ -670,7 +660,7 @@ class StarterRibbonDialog:
         self.win.destroy()
 
     def wait(self) -> ss.StarterRibbonSpec | None:
-        self.win.grab_set()
+        theme.present(self.win)
         self.root.wait_window(self.win)
         return self.result
 
@@ -682,9 +672,7 @@ class RibbonButtonsDialog:
         self.window = window
         self.entries: list[rs.RibbonEntry] = []
         self.visible: list[rs.RibbonEntry] = []
-        win = self.win = tk.Toplevel(root)
-        win.title("Ribbon Buttons")
-        win.geometry(theme.size(900, 440, fit=win))
+        win = self.win = theme.dialog(root, "Ribbon Buttons", (900, 440))
         top = ttk.Frame(win, padding=px(20, 16, 20, 10))
         top.pack(fill="x")
         ttk.Label(top, text="Filter", style="Form.TLabel").pack(side="left", padx=px(0, 10))
@@ -733,6 +721,7 @@ class RibbonButtonsDialog:
         win.bind("<Escape>", lambda _e: win.destroy())
         self.refresh()
         entry.focus_set()
+        theme.present(win, modal=False)
 
     def refresh(self) -> None:
         self.window.flush_editors()
@@ -828,10 +817,7 @@ class ImportControlDialog:
         self.plan: port_service.PortPlan | None = None
         self.result: port_service.PortPlan | None = None
         self._pending: str | None = None
-        win = self.win = tk.Toplevel(root)
-        win.title("Import Button from Another Add-in")
-        win.transient(root)
-        win.geometry(theme.size(860, 640, fit=win))
+        win = self.win = theme.dialog(root, "Import Button from Another Add-in", (860, 640))
         frame = ttk.Frame(win, padding=px(20, 16, 20, 16))
         frame.columnconfigure(1, weight=1)
 
@@ -844,7 +830,7 @@ class ImportControlDialog:
         self.import_btn.pack(side="right")
 
         ttk.Label(frame, text="From", style="Form.TLabel").grid(row=0, column=0, sticky="nw", padx=px(0, 16), pady=px(4))
-        ttk.Label(frame, text=source_name, font=theme.BOLD_FONT).grid(row=0, column=1, sticky="w", padx=px(4))
+        ttk.Label(frame, text=source_name, font=theme.BOLD_FONT).grid(row=0, column=1, sticky="w", padx=px(4), pady=px(3))
 
         ttk.Label(frame, text="Control", style="Form.TLabel").grid(row=1, column=0, sticky="nw", padx=px(0, 16), pady=px(4))
         lists = ttk.Frame(frame)
@@ -860,18 +846,18 @@ class ImportControlDialog:
 
         ttk.Label(frame, text="Put it in", style="Form.TLabel").grid(row=2, column=0, sticky="w", padx=px(0, 16), pady=px(4))
         self.target_box = ttk.Combobox(frame, state="readonly", width=70)
-        self.target_box.grid(row=2, column=1, sticky="ew", padx=px(4))
+        self.target_box.grid(row=2, column=1, sticky="ew", padx=px(4), pady=px(3))
         self.target_box.bind("<<ComboboxSelected>>", lambda _e: self._sync())
 
         ttk.Label(frame, text="New group label", style="Form.TLabel").grid(row=3, column=0, sticky="w", padx=px(0, 16), pady=px(4))
         self.group_var = tk.StringVar()
         self.group_entry = ttk.Entry(frame, textvariable=self.group_var, width=40)
-        self.group_entry.grid(row=3, column=1, sticky="w", padx=px(4))
+        self.group_entry.grid(row=3, column=1, sticky="w", padx=px(4), pady=px(3))
         self.group_var.trace_add("write", lambda *_a: self._schedule())
 
         ttk.Label(frame, text="Name suffix", style="Form.TLabel").grid(row=4, column=0, sticky="w", padx=px(0, 16), pady=px(4))
         suffix_row = ttk.Frame(frame)
-        suffix_row.grid(row=4, column=1, sticky="ew", padx=px(4))
+        suffix_row.grid(row=4, column=1, sticky="ew", padx=px(4), pady=px(3))
         self.suffix_var = tk.StringVar(value=suffix)
         ttk.Entry(suffix_row, textvariable=self.suffix_var, width=24).pack(side="left")
         ttk.Label(
@@ -959,6 +945,6 @@ class ImportControlDialog:
         self.win.destroy()
 
     def wait(self) -> port_service.PortPlan | None:
-        self.win.grab_set()
+        theme.present(self.win)
         self.root.wait_window(self.win)
         return self.result

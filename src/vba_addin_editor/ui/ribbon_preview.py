@@ -16,6 +16,7 @@ from tkinter import ttk
 
 from vba_addin_editor.services import ribbon_service as rs
 from vba_addin_editor.ui import theme
+from vba_addin_editor.ui.widgets import pill
 
 # Sizes in 96-DPI pixels: show() scales the finished drawing to the screen.
 TAB_ROW = 28  # the strip of tab names
@@ -70,7 +71,7 @@ class RibbonPreview(ttk.Frame):
         on_context: Callable[[int, int, int], None] | None = None,
         on_scroll: Callable[[], None] | None = None,
     ) -> None:
-        super().__init__(master, style="Panel.TFrame")
+        super().__init__(master, style="Editor.TFrame")
         self.on_pick = on_pick
         self.on_open = on_open
         self.on_add = on_add  # (group index, x_root, y_root)
@@ -79,7 +80,9 @@ class RibbonPreview(ttk.Frame):
         # Laid out in 96-DPI pixels (the constants above, _measure), then
         # scaled to the screen in one step at the end of show().
         self.canvas = tk.Canvas(self, height=theme.px(HEIGHT), highlightthickness=0, cursor="hand2")
-        self.hsb = ttk.Scrollbar(self, orient="horizontal", command=self.canvas.xview)
+        self.hsb = ttk.Scrollbar(
+            self, orient="horizontal", command=self.canvas.xview, style="Editor.Horizontal.TScrollbar"
+        )
         self.canvas.configure(xscrollcommand=theme.autohide(self.hsb, side="bottom", fill="x"))
         self.canvas.pack(side="top", fill="x")
         self.canvas.bind("<Button-1>", self._on_click)
@@ -96,7 +99,7 @@ class RibbonPreview(ttk.Frame):
         self.apply_palette()
 
     def apply_palette(self) -> None:
-        self.canvas.configure(background=theme.palette().bg1)
+        self.canvas.configure(background=theme.palette().bg2)
         if self._state is not None:
             self.show(*self._state)
 
@@ -173,10 +176,7 @@ class RibbonPreview(ttk.Frame):
         for group in groups:
             left = x
             if group.element.index in selected:
-                canvas.create_rectangle(
-                    left - 5, top - 4, left + group.width + 5, bottom + GROUP_LABEL,
-                    outline=colors.accent, fill=colors.accent_bg,
-                )
+                self._box(left - 5, top - 4, left + group.width + 5, bottom + GROUP_LABEL, colors.accent_bg, colors.accent)
                 self._focus_box = (left - 5, left + group.width + 5)
             for column in group.columns:
                 width = max(cell.width for cell in column)
@@ -184,9 +184,7 @@ class RibbonPreview(ttk.Frame):
                 for cell in column:
                     height = ROW * ROWS if (cell.large or cell.separator) else ROW
                     if cell.element.index in ancestors and not cell.separator:
-                        canvas.create_rectangle(
-                            x - 2, y, x + width + 2, y + height - 1, outline=colors.accent, fill=colors.accent_bg
-                        )
+                        self._box(x - 2, y, x + width + 2, y + height, colors.accent_bg, colors.accent)
                         self._focus_box = (x - 2, x + width + 2)
                     self._draw_cell(cell, x, y, width, image_for, cell.element.index in ancestors)
                     self._hits.append((x - 2, y, x + width + 2, y + height, cell.element.index))
@@ -209,7 +207,7 @@ class RibbonPreview(ttk.Frame):
             self._hits.append((left - 4, bottom, x + 4, bottom + GROUP_LABEL, group.element.index))
             self._hits.append((left - 4, top - 4, x + 4, bottom, group.element.index))
             x += 8
-            canvas.create_line(x, top - 2, x, bottom + GROUP_LABEL - 4, fill=colors.border_strong)
+            canvas.create_line(x, top - 2, x, bottom + GROUP_LABEL - 4, fill=colors.border)
             x += 10
         # Controls were added after their group's fallback box: put the specific ones first.
         self._hits.sort(key=lambda hit: (hit[2] - hit[0]) * (hit[3] - hit[1]))
@@ -290,28 +288,28 @@ class RibbonPreview(ttk.Frame):
         canvas = self.canvas
         element = cell.element
         if cell.separator:
-            canvas.create_line(x + 2, y + 2, x + 2, y + ROW * ROWS - 2, fill=colors.border_strong)
+            canvas.create_line(x + 2, y + 2, x + 2, y + ROW * ROWS - 2, fill=colors.border)
             return
         name = rs.local_name(element.name)
         fill = colors.text if active else colors.muted
         photo = image_for(element) if image_for is not None else None
         if cell.large:
             center = x + width // 2
-            self._icon(center - LARGE_ICON // 2, y + 3, LARGE_ICON, photo, name)
+            self._icon(center - LARGE_ICON // 2, y + 3, LARGE_ICON, photo, name, active)
             for row, line in enumerate(cell.lines[:2]):
                 canvas.create_text(center, y + LARGE_ICON + 13 + row * 13, text=line, font=theme.SMALL_FONT, fill=fill)
             return
         middle = y + ROW // 2
         text_x = x + 2
         if name != "labelControl":
-            self._icon(x + 2, middle - SMALL_ICON // 2, SMALL_ICON, photo, name)
+            self._icon(x + 2, middle - SMALL_ICON // 2, SMALL_ICON, photo, name, active)
             text_x = x + SMALL_ICON + 8
         canvas.create_text(text_x, middle, anchor="w", text=cell.lines[0], font=theme.SMALL_FONT, fill=fill)
         if name in _INPUTS:
             right = x + width - 2
-            canvas.create_rectangle(right - 54, middle - 8, right, middle + 8, outline=colors.border_strong, fill=colors.bg3)
+            self._box(right - 54, middle - 8, right, middle + 8, colors.bg3, colors.border_strong, 3)
 
-    def _icon(self, x: int, y: int, size: int, photo: tk.PhotoImage | None, name: str) -> None:
+    def _icon(self, x: int, y: int, size: int, photo: tk.PhotoImage | None, name: str, active: bool) -> None:
         colors = theme.palette()
         canvas = self.canvas
         if photo is not None:
@@ -322,10 +320,16 @@ class RibbonPreview(ttk.Frame):
             self._photos.append(shown)
             canvas.create_image(x + size // 2, y + size // 2, image=shown)
             return
+        ground = colors.accent_bg if active else colors.bg2
         if name == "checkBox":
-            canvas.create_rectangle(x + 1, y + 1, x + size - 2, y + size - 2, outline=colors.faint)
+            self._box(x + 1, y + 1, x + size - 1, y + size - 1, ground, colors.faint, 3, ground)
             return
-        canvas.create_rectangle(x, y, x + size - 1, y + size - 1, outline=colors.border_strong, fill=colors.bg4)
+        self._box(x, y, x + size, y + size, colors.bg4, colors.border_strong, 3 if size < LARGE_ICON else 6, ground)
+
+    def _box(self, x1: int, y1: int, x2: int, y2: int, fill: str, border: str = "", radius: int = 5, ground: str = "") -> None:
+        """A rounded box at 96-DPI coordinates; show() scales where it sits, so its picture is made to size."""
+        size = (theme.px(x2 - x1), theme.px(y2 - y1))
+        pill(self.canvas, x1, y1, x2, y2, fill, ground or theme.palette().bg2, border, radius=radius, size=size)
 
     def _center(self) -> None:
         """Scroll sideways just enough to bring the selected control into view."""

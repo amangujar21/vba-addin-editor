@@ -25,10 +25,7 @@ class ProjectSearchDialog:
         self.results: SearchResults | None = None
         self.page = 0
         self.stale = False
-        self.win = tk.Toplevel(parent)
-        self.win.title("Find in Project")
-        self.win.geometry(theme.size(860, 620, fit=self.win))
-        self.win.transient(parent)
+        self.win = theme.dialog(parent, "Find in Project", (860, 620))
 
         # Packed top to bottom; the replace row and preview are packed from the bottom first,
         # so a short window shrinks the results, not the controls.
@@ -76,7 +73,7 @@ class ProjectSearchDialog:
         panes.add(left, weight=3)
 
         right = ttk.Frame(panes, padding=px(12, 0, 0, 0))
-        ttk.Label(right, text="PROCEDURES", style="Caption.TLabel").pack(anchor="w", pady=px(0, 6))
+        ttk.Label(right, text="Procedures in the open module", style="Caption.TLabel").pack(anchor="w", pady=px(0, 6))
         self.outline = tk.Listbox(right, height=12)
         self.outline.pack(fill="both", expand=True)
         self.outline.bind("<Double-Button-1>", lambda _e: self.goto_outline())
@@ -86,6 +83,9 @@ class ProjectSearchDialog:
         self._page_hits: tuple[SearchHit, ...] = ()
         self._outline_items = []
         self.query.bind("<Return>", lambda _e: self.search())
+        self.win.bind("<Escape>", lambda _e: self.win.destroy())
+        self.query.focus_set()
+        theme.present(self.win, modal=False)
 
     def mark_stale(self) -> None:
         self.stale = True

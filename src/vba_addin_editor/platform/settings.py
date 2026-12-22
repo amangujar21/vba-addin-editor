@@ -16,6 +16,9 @@ class Settings:
     auto_backup: bool = True
     # Save while Office has the add-in loaded: close it there, commit, load it again.
     live_reload: bool = True
+    # Show the changes before every save. Off: only when there is something to
+    # warn about, or when no backup is kept.
+    review_before_save: bool = True
     theme: str = "dark"
     editor_font_size: int = 11
     # Most recently opened first.

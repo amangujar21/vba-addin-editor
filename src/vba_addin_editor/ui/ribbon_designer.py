@@ -28,7 +28,7 @@ from vba_addin_editor.ui.menu_dropdown import MenuDropdown, menu_of
 from vba_addin_editor.ui.ribbon_dialogs import ask_image_file
 from vba_addin_editor.ui.ribbon_preview import RibbonPreview, element_label
 from vba_addin_editor.ui.theme import px
-from vba_addin_editor.ui.widgets import Sidebar, icon
+from vba_addin_editor.ui.widgets import Ground, Sidebar, icon, list_icon
 from vba_addin_editor.version import APP_NAME
 
 # Elements that only hold the controls below them: left out of the tree.
@@ -126,6 +126,9 @@ def drop_zone(fraction: float, *, into: bool, beside: bool, opened: bool) -> str
     return None
 
 
+FIELD_WIDTH = 350  # of every box in the form, px
+
+
 class _Field:
     """One row of the form: a caption and a box that edits one attribute."""
 
@@ -138,13 +141,20 @@ class _Field:
         self.var = tk.StringVar(master=parent)
         self.caption = ttk.Label(parent, text=caption, style="Field.TLabel")
         self.box = ttk.Frame(parent, style="Editor.TFrame")
+        # Entries and drop-downs measure their width differently; this makes them line up.
+        holder = ttk.Frame(self.box, style="Editor.TFrame", width=px(FIELD_WIDTH))
+        holder.pack(side="left")
+        holder.pack_propagate(False)
         self.combo: ttk.Combobox | None = None
         if choices is None:
-            self.entry: ttk.Entry = ttk.Entry(self.box, textvariable=self.var, width=46)
+            self.entry: ttk.Entry = ttk.Entry(holder, textvariable=self.var, style="Editor.TEntry")
         else:
-            self.entry = self.combo = ttk.Combobox(self.box, textvariable=self.var, width=43, postcommand=self._fill)
+            self.entry = self.combo = ttk.Combobox(
+                holder, textvariable=self.var, postcommand=self._fill, style="Editor.TCombobox"
+            )
             self.entry.bind("<<ComboboxSelected>>", lambda _e: self.commit())
-        self.entry.pack(side="left")
+        self.entry.pack(fill="x")
+        holder.configure(height=self.entry.winfo_reqheight())
         self.entry.bind("<Return>", lambda _e: self.commit())
         self.entry.bind("<FocusOut>", self._on_focus_out)
         self.entry.bind("<Escape>", lambda _e: self.var.set(self.loaded))
@@ -324,7 +334,7 @@ class _Inspector(ttk.Frame):
             self._show_size(None)
             self._show_extra([])
             self.also.grid_remove()
-            self.heading.config(text=f"{count} CONTROLS SELECTED" if count > 1 else "")
+            self.heading.config(text=f"{count} controls selected" if count > 1 else "")
             self.hint.config(
                 text="Group them into a menu, or delete them."
                 if count > 1
@@ -341,8 +351,8 @@ class _Inspector(ttk.Frame):
         local = rs.local_name(element.name)
         parent = designer.parent_of(element)
         builtin = element.attr("idMso")
-        kind = _KIND_NAMES.get(local, local).upper()
-        self.heading.config(text=f"{kind}  ·  BUILT-IN {builtin}" if builtin else kind)
+        kind = _KIND_NAMES.get(local, local)
+        self.heading.config(text=f"{kind}  ·  built in {builtin}" if builtin else kind)
         value = lambda name: rs.unescape(element.attr(name) or "")
         self._toggle(self.label, local not in _NO_LABEL, value("label"))
         self._toggle(self.macro, local in _ACTION, value("onAction"))
@@ -449,16 +459,16 @@ class _Inspector(ttk.Frame):
             self.label.entry.icursor("end")
 
 
-class _MacroPeek(ttk.Frame):
+class _MacroPeek(Ground):
     """The code of the macro the selected control runs, read-only; F12 opens it for editing."""
 
     def __init__(self, master, designer: RibbonDesigner) -> None:
-        super().__init__(master, style="Editor.TFrame")
+        super().__init__(master)
         self.designer = designer
         self.location: rs.ProcedureLocation | None = None
         head = ttk.Frame(self, style="Editor.TFrame", padding=px(18, 8, 10, 4))
         head.pack(fill="x", side="top")
-        ttk.Label(head, text="MACRO", style="EditorCaption.TLabel").pack(side="left")
+        ttk.Label(head, text="Macro", style="EditorCaption.TLabel").pack(side="left")
         self.where = ttk.Label(head, text="", style="Crumb.TLabel")
         self.where.pack(side="left", padx=px(12, 0))
         self.open_button = ttk.Button(
@@ -470,8 +480,10 @@ class _MacroPeek(ttk.Frame):
             self.body, wrap="none", font=theme.code_font(self), height=4, spacing1=px(2), padx=px(18), pady=px(4),
             cursor="arrow", takefocus=False, state="disabled",
         )
-        scrollbar = ttk.Scrollbar(self.body, orient="vertical", command=self.text.yview)
-        hide = theme.autohide(scrollbar, side="right", fill="y")
+        scrollbar = ttk.Scrollbar(
+            self.body, orient="vertical", command=self.text.yview, style="Editor.Vertical.TScrollbar"
+        )
+        hide = theme.autohide(scrollbar, manager="place", relx=1, relheight=1, anchor="ne")
 
         def on_scroll(first, last) -> None:
             hide(first, last)
@@ -515,6 +527,7 @@ class _MacroPeek(ttk.Frame):
         self.text.configure(state="normal")
         self.text.delete("1.0", "end")
         self.text.insert("1.0", "\n".join(source))
+        self.highlighter.forget()
         self.text.configure(state="disabled")
         self._schedule_colors()
 
@@ -544,7 +557,7 @@ class _MacroPeek(ttk.Frame):
         return "break"
 
 
-class RibbonDesigner(ttk.Frame):
+class RibbonDesigner(Ground):
     """The Ribbon page: tree, preview, form and macro peek for one ribbon part."""
 
     def __init__(self, master, app: Any) -> None:
@@ -568,12 +581,12 @@ class RibbonDesigner(ttk.Frame):
         panes.pack(fill="both", expand=True)
         self.filter_var = tk.StringVar(master=app.root)
         side = self.sidebar = Sidebar(
-            panes, "RIBBON", add=self._post_add_menu, add_tip="Add a button, menu or group  (Ins = button)",
-            filter_var=self.filter_var, footer=True, width=300,
+            panes, "Find a control", switch=app._view_switch(1), add=self._post_add_menu,
+            add_tip="Add a button, menu or group   Ins = button", filter_var=self.filter_var, footer=True,
         )
         self.tree = side.tree
         self.tree.configure(selectmode="extended")
-        self.part_button = ttk.Menubutton(side.head, text="", style="Side.TMenubutton", takefocus=False)
+        self.part_button = ttk.Menubutton(side.foot, text="", style="Side.TMenubutton", takefocus=False)
         self.part_menu = tk.Menu(self.part_button, tearoff=0)
         self.part_button.configure(menu=self.part_menu)
         self.health = ttk.Label(side.foot, text="", style="Ok.TLabel", cursor="hand2")
@@ -582,7 +595,7 @@ class RibbonDesigner(ttk.Frame):
         self.filter_var.trace_add("write", lambda *_a: self._on_filter())
         panes.add(side, weight=0)
 
-        main = ttk.Frame(panes, style="Editor.TFrame")
+        main = Ground(panes)
         bar = app._crumb_bar(main)
         self.crumb = ttk.Label(bar, text="", style="Crumb.TLabel")
         self.crumb.pack(side="left")
@@ -613,7 +626,7 @@ class RibbonDesigner(ttk.Frame):
         self.empty_note = ttk.Label(inner, text="", style="EditorMuted.TLabel", justify="left", wraplength=px(460))
         self.empty_note.pack(anchor="w", pady=px(6, 16))
         self.empty_button = ttk.Button(
-            inner, text="Create a ribbon tab", style="Accent.TButton", command=app.create_ribbon
+            inner, text="Create a ribbon tab", style="EditorAccent.TButton", command=app.create_ribbon
         )
         self.empty_button.pack(anchor="w")
 
@@ -768,7 +781,7 @@ class RibbonDesigner(ttk.Frame):
             self.part_menu.add_command(label=path, command=lambda p=path: self.show_part(p))
         self.part_button.config(text=(self.part_path or "").rsplit("/", 1)[-1] + "  ▾")
         if not self.part_button.winfo_manager():
-            self.part_button.pack(side="left", padx=px(8, 0))
+            self.part_button.pack(side="right")
 
     def show_part(self, path: str) -> None:
         self.inspector.commit_pending()
@@ -877,19 +890,20 @@ class RibbonDesigner(ttk.Frame):
                 while parent >= 0 and parent not in shown:
                     parent = self.elements[parent].parent
                 if local in _SEPARATORS:
-                    text, tags = "      ───────", ["separator"]
+                    text, tags, image = "Separator", ["separator"], list_icon(tree, "dot", "gutter")
                 else:
                     label = "Ribbon events" if events else element_label(element) or local
-                    text = f"{icon(_GLYPHS.get(local, 'button'))}  {label}"
+                    text, image = label, list_icon(tree, _GLYPHS.get(local, "button"))
                     tags = ["container" if local in _CONTAINERS else "control"]
                 problem = element.index in self._problems
                 if problem:
-                    tags.append("problem")
+                    tags = ["problem"]  # alone: with the kind's tag the warning colour would not show
                 iid = tree.insert(
                     "" if events else shown.get(parent, ""),
                     0 if events else "end",
                     iid=f"e{element.index}",
                     text=text,
+                    image=image,
                     values=("⚠" if problem else "",),
                     open=visible is not None or self._key(element) not in self._collapsed,
                     tags=tuple(tags),

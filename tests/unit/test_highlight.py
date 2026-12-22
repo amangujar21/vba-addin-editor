@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import random
 import time
 import tkinter as tk
 
 import pytest
 
-from vba_addin_editor.ui.highlight import MARGIN_LINES, Highlighter
+from vba_addin_editor.ui.highlight import MARGIN_LINES, TAGS, Highlighter
 
 
 @pytest.fixture()
@@ -83,3 +84,28 @@ def test_refresh_cost_does_not_grow_with_module_size(text):
     # A few milliseconds in practice; the bound only catches whole-document colouring.
     assert per_refresh_ms < 60
     assert text.tag_nextrange("comment", "1.0", "9000.0") == ()
+
+
+def test_colouring_only_changed_lines_ends_up_the_same(text):
+    """Random edits: the lines left alone have the colours a full pass gives them."""
+    pool = ["End If", 'x = "a" \' note', "Dim n As Long", "", "n = 12"]
+    rng = random.Random(7)
+    text.insert("1.0", "\n".join(rng.choice(pool) for _ in range(30)))
+    text.update_idletasks()
+    highlighter = Highlighter(text, "vba")
+    highlighter.refresh()
+    for _ in range(60):
+        line = rng.randint(1, 25)
+        edit = rng.randrange(4)
+        if edit == 0:
+            text.insert(f"{line}.1", "9")
+        elif edit == 1:
+            text.delete(f"{line}.0", f"{line + 1}.0")
+        elif edit == 2:
+            text.insert(f"{line}.0", rng.choice(pool) + "\n")
+        else:
+            text.insert(f"{line}.end", "'" if rng.random() < 0.5 else '"')
+        highlighter.refresh()
+        shown = {tag: list(map(str, text.tag_ranges(tag))) for tag in TAGS}
+        Highlighter(text, "vba").refresh()
+        assert shown == {tag: list(map(str, text.tag_ranges(tag))) for tag in TAGS}

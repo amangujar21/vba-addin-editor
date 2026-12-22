@@ -23,7 +23,7 @@ from vba_addin_editor.ui import theme
 from vba_addin_editor.ui.theme import px
 from vba_addin_editor.version import APP_NAME
 
-CHECKED, UNCHECKED, INCLUDED, LOCKED = "☑", "☐", "▣", "🔒"
+CHECKED, UNCHECKED, INCLUDED, LOCKED = "☑", "☐", "▣", "–"
 
 
 class RemovalDialog:
@@ -36,10 +36,7 @@ class RemovalDialog:
         self._orphans = {o.key: (c, o) for c in plan.candidates for o in c.orphans}
         self._sheets = {f"w:{s.name.casefold()}": s for s in plan.sheets}
 
-        win = self.win = tk.Toplevel(root)
-        win.title(title)
-        win.transient(root)
-        win.geometry(theme.size(1040, 640, fit=win))
+        win = self.win = theme.dialog(root, title, (1040, 640))
         buttons = ttk.Frame(win, padding=px(20, 4, 20, 16))
         buttons.pack(fill="x", side="bottom")  # before the panes: a short window keeps these
         ttk.Button(buttons, text="Cancel", command=win.destroy).pack(side="right", padx=px(8, 0))
@@ -100,7 +97,7 @@ class RemovalDialog:
         tree.insert("", "end", iid="sec:ribbon", text="Ribbon (deleted)", open=True)
         for n, control in enumerate(plan.controls):
             inside = f", {control.inside} inside" if control.inside else ""
-            tree.insert("sec:ribbon", "end", iid=f"ctl:{n}", text=f"✕  {control.display}   ({control.element}{inside})")
+            tree.insert("sec:ribbon", "end", iid=f"ctl:{n}", text=f"×  {control.display}   ({control.element}{inside})")
         tree.insert("", "end", iid="sec:code", text="Code its callbacks use", open=True)
         if not plan.candidates:
             tree.insert("sec:code", "end", iid="none", text="(no VBA code in this file)", tags=("muted",))
@@ -271,6 +268,6 @@ class RemovalDialog:
         self.win.destroy()
 
     def wait(self) -> frozenset[str] | None:
-        self.win.grab_set()
+        theme.present(self.win)
         self.root.wait_window(self.win)
         return self.result

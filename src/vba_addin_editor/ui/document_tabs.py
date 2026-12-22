@@ -27,6 +27,8 @@ from typing import Any
 from vba_addin_editor.adapters.ooxml_package_adapter import XML_EDITABLE_EXTENSIONS
 from vba_addin_editor.platform.settings import save_settings
 from vba_addin_editor.ui.tab_strip import TabInfo, TabStrip
+from vba_addin_editor.ui.theme import px
+from vba_addin_editor.ui.widgets import see_row
 from vba_addin_editor.version import APP_NAME
 
 _keys = itertools.count(1)
@@ -115,14 +117,37 @@ class TabsMixin:
 
     def _build_tab_strip(self: Any) -> None:
         self.tab_strip = TabStrip(
-            self.root,
+            self.header,
             on_select=self.select_tab,
             on_close=self.close_tab,
             on_move=self.move_tab,
             on_new=self.open_file,
-            on_trail=self.open_location,
+            on_menu=self._on_tab_menu,
         )
-        self.tab_strip_line = tk.Frame(self.root, height=1)
+        menu = self.tab_menu = tk.Menu(self.root, tearoff=0)
+        self._menus.append(menu)
+        menu.add_command(label="Close", accelerator="Ctrl+W", command=self.close_active_tab)
+        menu.add_command(label="Close Others", command=self.close_other_tabs)
+        menu.add_separator()
+        menu.add_command(label="Open File Location", command=self.open_location)
+        menu.add_command(label="Copy Path", command=self.copy_path)
+
+    def _on_tab_menu(self: Any, key: str, event) -> str:
+        """Right-click on a tab: it opens, and its menu acts on it."""
+        if self.select_tab(key):
+            self.tab_menu.entryconfigure("Close Others", state="normal" if len(self._tabs) > 1 else "disabled")
+            self.tab_menu.tk_popup(event.x_root, event.y_root)
+        return "break"
+
+    def close_other_tabs(self: Any) -> None:
+        for tab in [t for t in self._tabs if t is not self._tab]:
+            if not self.close_tab(tab.key):
+                return  # cancelled
+
+    def copy_path(self: Any) -> None:
+        if self._tab is not None:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(str(self._tab.path))
 
     # -- what is open --------------------------------------------------------------------
 
@@ -294,7 +319,7 @@ class TabsMixin:
         self._refresh_xml_tree()
         if module is not None and self.tree.exists(module.id):
             self.tree.selection_set(module.id)
-            self.tree.see(module.id)
+            see_row(self.tree, module.id)
         for editor, pos in ((self.editor, tab.vba_pos), (self.xml_editor, tab.xml_pos)):
             if pos is not None:
                 editor.text.mark_set("insert", pos[0])
@@ -357,17 +382,11 @@ class TabsMixin:
             for t in self._tabs
         ]
         strip.set_tabs(infos, self._tab.key if self._tab is not None else None)
-        folder = self._tab.path.parent if self._tab is not None else None
-        strip.set_trail(
-            _shorten_folder(str(folder)) if folder is not None else "",
-            f"{folder}  ·  click to show it in Explorer" if folder is not None else "",
-        )
         if self._tabs and not strip.winfo_manager():
-            strip.pack(fill="x", side="top", after=self.header_line)
-            self.tab_strip_line.pack(fill="x", side="top", after=strip)
+            strip.pack(side="left", fill="x", expand=True, padx=px(6, 0), after=self.command_btn)
         elif not self._tabs and strip.winfo_manager():
             strip.pack_forget()
-            self.tab_strip_line.pack_forget()
+        self._fit_header()
 
     # -- Save All, closing the window, reopening ----------------------------------------------
 
@@ -459,17 +478,3 @@ class TabsMixin:
     def _on_reopen_tabs_toggled(self: Any) -> None:
         self.settings.reopen_tabs = bool(self.reopen_tabs_var.get())
         save_settings(self.settings, self._settings_path)
-
-
-def _shorten_folder(path: str, limit: int = 60) -> str:
-    """A folder path that fits the tab strip: the drive and the last folders, elided between."""
-    if len(path) <= limit:
-        return path
-    head, _sep, rest = path.partition("\\")
-    parts = rest.split("\\")
-    kept: list[str] = []
-    for part in reversed(parts):
-        if len(head) + 3 + len("\\".join([part, *kept])) > limit - 2 and kept:
-            break
-        kept.insert(0, part)
-    return f"{head}\\…\\" + "\\".join(kept)

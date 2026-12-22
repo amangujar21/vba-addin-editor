@@ -1,19 +1,25 @@
-"""Small widgets for the night redesign: icon glyphs, rail buttons, a spinner and a toast.
+"""Small widgets the views share: icons, the view switch, the sidebar, a spinner and a toast.
 
 Icons are glyphs of the Windows icon font (Segoe Fluent Icons / Segoe MDL2
 Assets), drawn as text, so the app still ships no image files. Without that
-font every icon falls back to a plain character.
+font every icon falls back to a plain character. A glyph belongs in a widget
+that uses the icon font: in any other font Windows searches every installed
+font for it, which takes 0.2 to 0.4 s the first time. Lists, whose rows have
+one font, show ``list_icon`` pictures instead.
 """
 
 from __future__ import annotations
 
+import base64
 import tkinter as tk
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from tkinter import ttk
-from typing import Any
 
-from vba_addin_editor.ui import theme
+from vba_addin_editor.ui import shapes, theme
+from vba_addin_editor.ui.app_icon import PNG
 from vba_addin_editor.ui.theme import px
+
+SIDEBAR_WIDTH = 268  # every view's, so the switch stays put
 
 # name -> (icon-font glyph, plain fallback)
 _ICONS = {
@@ -24,8 +30,8 @@ _ICONS = {
     "history": ("", "↺"),
     "gear": ("", "⚙"),
     "plus": ("", "+"),
-    "lock": ("", "🔒"),
-    "x": ("", "✕"),
+    "lock": ("", ""),
+    "x": ("", "×"),
     "up": ("", "▲"),
     "down": ("", "▼"),
     "right": ("", "›"),
@@ -37,6 +43,7 @@ _ICONS = {
     "menu": ("", "≡"),
     "button": ("", "▭"),
     "folder": ("", "▸"),
+    "app": ("", "≡"),
     "replace": ("", "⇄"),
 }
 
@@ -49,56 +56,160 @@ def icon(name: str) -> str:
     return glyph if theme.icons_available() else fallback
 
 
-class RailButton(tk.Frame):
-    """A square icon button for the activity rail, with an accent bar when active."""
+def _outline(x0: float, y0: float, x1: float, y1: float) -> tuple[shapes.Segment, ...]:
+    return (x0, y0, x1, y0), (x1, y0, x1, y1), (x1, y1, x0, y1), (x0, y1, x0, y0)
 
-    def __init__(self, master, glyph: str, tip: str, command: Callable[[], object]) -> None:
+
+_LIST_ICONS: dict[str, tuple[shapes.Segment, ...]] = {
+    "ribbon": (*_outline(0.14, 0.22, 0.86, 0.78), (0.14, 0.42, 0.86, 0.42)),  # a tab
+    "form": (*_outline(0.14, 0.22, 0.86, 0.78), (0.32, 0.62, 0.68, 0.62)),  # a group
+    "menu": ((0.2, 0.3, 0.8, 0.3), (0.2, 0.5, 0.8, 0.5), (0.2, 0.7, 0.8, 0.7)),
+    "button": _outline(0.14, 0.32, 0.86, 0.68),
+    "check": (*_outline(0.2, 0.2, 0.8, 0.8), (0.34, 0.5, 0.46, 0.63), (0.46, 0.63, 0.67, 0.37)),
+    "image": (*_outline(0.16, 0.2, 0.84, 0.8), (0.2, 0.74, 0.44, 0.48), (0.44, 0.48, 0.7, 0.76)),
+    "bolt": ((0.6, 0.12, 0.3, 0.54), (0.3, 0.54, 0.68, 0.46), (0.68, 0.46, 0.4, 0.88)),
+    "dot": ((0.5, 0.5, 0.5, 0.5),),
+}
+
+
+def list_icon(widget: tk.Misc, name: str, tone: str = "faint", *, gap: float = 6) -> str:
+    """The Tcl image for a row's icon, in the palette colour ``tone``; repainted with the palette."""
+    image = f"vbaae.list.{name}.{tone}.{gap:g}"
+    if image not in _made(widget):
+        size = px(16)
+        stroke = px(10) / 8 if name != "dot" else px(10) / 3
+        segments = _LIST_ICONS.get(name, _LIST_ICONS["button"])
+        shapes.put(widget, image, shapes.glyph(size, segments, getattr(theme.palette(), tone), stroke, gap=px(gap)))
+        _made(widget).add(image)
+    return image
+
+
+def pill(
+    canvas: tk.Canvas, x1: float, y1: float, x2: float, y2: float, fill: str, ground: str, border: str = "",
+    *, radius: float = theme.RADIUS, size: tuple[int, int] | None = None, tags: tuple[str, ...] = (),
+) -> int:
+    """A rounded box on ``canvas`` (whose own shapes have hard corners).
+
+    ``size`` is the picture's size in screen pixels when the coordinates are
+    still to be scaled.
+    """
+    width, height = size or (round(x2 - x1), round(y2 - y1))
+    name = f"vbaae.box.{width}x{height}.{radius}.{fill}{ground}{border}"
+    if name not in _made(canvas):
+        shapes.put(canvas, name, shapes.rounded_box(width, height, px(radius), fill, ground, border))
+        _made(canvas).add(name)
+    return canvas.create_image(x1, y1, anchor="nw", image=name, tags=tags)
+
+
+def _made(widget: tk.Misc) -> set[str]:
+    """The pictures this window has already made."""
+    root = widget._root()  # type: ignore[attr-defined]
+    if not hasattr(root, "_vbaae_made"):
+        root._vbaae_made = set()
+    return root._vbaae_made
+
+
+def app_mark(widget: tk.Misc, size: int) -> str:
+    """The program's icon, at the nearest size there is to ``size`` screen pixels."""
+    size = min(PNG, key=lambda known: abs(known - size))
+    name = f"vbaae.mark.{size}"
+    if name not in _made(widget):
+        shapes.put(widget, name, base64.b64decode(PNG[size]))
+        _made(widget).add(name)
+    return name
+
+
+class Ground(tk.Frame):
+    """A large panel in one of the palette's shades, for containers.
+
+    Not a ttk frame: those draw their whole area off screen and copy it over
+    even when children cover it, 3 to 5 ms for each one behind a view.
+    """
+
+    def __init__(self, master, shade: str = "bg2", **options) -> None:
+        self.shade = shade
+        super().__init__(master, background=getattr(theme.palette(), shade), **options)
+
+    def apply_ground(self) -> None:
+        self.configure(background=getattr(theme.palette(), self.shade))
+
+
+def repaint_shared(root: tk.Misc) -> None:
+    """After a palette change: every ``Ground``, and the list icons rows already show."""
+    waiting = [root]
+    while waiting:
+        widget = waiting.pop()
+        if isinstance(widget, Ground):
+            widget.apply_ground()
+        waiting.extend(widget.winfo_children())
+    for image in [name for name in _made(root) if name.startswith("vbaae.list.")]:
+        _made(root).discard(image)
+        name, tone, gap = image.split(".", 4)[2:]
+        list_icon(root, name, tone, gap=float(gap))
+
+
+class ViewSwitch(tk.Canvas):
+    """The four views by name, the current one on a pill. Each view's sidebar has one at its top."""
+
+    def __init__(self, master, names: Sequence[tuple[str, str]], current: int, on_select: Callable[[int], object]) -> None:
+        self.names = names  # (label, tooltip)
+        self.current = current
+        self.on_select = on_select
+        self._hover: int | None = None
+        self._edges: list[tuple[int, int]] = []
+        self._pad = px(10)
+        height = px(28)
+        super().__init__(master, height=height, width=px(100), highlightthickness=0, cursor="hand2")
+        self._tip = Tooltip(self, "")
+        self.bind("<Motion>", lambda e: self._point(self.index_at(e.x)))
+        self.bind("<Leave>", lambda _e: self._point(None), add=True)
+        self.bind("<Button-1>", self._click, add=True)
+        self.apply_palette()
+
+    def index_at(self, x: int) -> int | None:
+        return next((i for i, (left, right) in enumerate(self._edges) if left <= x < right), None)
+
+    def press(self, index: int) -> None:
+        self.on_select(index)
+
+    def _click(self, event) -> None:
+        index = self.index_at(event.x)
+        if index is not None:
+            self.press(index)
+
+    def _point(self, index: int | None) -> None:
+        if index == self._hover:
+            return
+        self._hover = index
+        self._tip.text = self.names[index][1] if index is not None else ""
+        for i in range(len(self.names)):
+            self.itemconfigure(f"t{i}", fill=self._ink(i))
+
+    def _ink(self, index: int) -> str:
         colors = theme.palette()
-        super().__init__(master, background=colors.bg0)
-        self.command = command
-        self.tip = tip
-        self._active = False
-        self._hover = False
-        self.bar = tk.Frame(self, width=px(2), background=colors.bg0)
-        self.bar.pack(side="left", fill="y", pady=px(9))
-        self.label = tk.Label(
-            self,
-            text=glyph,
-            font=theme.ICON_FONT,
-            width=3,
-            height=1,
-            pady=px(7),
-            background=colors.bg0,
-            foreground=colors.faint,
-            cursor="hand2",
-        )
-        self.label.pack(side="left", padx=px(4, 6))
-        for widget in (self, self.label):
-            widget.bind("<Enter>", self._on_enter)
-            widget.bind("<Leave>", self._on_leave)
-            widget.bind("<Button-1>", lambda _e: self.command())
-        Tooltip(self.label, tip)
-
-    def set_active(self, active: bool) -> None:
-        self._active = active
-        self.apply_palette()
-
-    def _on_enter(self, _event=None) -> None:
-        self._hover = True
-        self.apply_palette()
-
-    def _on_leave(self, _event=None) -> None:
-        self._hover = False
-        self.apply_palette()
+        return colors.text if index in (self.current, self._hover) else colors.muted
 
     def apply_palette(self) -> None:
         colors = theme.palette()
-        self.configure(background=colors.bg0)
-        self.bar.configure(background=colors.accent if self._active else colors.bg0)
-        self.label.configure(
-            background=colors.bg4 if self._hover else colors.bg0,
-            foreground=colors.text if (self._active or self._hover) else colors.faint,
-        )
+        self.configure(background=colors.bg1)
+        self.delete("all")
+        self._edges.clear()
+        height, x = px(28), 0
+        for index, (label, _tip) in enumerate(self.names):
+            font = theme.BOLD_FONT if index == self.current else "TkDefaultFont"
+            width = int(self.tk.call("font", "measure", font, label)) + 2 * self._pad
+            if index == self.current:
+                pill = shapes.put(
+                    self, f"vbaae.pill.{width}x{height}",
+                    shapes.rounded_box(width, height, px(theme.RADIUS), colors.bg4, colors.bg1),
+                )
+                self.create_image(x, 0, image=pill, anchor="nw")
+            self.create_text(
+                x + width // 2, height // 2, text=label, font=font, fill=self._ink(index), tags=(f"t{index}",)
+            )
+            self._edges.append((x, x + width))
+            x += width + px(1)
+        self.configure(width=x)
 
 
 class EmptyState(ttk.Frame):
@@ -122,7 +233,7 @@ class EmptyState(ttk.Frame):
             row.pack(anchor="w")
             for text, command, primary in actions:
                 button = ttk.Button(
-                    row, text=text, style="Accent.TButton" if primary else "EditorGhost.TButton", command=command
+                    row, text=text, style="EditorAccent.TButton" if primary else "EditorGhost.TButton", command=command
                 )
                 button.pack(side="left", padx=px(8 if self.buttons else 0, 0))
                 self.buttons.append(button)
@@ -141,62 +252,51 @@ class EmptyState(ttk.Frame):
         return bool(self.winfo_manager())
 
 
-class CommandBox(tk.Frame):
-    """The header's search box: drawn as a field, opens the command palette when clicked.
+class CommandBox(tk.Canvas):
+    """The top row's search box: looks like a field, opens the command palette when clicked.
 
-    Built from labels, not a button, so the placeholder and the shortcut each keep
-    their own place and neither is ever cut; ``set_compact`` leaves only the icon.
+    ``set_compact`` leaves only the icon, for a narrow window.
     """
 
-    def __init__(self, master, text: str, shortcut: str, command: Callable[[], object], chars: int = 34) -> None:
-        super().__init__(master, highlightthickness=1, borderwidth=0, cursor="hand2")
+    def __init__(self, master, text: str, shortcut: str, command: Callable[[], object]) -> None:
+        super().__init__(master, height=px(30), highlightthickness=0, cursor="hand2")
         self.command = command
         self.enabled = True  # False while a save runs
-        self._hover = False
+        self.text, self.shortcut = text, shortcut
         self.compact = False
-        self.glyph = tk.Label(self, text=icon("search"), font=theme.ICON_SMALL_FONT, cursor="hand2")
-        self.glyph.pack(side="left", padx=px(10, 8), pady=px(5))
-        self.key = tk.Label(self, text=shortcut, font=theme.SMALL_FONT, cursor="hand2")
-        self.key.pack(side="right", padx=px(10, 10))
-        self.text = tk.Label(self, text=text, font="TkDefaultFont", anchor="w", width=chars, cursor="hand2")
-        self.text.pack(side="left", fill="x", expand=True)
-        for widget in (self, self.glyph, self.text, self.key):
-            widget.bind("<Enter>", self._on_enter, add=True)
-            widget.bind("<Leave>", self._on_leave, add=True)
-            widget.bind("<Button-1>", lambda _e: self.command() if self.enabled else None, add=True)
+        self._hover = False
+        self.bind("<Enter>", lambda _e: self._set_hover(True))
+        self.bind("<Leave>", lambda _e: self._set_hover(False))
+        self.bind("<Button-1>", lambda _e: self.command() if self.enabled else None)
         self.apply_palette()
 
     def set_compact(self, compact: bool) -> None:
-        if compact == self.compact:
-            return
-        self.compact = compact
-        if compact:
-            self.text.pack_forget()
-            self.key.pack_forget()
-            self.glyph.pack_configure(padx=px(9, 9))
-        else:
-            self.glyph.pack_configure(padx=px(10, 8))
-            self.key.pack(side="right", padx=px(10, 10))
-            self.text.pack(side="left", fill="x", expand=True)
+        if compact != self.compact:
+            self.compact = compact
+            self.apply_palette()
 
-    def _on_enter(self, _event=None) -> None:
-        self._hover = True
-        self.apply_palette()
-
-    def _on_leave(self, _event=None) -> None:
-        self._hover = False
+    def _set_hover(self, hover: bool) -> None:
+        self._hover = hover
         self.apply_palette()
 
     def apply_palette(self) -> None:
         colors = theme.palette()
-        background = colors.bg4 if self._hover else colors.bg3
-        self.configure(
-            background=background,
-            highlightbackground=colors.faint if self._hover else colors.border_strong,
-            highlightcolor=colors.faint if self._hover else colors.border_strong,
+        measure = lambda font, text: int(self.tk.call("font", "measure", font, text))
+        key = measure(theme.SMALL_FONT, self.shortcut)
+        width = px(34) if self.compact else px(34 + 28 + 10) + measure("TkDefaultFont", self.text) + key
+        height, middle = px(30), px(15)
+        self.delete("all")
+        self.configure(background=colors.bg0, width=width)
+        box = shapes.rounded_box(
+            width, height, px(theme.RADIUS), colors.bg4 if self._hover else colors.bg3, colors.bg0,
+            colors.border_strong if self._hover or colors.name == "light" else colors.bg3,
         )
-        for label, color in ((self.glyph, colors.faint), (self.text, colors.faint), (self.key, colors.faint)):
-            label.configure(background=background, foreground=colors.muted if self._hover else color)
+        self.create_image(0, 0, anchor="nw", image=shapes.put(self, f"vbaae.command.{int(self.compact)}", box))
+        ink = colors.muted if self._hover else colors.faint
+        self.create_text(px(17), middle, text=icon("search"), font=theme.ICON_SMALL_FONT, fill=ink)
+        if not self.compact:
+            self.create_text(px(32), middle, anchor="w", text=self.text, font="TkDefaultFont", fill=ink)
+            self.create_text(width - px(10), middle, anchor="e", text=self.shortcut, font=theme.SMALL_FONT, fill=ink)
 
 
 class Tooltip:
@@ -227,7 +327,7 @@ class Tooltip:
 
     def _show(self) -> None:
         self._after = None
-        if self._window is not None or not self.widget.winfo_exists():
+        if self._window is not None or not self.text or not self.widget.winfo_exists():
             return
         colors = theme.palette()
         window = self._window = tk.Toplevel(self.widget)
@@ -334,7 +434,7 @@ class Toast:
         else:
             self.sub.grid_remove()
         self.frame.configure(background=theme.palette().border_strong)
-        self.frame.place(relx=1.0, rely=1.0, anchor="se", x=-18, y=-40)
+        self.frame.place(relx=1.0, rely=1.0, anchor="se", x=-px(18), y=-px(40))
         self.frame.lift()
         if self._after is not None:
             self.root.after_cancel(self._after)
@@ -355,54 +455,59 @@ class Toast:
 
 
 class Sidebar(ttk.Frame):
-    """A view's left column: caption, optional + button and filter box, a tree, an optional footer."""
+    """A view's left column: the view switch, a filter (or a caption) with a + button, a tree, a footer."""
 
     def __init__(
         self,
         master,
         title: str,
         *,
+        switch: Callable[[tk.Misc], ViewSwitch] | None = None,
         add: Callable[[], object] | None = None,
         add_tip: str = "",
         filter_var: tk.StringVar | None = None,
         footer: bool = False,
-        width: int = 264,
     ) -> None:
-        super().__init__(master, width=px(width))
+        super().__init__(master, width=px(SIDEBAR_WIDTH))
         self.pack_propagate(False)
-        self.head = ttk.Frame(self, padding=px(14, 8, 6, 4))
+        self.switch: ViewSwitch | None = None
+        if switch is not None:
+            self.switch = switch(self)
+            self.switch.pack(side="top", anchor="w", padx=px(10), pady=px(8, 4))
+        self.head = ttk.Frame(self, padding=px(10, 4, 6, 6))
         self.head.pack(fill="x", side="top")
-        ttk.Label(self.head, text=title, style="Caption.TLabel").pack(side="left", pady=px(3))
         if add is not None:
             plus = ttk.Button(self.head, text=icon("plus"), style="Icon.TButton", command=add, takefocus=False)
-            plus.pack(side="right")
+            plus.pack(side="right", padx=px(4, 0))
             Tooltip(plus, add_tip)
         self.filter_entry: ttk.Entry | None = None
-        self.hint_labels: list[ttk.Label] = []
+        self.hint_labels: list[tk.Label] = []
         if filter_var is not None:
-            self._build_filter(filter_var)
+            self._build_filter(filter_var, title)
+        else:
+            ttk.Label(self.head, text=title, style="Caption.TLabel").pack(side="left", padx=px(8, 0), pady=px(3))
         # Before the tree in packing order, so a short window shrinks the tree, not the footer.
         self.foot: ttk.Frame | None = None
         if footer:
-            self.foot = ttk.Frame(self, padding=px(14, 7))
+            self.foot = ttk.Frame(self, padding=px(18, 6))
             self.foot.pack(fill="x", side="bottom")
-            ttk.Frame(self, style="Line.TFrame", height=1).pack(fill="x", side="bottom")
-        self.body = ttk.Frame(self, padding=px(6, 0, 0, 6))
+        self.body = ttk.Frame(self, padding=px(10, 0, 0, 6))
         self.body.pack(fill="both", expand=True, side="top")
         self.tree = ttk.Treeview(self.body, show="tree", columns=("badge",), selectmode="browse")
         self.tree.column("#0", width=px(200), stretch=True)
         self.tree.column("badge", width=px(30), stretch=False, anchor="center")
+        gap = ttk.Frame(self.body, width=px(10))  # where the scroll bar goes, so rows keep their width
+        gap.pack(side="right", fill="y")
+        # Made after the gap: Tk stacks later widgets on top, and the gap would hide it.
         scrollbar = ttk.Scrollbar(self.body, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=theme.autohide(scrollbar, side="right", fill="y"))
+        self.tree.configure(yscrollcommand=theme.autohide(scrollbar, manager="place", in_=gap, relwidth=1, relheight=1))
         self.tree.pack(side="left", fill="both", expand=True)
 
-    def _build_filter(self, filter_var: tk.StringVar) -> None:
-        box = ttk.Frame(self, padding=px(10, 0, 10, 8))
-        box.pack(fill="x", side="top")
-        entry = self.filter_entry = ttk.Entry(box, textvariable=filter_var)
-        entry.pack(fill="x")
-        hint = ttk.Label(entry, text=icon("search"), style="PanelIcon.TLabel", background=theme.palette().bg3)
-        hint_text = ttk.Label(entry, text="Filter", style="Faint.TLabel", background=theme.palette().bg3)
+    def _build_filter(self, filter_var: tk.StringVar, title: str) -> None:
+        entry = self.filter_entry = ttk.Entry(self.head, textvariable=filter_var)
+        entry.pack(side="left", fill="x", expand=True)
+        hint = tk.Label(entry, text=icon("search"), font=theme.ICON_SMALL_FONT, cursor="xterm")
+        hint_text = tk.Label(entry, text=title, font="TkDefaultFont", cursor="xterm")
         self.hint_labels = [hint, hint_text]
 
         def update_hint(*_args) -> None:
@@ -410,8 +515,8 @@ class Sidebar(ttk.Frame):
                 hint.place_forget()
                 hint_text.place_forget()
             else:
-                hint.place(x=8, rely=0.5, anchor="w")
-                hint_text.place(x=28, rely=0.5, anchor="w")
+                hint.place(x=px(9), rely=0.5, anchor="w")
+                hint_text.place(x=px(29), rely=0.5, anchor="w")
 
         for widget in (hint, hint_text):
             widget.bind("<Button-1>", lambda _e: entry.focus_set())
@@ -420,29 +525,81 @@ class Sidebar(ttk.Frame):
         entry.bind("<Escape>", lambda _e: filter_var.set(""))
         filter_var.trace_add("write", update_hint)
         update_hint()
+        self.apply_palette()
 
     def apply_palette(self) -> None:
-        """Recolour what styles do not reach: the filter hint sits on the entry's field colour."""
-        background = theme.palette().bg3
+        """Recolour what styles do not reach."""
+        colors = theme.palette()
         for label in self.hint_labels:
-            label.configure(background=background)
+            label.configure(background=colors.bg3, foreground=colors.faint, borderwidth=0, padx=0, pady=0)
+        if self.switch is not None:
+            self.switch.apply_palette()
 
 
-def hover_row(widgets: list[Any], normal: str, hover: str, command: Callable[[], object]) -> None:
-    """Make a group of classic Tk widgets act as one clickable row with a hover fill."""
+def see_row(tree: ttk.Treeview, iid: str) -> None:
+    """Scroll ``iid`` into view once the tree has laid out its rows.
 
-    def paint(color: str) -> None:
-        for widget in widgets:
-            try:
-                widget.configure(background=color)
-            except tk.TclError:
-                pass
+    Before that, a tree just filled thinks it shows nothing and scrolls the
+    row to its top, past the heading above it.
+    """
 
-    for widget in widgets:
-        widget.bind("<Enter>", lambda _e: paint(hover), add="+")
-        widget.bind("<Leave>", lambda _e: paint(normal), add="+")
-        widget.bind("<Button-1>", lambda _e: command(), add="+")
+    def see() -> None:
         try:
-            widget.configure(cursor="hand2")
+            if tree.exists(iid):
+                tree.see(iid)
         except tk.TclError:
-            pass
+            pass  # closed meanwhile
+
+    tree.after_idle(see)
+
+
+def shorten(text: str, fits: Callable[[str], bool]) -> str:
+    """``text``, its middle cut out until it ``fits``."""
+    shown, keep = text, len(text)
+    while keep > 4 and not fits(shown):
+        keep -= 1
+        shown = text[: keep // 2] + "…" + text[-(keep - keep // 2) :]
+    return shown
+
+
+class RecentRow(tk.Canvas):
+    """One recently opened file on the start screen: name, folder and age, on a pill when pointed at."""
+
+    HEIGHT = 36
+
+    def __init__(
+        self, master, stem: str, extension: str, folder: str, when: str, command: Callable[[], object], *, edge: int
+    ) -> None:
+        super().__init__(master, height=px(self.HEIGHT), highlightthickness=0, cursor="hand2")
+        self.content = (stem, extension, folder, when)
+        self.edge = px(edge)
+        self._hover = False
+        self.bind("<Enter>", lambda _e: self._draw(True))
+        self.bind("<Leave>", lambda _e: self._draw(False))
+        self.bind("<Configure>", lambda _e: self._draw(self._hover))
+        self.bind("<Button-1>", lambda _e: command())
+
+    def _draw(self, hover: bool) -> None:
+        self._hover = hover
+        colors = theme.palette()
+        stem, extension, folder, when = self.content
+        width, height, middle = self.winfo_width(), px(self.HEIGHT), px(self.HEIGHT) // 2
+        self.delete("all")
+        self.configure(background=colors.bg2)
+        if width <= 1:
+            return
+        if hover:
+            pill = shapes.rounded_box(width, height, px(theme.RADIUS), colors.current_line, colors.bg2, colors.border)
+            self.create_image(0, 0, anchor="nw", image=shapes.put(self, "vbaae.recent", pill))
+        measure = lambda text: int(self.tk.call("font", "measure", "TkDefaultFont", text))
+        room = px(196) - measure(extension)
+        shown = shorten(stem, lambda text: measure(text) <= room)
+        self.create_text(self.edge, middle, anchor="w", text=shown, fill=colors.text)
+        self.create_text(
+            self.edge + measure(shown), middle, anchor="w", text=extension, fill=colors.file_color(extension)
+        )
+        small = lambda text: int(self.tk.call("font", "measure", theme.SMALL_FONT, text))
+        left = self.edge + px(212)
+        folder = shorten(folder, lambda text: small(text) <= width - self.edge - small(when) - px(20) - left)
+        self.create_text(left, middle, anchor="w", text=folder, font=theme.SMALL_FONT, fill=colors.faint)
+        self.create_text(width - self.edge, middle, anchor="e", text=when, font=theme.SMALL_FONT, fill=colors.faint)

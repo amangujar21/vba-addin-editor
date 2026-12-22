@@ -17,7 +17,7 @@ away without restarting Office (see **Saving while Office is open** below).
 1. You can open and save the add-in while Excel or PowerPoint is running.
    When Office has it loaded, Save reloads it there (below). When Office runs
    without it, Save goes ahead as long as no program holds the file. With
-   **File → Save While Office Is Open** off, or when Office cannot be asked
+   **Settings → Save While Office Is Open** off, or when Office cannot be asked
    (pywin32 missing, Office not responding), the old rule applies: close Excel
    for `.xlam`, or PowerPoint for `.ppam`/`.pptm`; the unrelated host never
    blocks saving. If the file is held (by Office, or still shutting down, or
@@ -35,16 +35,20 @@ away without restarting Office (see **Saving while Office is open** below).
 2. Edit code; add/rename/delete standard modules and ordinary class modules.
    Add, design, copy and delete UserForms (below); an existing UserForm cannot
    be renamed. Host document modules and other designer components stay
-   locked for rename/delete. The bar on the left switches between four views
+   locked for rename/delete. The switch at the top left picks one of four views
    (Ctrl+1–4): **Code** (modules and the procedures of the open module),
-   **Ribbon** (the ribbon designer, below), **UserForms** (the form designer,
-   below) and **Package XML** (the existing package parts of a
+   **Ribbon** (the ribbon designer, below), **Forms** (the UserForm designer,
+   below) and **XML** (the existing package parts of a
    `.xlam`/`.ppam`/`.pptm`, edited as text).
 3. **Save** (Ctrl+S) reviews the current draft, verifies the original has not
    changed, builds a verified candidate, and atomically replaces the original,
-   keeping the old file as a same-folder backup. **File → Back Up
-   Automatically on Save** turns that backup off (the choice is remembered);
-   **File → Back Up Now** makes one whenever you want. **Save a Copy** writes a
+   keeping the old file as a same-folder backup. The button itself says how
+   much is unsaved (**Save 2 changes**, then **Saved**). **Settings → Review
+   Changes Before Saving** (also **Always show this** in the review) turns the
+   review off; it still appears when there is something to warn about or no
+   backup is kept. **Settings → Back Up Automatically on Save** turns that
+   backup off (the choice is remembered); **File → Back Up Now** makes one
+   whenever you want. **Save a Copy** writes a
    separate file and does not clear the original dirty state.
 4. Closing the window with unsaved changes asks Save / Discard / Cancel (once,
    for every tab with changes). Cancel keeps the drafts. A blocked save keeps
@@ -55,24 +59,29 @@ away without restarting Office (see **Saving while Office is open** below).
    missing, in-place Save stays disabled and **Save a Copy** writes the
    recovered draft to a new path. If the original changed, compare and resolve
    external changes before saving in place.
-6. **Find** (Ctrl+F) and **Replace** (Ctrl+H) open a bar under the editor you
-   are in: Enter / F3 for the next match, Shift+Enter / Shift+F3 for the
+6. **Find** (Ctrl+F) and **Replace** (Ctrl+H) open a small box over the
+   editor you are in: Enter / F3 for the next match, Shift+Enter / Shift+F3 for the
    previous, Esc to close. **Find in Project** (Ctrl+Shift+F) searches the
    current draft, not disk.
    Replace applies one undoable batch. **Restore Backup** is a verified
    replace with a pre-restore safety copy; it does not run automatically after
    a failed final verification.
-7. The window is dark by default; **View → Light Theme** switches it, and
+7. The window is dark by default; **Settings → Light Theme** switches it, and
    **View → Zoom In / Zoom Out** (Ctrl+= / Ctrl+-, Ctrl+0 to reset) sizes the
    code font. Both are remembered. With no file open the window offers
    **Open file…** and your recently opened files (also under **File → Open
-   Recent**). In the module list, ● marks an edited module, + a new one, → a
-   renamed one, and 🔒 one that cannot be renamed or deleted (its code can
-   still be edited; selecting it says why). Under it, **PROCEDURES** lists the
-   open module's Subs, Functions (`fn`) and properties (`get`/`let`/`set`),
-   follows the cursor, and marks the macros a ribbon control runs; **+** adds a
-   new Sub, right-click adds or shows its ribbon button. VBA and XML are
-   syntax-coloured.
+   Recent**). In the module list, **M** marks an edited module, **A** a new
+   one and **R** a renamed one; a greyed name cannot be renamed or deleted
+   (its code can still be edited; selecting it says why). Right-click a module
+   to rename, delete or export it (F2 and Del work too). Under it,
+   **Procedures** lists the open module's Subs, Functions (`fn`) and
+   properties (`get`/`let`/`set`), follows the cursor, and marks the macros a
+   ribbon control runs; **+** adds a new Sub. With the cursor in a macro,
+   **Add to ribbon** (or **Show on ribbon**) is at the top right of the code.
+   VBA and XML are syntax-coloured.
+   Every command is in the menu at the top left (F10, or Alt with a menu's
+   first letter) and in **Search** (Ctrl+K), which also finds modules and
+   procedures by name.
 8. **File → New Add-in…** (Ctrl+N) makes a new, empty `.xlam`, `.ppam` or
    `.pptm` (pick the type in the file dialog) and opens it. It starts from the
    blank file Excel or PowerPoint itself writes (shipped inside pyOpenVBA):
@@ -84,16 +93,17 @@ away without restarting Office (see **Saving while Office is open** below).
 
 ## Several add-ins at once (tabs)
 
-Each add-in you open gets a tab under the header, as in a browser. Opening
+Each add-in you open gets a tab in the top row, as in a browser. Opening
 another file adds a tab; opening one that is already open shows its tab (and
 re-reads it from disk only when it has no unsaved changes). **Ctrl+Tab** /
 **Ctrl+Shift+Tab** (or Ctrl+PgDn / Ctrl+PgUp) switch tabs, **Ctrl+W** (or
 Ctrl+F4, or a middle click) closes one, asking first when it has unsaved
-changes, and dragging a tab along the strip reorders it. A dot on a tab means
-unsaved changes. Each tab keeps its own draft, undo history, recovery
+changes, and dragging a tab along the strip reorders it. Pointing at a tab
+shows the file's folder; right-click offers **Open File Location** and **Copy
+Path**. A dot on a tab means unsaved changes. Each tab keeps its own draft, undo history, recovery
 checkpoint and place in every view. **File → Save All** (Ctrl+Alt+S) saves
 every tab with changes, each through its own review. The tabs open when the
-editor closes are reopened next time (**File → Reopen Tabs on Start** turns
+editor closes are reopened next time (**Settings → Reopen Tabs on Start** turns
 that off); files that no longer exist are skipped.
 
 ## Copying between add-ins
@@ -489,7 +499,7 @@ decompress modules that have not changed. The folder can be deleted at any time.
 
 Office keeps a loaded add-in's file locked, and builds an add-in's ribbon only
 when it loads it. So when you save an add-in that Excel or PowerPoint has
-loaded (**File → Save While Office Is Open (Reload the Add-in)**, on by
+loaded (**Settings → Save While Office Is Open (Reload the Add-in)**, on by
 default), the editor:
 
 1. builds and verifies the edited file while the add-in stays loaded;
