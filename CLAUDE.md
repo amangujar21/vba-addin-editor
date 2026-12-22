@@ -18,7 +18,7 @@ python -m pytest tests -m live -v          # live Office gate; needs tests/fixtu
 python scripts/make_office_fixtures.py     # Excel/PowerPoint author those fixtures (Office installed)
 $env:VBAAE_LIVE_OFFICE=1; python -m pytest tests -m live   # also load each saved file in real Office
 python -m ruff check .
-python -m pyright src                      # baseline has ~26 pre-existing errors; don't add new ones
+python -m pyright src                      # baseline has 24 errors, all read and harmless; look at every new one: an ignored one was a dead Save button
 python -m vba_addin_editor                 # run the GUI
 python -m vba_addin_editor --self-test path\to\file.xlam
 python -m vba_addin_editor --self-roundtrip path\to\file.ppam
@@ -67,7 +67,7 @@ Layers under `src/vba_addin_editor/`. **Read `docs/architecture.md` before worki
 - GUI tests use a real withdrawn `tk.Tk()`, set `VBAAE_SESSION_ROOT` to a temp dir, and monkeypatch `messagebox` / `ribbon_dialogs.choose` / `main_window.ask_review` (an unpatched review dialog fails instead of hanging). Never call `tk_popup()` (use `prepare_menu()` / `prepare_context_menu()`); for the outline's `+`, patch `MainWindow._prompt_name`. Key events don't reach the withdrawn window.
 - Ribbon view tests drive the designer like a user: `window._show_view(1)`, `select_start(element.start)`, set a field's `var`, call `commit()`, assert on `draft.xml_part_by_path(...).text` and undo.
 - Running tests: while working, run only the test files for what you changed (`-x` stops at the first failure); run the full suite with `-n auto` (pytest-xdist) before committing or releasing. Don't delete tests to make the suite faster: its time is spread evenly (no test over ~2.5 s) and about half is per-test setup (a fresh Tk window and `MainWindow`). Keep each test independent so `-n auto` stays safe: no shared files or global state between tests, and don't share a window across tests.
-- Isolation `conftest.py` provides for every test: its own `VBAAE_SESSION_ROOT` (sessions + settings) under `tmp_path`; Office processes reported as not running (`windows_processes.running_process_names` stubbed, except for `live` tests), so Excel or PowerPoint open on the desktop doesn't block test saves (tests that want "Office running" set `save_service.process_probe`); and `tk.Tk()` retried when Tcl briefly can't read `init.tcl`/`auto.tcl` under parallel start-up (otherwise GUI fixtures turn that into a silent "no display" skip). A new skip or an `office_running` block in a test run means isolation broke.
+- Isolation `conftest.py` provides for every test: its own `VBAAE_SESSION_ROOT` (sessions + settings) under `tmp_path`; Office processes reported as not running (`windows_processes.running_process_names` stubbed, except for `live` tests), so Excel or PowerPoint open on the desktop doesn't block test saves (tests that want "Office running" set `save_service.process_probe`); and `tk.Tk()` retried when Tcl briefly can't read `init.tcl`/`auto.tcl` under parallel start-up (otherwise GUI fixtures turn that into a silent "no display" skip). A new skip or an `office_running` block in a test run means isolation broke. `_no_hidden_errors` fails any test in which a Tk callback raised (the packaged program has no console; there `MainWindow._on_callback_error` shows and logs it). Code switched off under `PYTEST_CURRENT_TEST` is code no test sees: keep such switches out of new code; the save's head start runs up to its thread in every GUI test, and wholly with `@pytest.mark.real_stager`.
 - `pyopenvba` upgrades: re-read its `_host.py` save path and `vba.py` mutation methods first; `pyopenvba_adapter.py` is the only upgrade seam.
 
 ## Working agreement (the user's own choices)
@@ -81,5 +81,5 @@ Layers under `src/vba_addin_editor/`. **Read `docs/architecture.md` before worki
 
 - `README.md` holds user-facing behavior, the safety model and the release gate. Code comments cite "plan N.N" sections from plans removed from the tree (in git history before this file was added).
 - Last full live-gate pass: 0.19.0; before that 0.18.0 and 0.15.2 (incl. `test_live_export_edges.py`; PowerPoint needs "Trust access to the VBA project object model" for it); 0.15.3, 0.15.4, 0.15.5, 0.15.6, 0.16.0, 0.16.1 and 0.17.0 were not run live. Per-version history is in `docs/architecture.md`.
-- `-Release` still fails on pre-existing pyright errors (25), so releases are `-Onefile` dev builds from the GitHub workflow.
+- `-Release` still fails on pre-existing pyright errors (24), so releases are `-Onefile` dev builds from the GitHub workflow.
 - Known bug: a module body starting with a blank line fails candidate verification ("Body mismatch"; `split_attribute_header` drops it on re-read). The save is refused; the original is untouched.

@@ -164,3 +164,19 @@ def test_save_uses_the_build_already_running_for_this_draft(work_xlam: Path):
     go_on.set()
     stager.wait_idle()
     assert not list(work_xlam.parent.glob(".*candidate*"))
+
+
+def test_everything_in_a_draft_counts_and_added_references_do_not_break_it(work_xlam: Path):
+    from vba_addin_editor.domain.document import LibraryReference
+    from vba_addin_editor.services.speculative_stager import (
+        _clone_draft_for_staging,
+        draft_state_key,
+    )
+
+    draft = DocumentService().open(work_xlam)
+    keys = [draft_state_key(draft)]
+    for version in (0, 1):
+        draft.added_references[:] = [LibraryReference("Lib", "{420B2830-E718-11CF-893D-00A0C9054228}", 1, version)]
+        keys.append(draft_state_key(draft))
+        assert draft_state_key(_clone_draft_for_staging(draft)) == keys[-1]
+    assert len(set(keys)) == 3

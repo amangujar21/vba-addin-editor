@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import threading
-from dataclasses import dataclass, field, replace
+from dataclasses import astuple, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -86,7 +86,7 @@ def draft_state_key(draft: DocumentDraft) -> str:
 
     for ref in draft.added_references:
         h.update(b"\x1eL:")
-        h.update(f"{ref.name}|{ref.guid}|{ref.major}|{ref.minor}|{ref.path}|{ref.kind}".encode("utf-8", errors="replace"))
+        h.update(repr(astuple(ref)).encode("utf-8", errors="replace"))
 
     return h.hexdigest()
 

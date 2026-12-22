@@ -6,6 +6,7 @@ import re
 import shutil
 import time
 import tkinter as tk
+import traceback
 import zipfile
 from pathlib import Path
 
@@ -485,6 +486,34 @@ def _no_live_office(monkeypatch):
 
     monkeypatch.setattr(office_live, "locate", locate)
     monkeypatch.setattr(office_live, "user_in_excel", lambda: False)  # whatever is on this desktop
+
+
+@pytest.fixture(autouse=True)
+def _no_hidden_errors(request, monkeypatch):
+    """An error in a click, key or timer fails the test: Tk itself would only print it.
+
+    The save's head start (speculative stager) also runs as in the program, up to its thread.
+    Mark a test ``real_stager`` to have the thread too.
+    """
+    from vba_addin_editor.services import speculative_stager as sps
+    from vba_addin_editor.ui import main_window as mw
+
+    errors: list[str] = []
+
+    def note(exc) -> None:
+        errors.append("".join(traceback.format_exception(type(exc), exc, exc.__traceback__)))
+
+    monkeypatch.setattr(mw.MainWindow, "_on_callback_error", lambda self, kind, exc, trace: note(exc))
+    monkeypatch.setattr(mw.MainWindow, "_log_unexpected", lambda self, doing, exc: note(exc))
+    if not request.node.get_closest_marker("real_stager"):
+
+        class KeyOnly(sps.SpeculativeStager):
+            def stage(self, draft, save_service) -> None:
+                sps.draft_state_key(sps._clone_draft_for_staging(draft))
+
+        monkeypatch.setattr(mw, "SpeculativeStager", KeyOnly)
+    yield errors
+    assert not errors, "errors the user would not have seen:\n" + "\n".join(errors)
 
 
 @pytest.fixture(autouse=True)

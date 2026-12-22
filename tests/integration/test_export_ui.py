@@ -22,6 +22,8 @@ from vba_addin_editor.ui.export_dialog import CHECKED, INCLUDED, UNCHECKED, Expo
 
 PART = "customUI/customUI14.xml"
 
+ON_CALLBACK_ERROR = mw.MainWindow._on_callback_error  # before conftest replaces it
+
 
 @pytest.fixture()
 def root(tmp_path: Path, monkeypatch):
@@ -567,3 +569,60 @@ def test_the_dialog_fits_every_screen(window, monkeypatch, width: int, height: i
         dialog.win.destroy()
     finally:
         root.tk.call("tk", "scaling", before)
+
+
+# -- from the copy to the saved file, as the program runs it ------------------------------------
+
+
+@pytest.mark.real_stager
+def test_save_button_works_after_a_copy_that_brings_references(window, tmp_path: Path, monkeypatch):
+    """The save's head start failed on added references, and Save did nothing at all."""
+    from test_export_references import CODE, REGEXP_REF, SCRIPTING_REF, _addin, _libids
+
+    source = DocumentService().open(_addin(tmp_path / "s" / "Words.xlam", {"WordTools": CODE}, [SCRIPTING_REF, REGEXP_REF]))
+    tab = window.tabs[0]
+    plan = ps.plan_export(source, tab.draft, [ps.ExportItem.of_module("WordTools")], suffix="_T")
+    assert len(plan.draft.added_references) == 2 and window.apply_export(tab, plan)
+    assert window.status.cget("text").startswith("Copied")  # nothing after the edit was skipped
+    reviews = []
+    monkeypatch.setattr(mw, "ask_review", lambda parent, view, **k: reviews.append(view) or mw.SAVE)
+    assert str(window.save_btn.cget("state")) == "normal"
+    window.save_btn.invoke()
+    window.root.update()
+    assert len(reviews) == 1 and window._last_result.kind == "success", window._last_result
+    assert not window.draft.is_dirty()
+    assert {SCRIPTING_REF[1], REGEXP_REF[1]} <= set(_libids(tab.path))
+
+
+def test_a_failing_head_start_does_not_stop_the_save(window, monkeypatch, _no_hidden_errors):
+    def fail(*_a) -> None:
+        raise AttributeError("broken")
+
+    window._stager.stage = fail
+    target = window.tabs[0]
+    window.select_tab(target.key)
+    module = target.draft.find_current("RibbonCode") or target.draft.modules[-1]
+    module.body += "\n' changed\n"
+    window._reload_editors_from_draft()
+    monkeypatch.setattr(mw, "ask_review", lambda *a, **k: mw.SAVE)
+    window.save_btn.invoke()
+    assert window._last_result.kind == "success"
+    assert _no_hidden_errors and all("broken" in e for e in _no_hidden_errors)
+    _no_hidden_errors.clear()
+
+
+def test_an_error_in_a_click_is_shown(window, monkeypatch, _no_hidden_errors):
+    # The real handler, which conftest replaces for all other tests.
+    monkeypatch.setattr(mw.MainWindow, "_on_callback_error", ON_CALLBACK_ERROR)
+    shown: list[str] = []
+    monkeypatch.setattr(mw.messagebox, "showerror", lambda _t, text, **k: shown.append(text))
+    window.root.report_callback_exception = window._on_callback_error
+
+    def fail() -> None:
+        raise ValueError("no good")
+
+    for _ in range(2):  # a timer that keeps failing says so once
+        window.root.after_idle(fail)
+        window.root.update()
+    assert len(shown) == 1 and "ValueError: no good" in shown[0] and "still in the editor" in shown[0]
+

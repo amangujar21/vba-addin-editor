@@ -31,6 +31,7 @@ testpaths = ["tests"]
 addopts = "-q"
 markers = [
     "live: release-gate tests against authentic Office fixtures (skipped when fixtures are absent)",
+    "real_stager: the window prepares saves in the background, as the program does",
 ]
 
 [tool.pyright]

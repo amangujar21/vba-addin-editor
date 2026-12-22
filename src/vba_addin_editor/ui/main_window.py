@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gc
 import hashlib
+import logging
 import os
 import re
 import tempfile
@@ -28,7 +29,7 @@ from vba_addin_editor.domain.document import (
 from vba_addin_editor.domain.history import HistoryCommand
 from vba_addin_editor.platform import office_live
 from vba_addin_editor.platform import windows_processes as wp
-from vba_addin_editor.platform.paths import appdata_root
+from vba_addin_editor.platform.paths import appdata_root, log_dir
 from vba_addin_editor.platform.prescan import READY, Prescan
 from vba_addin_editor.platform.settings import load_settings, save_settings
 from vba_addin_editor.services import form_service as fs
@@ -127,6 +128,7 @@ _NEW_FILETYPES = [
 
 
 _T = TypeVar("_T")
+_log = logging.getLogger(__name__)
 
 # Save blocks that clear once Office closes or lets go of the file.
 _HOST_WAIT_REASONS = frozenset({"office_running", "file_in_use"})
@@ -214,6 +216,9 @@ def _export_key(draft: DocumentDraft, module: ModuleDraft) -> str:
 class MainWindow(TabsMixin):
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
+        # The packaged program has no console: without this, a click whose code fails does nothing at all.
+        self._last_error: tuple[str, float] = ("", 0.0)
+        root.report_callback_exception = self._on_callback_error
         # Each open add-in is a tab; self.draft, self.session, ... are the active tab's.
         self._init_tabs()
         self._saving = False
@@ -3418,11 +3423,37 @@ class MainWindow(TabsMixin):
         if (
             self.draft is None
             or self._saving
-            or os.environ.get("PYTEST_CURRENT_TEST")
             or os.environ.get("VBAAE_DISABLE_STAGER") == "1"
         ):
             return
-        self._stager.stage(self.draft, self.save_service)
+        try:
+            self._stager.stage(self.draft, self.save_service)
+        except Exception as exc:  # noqa: BLE001 - only a head start: Save builds the file itself
+            self._log_unexpected("preparing the save", exc)
+            self._stager.discard()
+
+    def _log_unexpected(self, doing: str, exc: BaseException) -> None:
+        """An error the user need not be stopped for. Tests fail on any."""
+        _log.error("Unexpected error while %s", doing, exc_info=(type(exc), exc, exc.__traceback__))
+
+    def _on_callback_error(self, exc_type, exc, trace) -> None:
+        """Say that the last click, key or timer failed (Tk would print it to a console nobody sees)."""
+        _log.error("Unexpected error", exc_info=(exc_type, exc, trace))
+        what = f"{exc_type.__name__}: {exc}"
+        last, when = self._last_error
+        if what == last and time.monotonic() - when < 10:
+            return  # a timer that fails each time must not stack up messages
+        self._last_error = (what, float("inf"))
+        try:
+            messagebox.showerror(
+                APP_NAME,
+                "Something went wrong, and the last action was not completed.\n\n"
+                "Your changes are still in the editor. Use File → Save a Copy to keep them in a file.\n\n"
+                f"{what}\n\nDetails are in {log_dir()}",
+            )
+        except tk.TclError:
+            pass  # the window is going
+        self._last_error = (what, time.monotonic())
 
     def _record_rename(self, module_id: str, old: str, new: str) -> None:
         if self.session is None or old == new:
