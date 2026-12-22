@@ -263,6 +263,30 @@ def test_a_macro_and_its_class_from_one_page(window, monkeypatch, clipboard):
     assert make_service().save_addin(window.draft).kind == "success"
 
 
+def test_a_new_submenu_and_an_own_picture(window, monkeypatch, clipboard):
+    from PIL import Image
+
+    from vba_addin_editor.services import icon_service
+
+    def act(dialog):
+        assert dialog.menu_var.get() == "Exports"  # from the comment, as far as it is not there yet
+        dialog.menu_var.set("Exports > Month end")
+        picker = dialog.icon_picker
+        assert picker._detail.winfo_manager() == ""
+        picker.set_icon(icon_service.make_icon(Image.new("RGB", (64, 64), (10, 90, 200)), source="own.png"))
+        assert picker._detail.winfo_manager() == "pack"
+
+    drive(monkeypatch, act)
+    before = rs.ribbon_parts(window.draft)[0].text
+    clipboard(window, "' Group: Tools > Main > Exports\n" + CODE)
+    window.paste_macro()
+    text = rs.ribbon_parts(window.draft)[0].text
+    assert "Tools › Main › Exports › Month end" in [c.display for c in rs.find_containers(text)]
+    assert 'image="' in text
+    window.undo()
+    assert rs.ribbon_parts(window.draft)[0].text == before and not window.draft.is_dirty()
+
+
 def test_a_file_without_a_ribbon(root, tmp_path, monkeypatch, clipboard):
     window = mw.MainWindow(root)
     assert window.load_path(build_xlam(tmp_path / "Plain.xlam"))

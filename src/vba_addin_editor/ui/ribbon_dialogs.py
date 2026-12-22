@@ -66,20 +66,25 @@ def ask_image_file(parent) -> str:
 class IconPicker:
     """Built-in icon (imageMso) box, or a custom picture pasted or chosen from a file."""
 
-    def __init__(self, parent, image_suggestions: list[str]) -> None:
-        self.frame = ttk.Frame(parent)
+    def __init__(self, parent, image_suggestions: list[str], *, stacked: bool = False) -> None:
+        """``stacked`` shows the chosen picture on a line of its own, for a narrow form."""
+        self.frame = outer = ttk.Frame(parent)
+        line = ttk.Frame(outer)
+        line.pack(side="top", anchor="w")
+        detail = ttk.Frame(outer) if stacked else line
+        self._detail = detail if stacked else None
         self.icon: icon_service.IconImage | None = None
         self._photo: tk.PhotoImage | None = None
         self.image_var = tk.StringVar()
         self.mso_box = ttk.Combobox(
-            self.frame, textvariable=self.image_var, values=image_suggestions, width=28
+            line, textvariable=self.image_var, values=image_suggestions, width=28
         )
         self.mso_box.pack(side="left")
-        ttk.Button(self.frame, text="Paste Image", command=self.paste).pack(side="left", padx=px(8, 0))
-        ttk.Button(self.frame, text="Browse…", command=self.browse).pack(side="left", padx=px(8, 0))
-        self.clear_button = ttk.Button(self.frame, text="Clear", command=self.clear)
-        self.preview = ttk.Label(self.frame)
-        self.info = ttk.Label(self.frame, style="Muted.TLabel")
+        ttk.Button(line, text="Paste Image", command=self.paste).pack(side="left", padx=px(8, 0))
+        ttk.Button(line, text="Browse…", command=self.browse).pack(side="left", padx=px(8, 0))
+        self.clear_button = ttk.Button(detail, text="Clear", command=self.clear)
+        self.preview = ttk.Label(detail)
+        self.info = ttk.Label(detail, style="Muted.TLabel")
 
     @property
     def image_mso(self) -> str:
@@ -91,6 +96,8 @@ class IconPicker:
         self.preview.config(image=self._photo)
         self.info.config(text=icon.describe())
         self.mso_box.config(state="disabled")
+        if self._detail is not None:
+            self._detail.pack(side="top", anchor="w", pady=px(8, 0))
         self.preview.pack(side="left", padx=px(8, 0))
         self.info.pack(side="left", padx=px(4, 0))
         self.clear_button.pack(side="left", padx=px(6, 0))
@@ -102,6 +109,8 @@ class IconPicker:
         self.mso_box.config(state="normal")
         for widget in (self.preview, self.info, self.clear_button):
             widget.pack_forget()
+        if self._detail is not None:
+            self._detail.pack_forget()
 
     def _load(self, make) -> None:
         try:

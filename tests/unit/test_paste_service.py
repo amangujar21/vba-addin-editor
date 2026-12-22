@@ -534,3 +534,69 @@ def test_edits_made_here_since_the_last_paste_are_noticed(draft):
 def test_a_stray_quote_does_not_hide_the_next_procedures(line):
     body = f'Sub A()\n    {line}\nEnd Sub\nSub B()\n    y = "d"\nEnd Sub\nSub C()\nEnd Sub\n'
     assert [(p.name, p.line) for p in parse_procedures(body, "m")] == [("A", 1), ("B", 4), ("C", 7)]
+
+
+def _add_with_button(draft, code, menu=None, icon=None):
+    plan = ps.plan_paste(draft, code)
+    hints = plan.pieces[0].hints
+    places, best = ps.places(draft, hints)
+    button = ps.ButtonChoice(
+        "Go", places[best], hints.group, hints.tab, image_mso="AutoSum", icon=icon,
+        menu=ps.menus_to_make(hints, places[best]) if menu is None else menu,
+    )
+    assert ps.problems(draft, choose(plan), button) == []
+    ps.apply_paste(draft, choose(plan), button)
+    return places[best]
+
+
+def _home(draft):
+    """Where the button of MACRO is: the container shown to the user."""
+    text = rs.ribbon_parts(draft)[0].text
+    at = text.index('onAction="BuildSummary_RibbonCallback"')
+    return [c.display for c in rs.find_containers(text) if c.open_start < at < c.close_start][-1]
+
+
+@pytest.mark.parametrize(
+    ("hint", "home", "made"),
+    [
+        ("' Group: Tools > Menus > More", "Tools › Menus › More", 0),
+        ("' Group: Tools > Menus > more > Deep", "Tools › Menus › More › Deep", 1),
+        ("' Group: Tools > Main\n' Menu: Exports > Month end", "Tools › Main › Exports › Month end", 2),
+        ("' Menu: More", "Tools › Menus › More", 0),
+        ("' Group: Tools > Fresh > Exports", "Tools › Fresh › Exports", 1),
+        ("' Group: Finance > Build > Exports > Month end", "Finance › Build › Exports › Month end", 2),
+    ],
+)
+def test_a_button_goes_into_any_menu_or_a_new_one(draft, hint, home, made):
+    before = rs.ribbon_parts(draft)[0].text.count("<menu ")
+    _add_with_button(draft, f"{hint}\n{MACRO}")
+    assert _home(draft) == home
+    assert rs.ribbon_parts(draft)[0].text.count("<menu ") == before + made
+    assert make_service().save_addin(draft).kind == "success"
+
+
+def test_a_typed_menu_that_exists_is_used(draft):
+    before = rs.ribbon_parts(draft)[0].text.count("<menu ")
+    _add_with_button(draft, "' Group: Tools > Menus\n" + MACRO, menu=" MORE > Deep ")
+    assert _home(draft) == "Tools › Menus › More › Deep"
+    assert rs.ribbon_parts(draft)[0].text.count("<menu ") == before + 1
+
+
+def test_a_menu_in_a_file_without_a_ribbon(tmp_path):
+    plain = DocumentService(adapter()).open(build_xlam(tmp_path / "Plain.xlam"))
+    _add_with_button(plain, "' Group: Reports > Build > Exports\n" + MACRO)
+    assert _home(plain) == "Reports › Build › Exports"
+
+
+def test_an_own_picture_on_a_button_in_a_submenu(draft):
+    from PIL import Image
+
+    from vba_addin_editor.services import icon_service
+
+    icon = icon_service.make_icon(Image.new("RGB", (400, 300), (200, 30, 30)))
+    _add_with_button(draft, "' Group: Tools > Main > Exports > Month end\n" + MACRO, icon=icon)
+    text = rs.ribbon_parts(draft)[0].text
+    button = text[text.index("<button", text.index('label="Month end"')) :].split("/>")[0]
+    assert 'image="' in button and "imageMso" not in button and "size=" not in button
+    assert len(draft.added_member_paths()) >= 1
+    assert make_service().save_addin(draft).kind == "success"

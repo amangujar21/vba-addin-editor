@@ -15,7 +15,7 @@ from vba_addin_editor.ui import theme
 from vba_addin_editor.ui.review_dialog import diff_stats, diff_view, draw_diff
 from vba_addin_editor.ui.ribbon_dialogs import IconPicker
 from vba_addin_editor.ui.theme import px
-from vba_addin_editor.ui.widgets import icon
+from vba_addin_editor.ui.widgets import Tooltip, icon
 from vba_addin_editor.version import APP_NAME
 
 FORM_WIDTH = 400
@@ -73,7 +73,7 @@ class PasteDialog:
         self.result: PasteRequest | None = None
         self.notes: list[str] = []
         self._job: str | None = None
-        win = self.win = theme.dialog(parent, "Paste macro", (1020, 680))
+        win = self.win = theme.dialog(parent, "Paste macro", (1020, 680 + 30 * min(max(len(plan.pieces) - 2, 0), 3)))
         win.configure(background=theme.palette().bg1)
         win.minsize(*theme.window_size(760, 520, fit=win))
         self.rows = [_Row(win, draft, piece) for piece in plan.pieces]
@@ -177,35 +177,42 @@ class PasteDialog:
             check.configure(state="disabled")
         box = self.button_box = ttk.Frame(left)
         self.label_var = tk.StringVar(master=self.win, value=hints.button or rs.suggested_label(piece.main))
-        self._field(box, "Label")
-        ttk.Entry(box, textvariable=self.label_var).pack(fill="x")
+        line = ttk.Frame(box)
+        line.pack(fill="x")
+        cell = ttk.Frame(line)
+        cell.pack(side="right", padx=px(12, 0))
+        self._field(cell, "Size")
+        self.size_box = ttk.Combobox(cell, values=list(_SIZES.values()), state="readonly", width=8)
+        self.size_box.set(_SIZES[hints.size or "large"])
+        self.size_box.pack()
+        cell = ttk.Frame(line)
+        cell.pack(side="left", fill="x", expand=True)
+        self._field(cell, "Label")
+        ttk.Entry(cell, textvariable=self.label_var).pack(fill="x")
         self._field(box, "Put it in")
         self.place_box = ttk.Combobox(box, values=[p.display for p in self.places], state="readonly")
         self.place_box.pack(fill="x")
         self.place_box.bind("<<ComboboxSelected>>", lambda _e: self._on_place())
         self.new_box = ttk.Frame(box)
         self.new_box.pack(fill="x")
+        self.new_box.columnconfigure((0, 1), weight=1, uniform="half")
         self.tab_var = tk.StringVar(master=self.win, value=hints.tab or "Macros")
         self.group_var = tk.StringVar(master=self.win, value=hints.group or "Macros")
+        self.menu_var = tk.StringVar(master=self.win)
         self._field(box, "Icon")
         images = {
             value
             for part in rs.ribbon_parts(self.draft)
             for value in rs.used_images(part.text or "")
         }
-        self.icon_picker = IconPicker(box, sorted(images, key=str.casefold))
+        self.icon_picker = IconPicker(box, sorted(images, key=str.casefold), stacked=True)
         self.icon_picker.mso_box.configure(width=18)
         self.icon_picker.image_var.set(hints.icon)
         self.icon_picker.frame.pack(anchor="w", fill="x")
-        line = ttk.Frame(box)
-        line.pack(fill="x", pady=px(10, 0))
-        ttk.Label(line, text="Size", style="Form.TLabel").pack(side="left", padx=px(0, 12))
-        self.size_box = ttk.Combobox(line, values=list(_SIZES.values()), state="readonly", width=8)
-        self.size_box.set(_SIZES[hints.size or "large"])
-        self.size_box.pack(side="left")
         self.tip = hints.tip
         if self.places:
             self.place_box.current(best)
+            self.menu_var.set(ps.menus_to_make(hints, self.places[best]))
             self._on_place(check=False)
             box.pack(fill="x")
 
@@ -224,18 +231,27 @@ class PasteDialog:
         for child in self.new_box.winfo_children():
             child.destroy()
         place = self._place()
+        fields: list[tuple[str, tk.StringVar]] = []
         if place is not None and place.new_tab:
-            self._field(self.new_box, "Tab name")
-            ttk.Entry(self.new_box, textvariable=self.tab_var).pack(fill="x")
+            fields.append(("Tab name", self.tab_var))
         if place is not None and place.new_group:
-            self._field(self.new_box, "Group name")
-            ttk.Entry(self.new_box, textvariable=self.group_var).pack(fill="x")
-        else:
-            self.new_box.configure(height=1)  # an emptied frame keeps its old height
+            fields.append(("Group name", self.group_var))
+        fields.append(("In a new menu (optional)", self.menu_var))
+        for index, (label, var) in enumerate(fields):
+            wide = index == len(fields) - 1 and index % 2 == 0
+            cell = ttk.Frame(self.new_box)
+            cell.grid(
+                row=index // 2, column=index % 2, columnspan=2 if wide else 1, sticky="ew",
+                padx=px(0, 0) if wide else px(0, 6) if index % 2 == 0 else px(6, 0),
+            )
+            self._field(cell, label)
+            entry = ttk.Entry(cell, textvariable=var, width=8)
+            entry.pack(fill="x")
+            if var is self.menu_var:
+                Tooltip(entry, "Makes a menu here and puts the button in it. For a submenu write: Exports > Month end")
         # Only a button directly in a group takes a size.
         sized = place is None or place.new_group or place.container is None or place.container.element == "group"
-        if hasattr(self, "size_box"):
-            self.size_box.configure(state="readonly" if sized else "disabled")
+        self.size_box.configure(state="readonly" if sized else "disabled")
         if check:
             self._changed()
 
@@ -351,6 +367,7 @@ class PasteDialog:
                 size=next(k for k, v in _SIZES.items() if v == self.size_box.get()),
                 tip=self.tip,
                 icon=self.icon_picker.icon,
+                menu=self.menu_var.get(),
             )
         choices = [ps.Choice(r.piece, r.target_id, r.name.get().strip(), r.keep.get()) for r in self.rows]
         return PasteRequest(choices, button)

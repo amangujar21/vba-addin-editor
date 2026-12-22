@@ -129,7 +129,11 @@ Comments at the top of the code can fill in the form:
 ' Module: modSummary
 ```
 
-A tab or group that does not exist yet is added. `' UserForm: frmOptions` names
+The button can go into any group, menu or submenu, or into new ones: a longer
+path continues with menus (`' Group: Reports > Build > Exports > Month end`), and
+*In a new menu* in the window takes the same (`Exports > Month end`). What does not
+exist yet is added. The icon is a built-in one by name, or your own picture, pasted
+or from a file. `' UserForm: frmOptions` names
 the form a block of form code belongs to, `' Class: clsLedger` a class module.
 
 ## Several add-ins at once (tabs)

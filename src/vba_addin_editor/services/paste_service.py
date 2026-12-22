@@ -62,6 +62,7 @@ class Hints:
     size: str = ""
     tip: str = ""
     module: str = ""
+    menu: tuple[str, ...] = ()  # menus below the group, outermost first
 
 
 NO_HINTS = Hints()
@@ -121,6 +122,7 @@ class ButtonChoice:
     size: str = "large"
     tip: str = ""
     icon: icon_service.IconImage | None = None
+    menu: str = ""  # menus to go into below ``place``, made when missing: "Exports > Month end"
 
 
 @dataclass
@@ -151,7 +153,7 @@ _CLASS_HEADER = (
 )
 _VB_NAME_RE = re.compile(r'^\s*Attribute\s+VB_Name\s*=\s*"([^"]+)"', re.IGNORECASE | re.MULTILINE)
 _HINT_RE = re.compile(
-    r"^[ \t]*'[ \t]*(Button|Tab|Group|Icon|Size|Tip|Module|Class|UserForm)[ \t]*:[ \t]*(\S.*?)[ \t]*$",
+    r"^[ \t]*'[ \t]*(Button|Tab|Group|Menu|Icon|Size|Tip|Module|Class|UserForm)[ \t]*:[ \t]*(\S.*?)[ \t]*$",
     re.IGNORECASE | re.MULTILINE,
 )
 _IMAGE_RE = re.compile(r"^[A-Za-z]\w*$")
@@ -216,6 +218,11 @@ def _procedures(mod: _Module) -> list[tuple[str, str, bool]]:
     ]
 
 
+def menu_names(path: str) -> list[str]:
+    """The names in a path such as ``Reports > Build``."""
+    return [name.strip() for name in re.split(r"[>›]", path) if name.strip()]
+
+
 def _hints(code: str, first_proc: int) -> tuple[Hints, str, str]:
     """The hints, and the names ``' UserForm:`` and ``' Class:`` give."""
     values: dict[str, str] = {}
@@ -223,9 +230,11 @@ def _hints(code: str, first_proc: int) -> tuple[Hints, str, str]:
         if match.start() < first_proc:
             values.setdefault(match.group(1).casefold(), match.group(2))
     group, tab = values.get("group", ""), values.get("tab", "")
-    parts = [p.strip() for p in re.split(r"[>›]", group) if p.strip()]
+    parts = menu_names(group)
+    below = menu_names(values.get("menu", ""))
     if len(parts) > 1:
-        tab, group = tab or parts[0], parts[-1]
+        # Tab > Group > Menu > Submenu
+        tab, group, below = tab or parts[0], parts[1], [*parts[2:], *below]
     image = values.get("icon", "")
     size = values.get("size", "").casefold()
     hints = Hints(
@@ -236,6 +245,7 @@ def _hints(code: str, first_proc: int) -> tuple[Hints, str, str]:
         size={"large": "large", "small": "normal", "normal": "normal"}.get(size, ""),
         tip=values.get("tip", ""),
         module=values.get("module", ""),
+        menu=tuple(below),
     )
     return hints, values.get("userform", ""), values.get("class", "")
 
@@ -880,8 +890,47 @@ def places(draft: DocumentDraft, hints: Hints = NO_HINTS) -> tuple[list[Place], 
             None,
         )
         if exact is not None:
-            return out, exact
+            best = exact + 1
+    # As deep into the wanted menus as there are.
+    for depth in range(len(hints.menu), 0, -1):
+        path = [n.casefold() for n in (*([hints.group] if group else []), *hints.menu[:depth])]
+        for k, place in enumerate(out):
+            names = [n.casefold() for n in place.display.split(" › ")]
+            if not place.new_group and names[-len(path) :] == path and (not tab or names[0] == tab):
+                return out, k
     return out, abs(best) - 1 if best else 0
+
+
+def menus_to_make(hints: Hints, place: Place) -> str:
+    """The wanted menus ``place`` does not reach yet, as ``ButtonChoice.menu`` takes them."""
+    names = [] if place.new_group else [n.casefold() for n in place.display.split(" › ")]
+    for depth in range(len(hints.menu), 0, -1):
+        if names[-depth:] == [n.casefold() for n in hints.menu[:depth]]:
+            return " > ".join(hints.menu[depth:])
+    return " > ".join(hints.menu)
+
+
+def _into_menus(part, container: rs.RibbonContainer, choice: ButtonChoice, ids: set[str]) -> rs.RibbonContainer:
+    """The innermost of ``choice.menu`` below ``container``; menus that are not there are made."""
+    for name in menu_names(choice.menu):
+        wanted = f"{container.display} › {name}".casefold()
+        found = next(
+            (c for c in rs.find_containers(part.text or "", part.path)
+             if c.element == "menu" and c.display.casefold() == wanted), None,
+        )
+        if found is None:
+            menu_id = rs.unique_control_id(ids, name, "mnu")
+            ids.add(menu_id)
+            # A large menu without a picture is an empty square.
+            image = "" if choice.icon is not None else choice.image_mso.strip()
+            size = (choice.size if image else "normal") if container.element == "group" else ""
+            block = rs.build_menu_xml(
+                control_id=menu_id, label=name, image_mso=image, size=size, indent=container.child_indent
+            )
+            part.text = rs.insert_into_container(part.text or "", container, block)[0]
+            found = next(c for c in rs.find_containers(part.text, part.path) if c.control_id == menu_id)
+        container = found
+    return container
 
 
 def _add_button(draft: DocumentDraft, piece: Piece, callback: str, choice: ButtonChoice, done: Applied) -> None:
@@ -911,6 +960,7 @@ def _add_button(draft: DocumentDraft, piece: Piece, callback: str, choice: Butto
             part.text, _at, _n = rs.insert_child(part.text or "", parent, block)
             container = next(c for c in rs.find_containers(part.text, part.path) if c.control_id == group_id)
             ids.add(group_id)
+    container = _into_menus(part, container, choice, ids)
     element = rs.build_button_xml(
         control_id=rs.unique_control_id(ids, piece.main),
         label=choice.label.strip() or rs.suggested_label(piece.main),
