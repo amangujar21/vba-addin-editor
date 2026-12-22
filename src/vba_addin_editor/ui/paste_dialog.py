@@ -42,9 +42,15 @@ class _Row:
     """The choices for one piece."""
 
     def __init__(self, master: tk.Misc, draft: DocumentDraft, piece: ps.Piece) -> None:
-        self.piece = piece
+        self.found = self.piece = piece  # as it was read, and as the user chose
+        # Only the user can tell some class modules from standard ones: both are offered.
+        other = {ps.STANDARD: ps.CLASS, ps.CLASS: ps.STANDARD}.get(piece.kind)
+        self.kinds = [piece.kind, other] if other else [piece.kind]
         self.targets = [
-            m for m in draft.modules if not m.is_deleted and ps.module_kind(m) == piece.kind
+            m
+            for kind in self.kinds
+            for m in draft.modules
+            if not m.is_deleted and ps.module_kind(m) == kind
         ]
         target = next((m for m in self.targets if m.id == piece.target_id), None)
         self.target_id = target.id if target is not None else None
@@ -72,10 +78,6 @@ class PasteDialog:
         win.minsize(*theme.window_size(760, 520, fit=win))
         self.rows = [_Row(win, draft, piece) for piece in plan.pieces]
         self.current = self.rows[0]
-        # The one button this paste can add: for the first macro that has none yet.
-        self.button_row = next(
-            (r for r in self.rows if ps.can_have_button(r.piece) and not ps.existing_button(draft, r.piece)), None
-        )
 
         # Header, footer and notes are packed before the expanding body.
         head = ttk.Frame(win, padding=px(20, 14, 20, 12))
@@ -113,16 +115,9 @@ class PasteDialog:
             self.list.selection_set("0")
             self.list.bind("<<TreeviewSelect>>", lambda _e: self._on_row())
         self._build_target(left)
-        if self.button_row is not None:
-            self._build_button(left, self.button_row.piece)
-        else:
-            self.button_var = tk.BooleanVar(master=win, value=False)
-            label = next((ps.existing_button(draft, r.piece) for r in self.rows if ps.can_have_button(r.piece)), None)
-            if label:
-                ttk.Label(
-                    left, text=f'Its ribbon button "{label}" stays as it is.', style="Faint.TLabel",
-                    wraplength=px(FORM_WIDTH - 40), justify="left",
-                ).pack(anchor="w", pady=px(16, 0))
+        self.button_area = ttk.Frame(left)
+        self.button_area.pack(fill="x")
+        self._build_button_area()
 
         right = ttk.Frame(body, style="Editor.TFrame")
         right.pack(side="left", fill="both", expand=True)
@@ -150,6 +145,25 @@ class PasteDialog:
         self.name_frame = ttk.Frame(left)
         self.name_frame.pack(fill="x")
         self.keep_check = ttk.Checkbutton(left, text="", command=self._changed)
+
+    def _build_button_area(self) -> None:
+        for child in self.button_area.winfo_children():
+            child.destroy()
+        self.button_area.configure(height=1)  # an emptied frame keeps its old height
+        # The one button this paste can add: for the first macro that has none yet.
+        self.button_row = next(
+            (r for r in self.rows if ps.can_have_button(r.piece) and not ps.existing_button(self.draft, r.piece)), None
+        )
+        if self.button_row is not None:
+            self._build_button(self.button_area, self.button_row.piece)
+            return
+        self.button_var = tk.BooleanVar(master=self.win, value=False)
+        label = next((ps.existing_button(self.draft, r.piece) for r in self.rows if ps.can_have_button(r.piece)), None)
+        if label:
+            ttk.Label(
+                self.button_area, text=f'Its ribbon button "{label}" stays as it is.', style="Faint.TLabel",
+                wraplength=px(FORM_WIDTH - 40), justify="left",
+            ).pack(anchor="w", pady=px(16, 0))
 
     def _build_button(self, left: ttk.Frame, piece: ps.Piece) -> None:
         hints = piece.hints
@@ -236,19 +250,29 @@ class PasteDialog:
         return next((m for m in row.targets if m.id == row.target_id), None)
 
     def set_target(self, index: int) -> None:
-        """Choose a new module (0) or one of the add-in's for the piece shown."""
+        """Choose a new module (of each of ``row.kinds``) or, after those, one of ``row.targets``."""
         row = self.current
-        row.target_id = None if index <= 0 else row.targets[index - 1].id
-        target = self._target(row)
+        new = len(row.kinds)
+        target = row.targets[index - new] if index >= new else None
+        row.target_id = target.id if target is not None else None
+        kind = ps.module_kind(target) if target is not None else row.kinds[max(index, 0)]
+        if kind != row.piece.kind:
+            row.piece = ps.as_kind(self.draft, row.found, kind)
+            row.name.set(row.piece.name)
+            if self.list is not None:
+                self.list.item(str(self.rows.index(row)), values=(row.piece.title, _KIND_NAMES[kind]))
+            self._build_button_area()
         row.keep.set(target is not None and ps.keep_by_default(self.draft, target, row.piece.code))
         self._show_row()
         self._changed()
 
     def _show_row(self) -> None:
         row = self.current
-        self.target_box.configure(values=[_NEW[row.piece.kind], *(m.current_name for m in row.targets)])
+        self.target_box.configure(values=[*(_NEW[k] for k in row.kinds), *(m.current_name for m in row.targets)])
         target = self._target(row)
-        self.target_box.current(0 if target is None else 1 + row.targets.index(target))
+        self.target_box.current(
+            row.kinds.index(row.piece.kind) if target is None else len(row.kinds) + row.targets.index(target)
+        )
         for child in self.name_frame.winfo_children():
             child.destroy()
         self.keep_check.pack_forget()
@@ -257,6 +281,11 @@ class PasteDialog:
             entry = ttk.Entry(self.name_frame, textvariable=row.name)
             entry.pack(fill="x")
             entry.bind("<KeyRelease>", lambda _e: self._changed(), add=True)
+            if row.piece.unsure:
+                ttk.Label(
+                    self.name_frame, style="Faint.TLabel", wraplength=px(FORM_WIDTH - 40), justify="left",
+                    text="If this is a class module, choose New class module above.",
+                ).pack(anchor="w", pady=px(8, 0))
         else:
             self.name_frame.configure(height=1)
             left_out = ps.only_in_target(target, row.piece.code)

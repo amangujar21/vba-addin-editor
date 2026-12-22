@@ -107,8 +107,13 @@ whole module, not a part of it:
   into the form that has it. A copied page with several code blocks brings the
   macro and its forms in one go.
 
+- **Class modules** are recognised by what only a class can hold (properties,
+  `WithEvents`, `Class_Initialize`), by their name in a heading or a `' Class:`
+  comment, or by how the macro uses them (`New clsLedger`). Code that says none of
+  this could be either: choose **New class module** under *Goes into*.
+
 Before anything changes it says what looks wrong: code that is cut off (refused),
-an `If` without `End If`, a procedure or form the add-in does not have, a name two
+an `If` without `End If`, a procedure, class or form the add-in does not have, a name two
 modules share, a helper other modules use that became Private, characters VBA
 cannot store, and edits made here since the last paste. It does not compile the
 code. The paste is one Undo step and nothing is written until you save.
@@ -125,7 +130,7 @@ Comments at the top of the code can fill in the form:
 ```
 
 A tab or group that does not exist yet is added. `' UserForm: frmOptions` names
-the form a block of form code belongs to.
+the form a block of form code belongs to, `' Class: clsLedger` a class module.
 
 ## Several add-ins at once (tabs)
 

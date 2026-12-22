@@ -410,6 +410,115 @@ def test_a_class_and_an_exported_file(draft):
     assert make_service().save_addin(draft).kind == "success"
 
 
+RUNS = """Option Explicit
+Public Sub Run_RibbonCallback(control As IRibbonControl)
+    RunIt
+End Sub
+Public Sub RunIt()
+    Dim ledger As clsLedger
+    Set ledger = New clsLedger
+    %s
+End Sub
+"""
+CLASSES = {
+    "property": (
+        "ledger.Add 5: MsgBox ledger.Total",
+        ("Private mTotal As Double\n\nPublic Property Get Total() As Double\n    Total = mTotal\nEnd Property\n\n"
+        "Public Sub Add(ByVal amount As Double)\n    mTotal = mTotal + amount\nEnd Sub\n"),
+    ),
+    "methods": (
+        "With ledger\n        .Clear\n        MsgBox .Count\n    End With",
+        (
+            "Private mItems As Collection\n\nPublic Sub Clear()\n    Set mItems = New Collection\nEnd Sub\n\n"
+            "Public Function Count() As Long\n    Count = mItems.Count\nEnd Function\n"
+        ),
+    ),
+    "fields": ("ledger.Amount = 5", "Option Explicit\nPublic Name As String\nPublic Amount As Double\n"),
+}
+
+
+@pytest.mark.parametrize("style", CLASSES)
+def test_a_class_is_known_by_how_the_macro_uses_it(draft, style):
+    use, code = CLASSES[style]
+    macro = RUNS % use
+    page = f"```vba\n{macro}```\n\n```vba\n{code}```\n"
+    plan = ps.plan_paste(draft, page)
+    assert [(p.kind, p.name) for p in plan.pieces] == [(ps.STANDARD, "modRunIt"), (ps.CLASS, "clsLedger")]
+    assert ps.problems(draft, choose(plan)) == []
+
+    # One after the other: the first paste says what is missing, the second fills it in.
+    first = ps.plan_paste(draft, macro)
+    assert any("clsLedger is not in this add-in yet" in p for p in ps.problems(draft, choose(first)))
+    paste(draft, macro)
+    (second,) = ps.plan_paste(draft, code).pieces
+    assert (second.kind, second.name) == (ps.CLASS, "clsLedger")
+    made = paste(draft, code).module_ids[0]
+    assert ps.plan_paste(draft, page).pieces[1].target_id == made
+    assert make_service().save_addin(draft).kind == "success"
+
+
+@pytest.mark.parametrize(
+    "page",
+    [
+        "' Class: clsBox\nPublic Width As Double\n",
+        "## clsBox (Class module)\n```vba\nPublic Width As Double\n```\n",
+        "**Class module: `clsBox`**\n```vba\nPublic Width As Double\n```\n",
+        "### clsBox\n```vba\nPublic Width As Double\n```\n",
+    ],
+)
+def test_a_class_named_in_a_comment_or_heading(draft, page):
+    (piece,) = ps.plan_paste(draft, page).pieces
+    assert (piece.kind, piece.name) == (ps.CLASS, "clsBox")
+
+
+def test_a_page_as_the_notion_skill_writes_it(draft):
+    page = (
+        "Totals the ledger.\n\n```visual basic\n' Button: Run it\n' Group: Reports > Build\n' Tip: Totals\n"
+        + RUNS % "ledger.Amount = 5\n    frmAsk.Show"
+        + "```\n\n## clsLedger (Class module)\n\n```visual basic\n' Class: clsLedger\nOption Explicit\nPublic Amount As Double\n"
+        "```\n\n## frmAsk (UserForm)\n\n```visual basic\n' UserForm: frmAsk\nOption Explicit\n"
+        "Private WithEvents btnOk As MSForms.CommandButton\n\nPrivate Sub btnOk_Click()\n    Me.Hide\nEnd Sub\n```\n"
+    )
+    plan = ps.plan_paste(draft, page)
+    assert [(p.kind, p.name) for p in plan.pieces] == [
+        (ps.STANDARD, "modRunIt"), (ps.CLASS, "clsLedger"), (ps.FORM, "frmAsk"),
+    ]
+    assert plan.pieces[0].hints.button == "Run it" and ps.problems(draft, choose(plan)) == []
+    # Each block copied alone is known too, by its first line.
+    blocks = [b.split("\n", 1)[1] for b in page.split("```")[1::2]]
+    assert [ps.plan_paste(draft, b).pieces[0].name for b in blocks] == ["modRunIt", "clsLedger", "frmAsk"]
+    paste(draft, page)
+    assert make_service().save_addin(draft).kind == "success"
+
+
+def test_a_helper_module_is_not_taken_for_a_class(draft):
+    helper = "Private mLast As Long\n\nPublic Function Total(n As Long) As Long\n    mLast = n\n    Total = n\nEnd Function\n"
+    page = f"```vba\n{RUNS % 'ledger.Total 1: MsgBox Total(2)'}```\n```vba\n{helper}```\n"
+    assert [p.kind for p in ps.plan_paste(draft, page).pieces] == [ps.STANDARD, ps.STANDARD]
+    (alone,) = ps.plan_paste(draft, helper).pieces
+    assert alone.kind == ps.STANDARD and alone.unsure
+    assert not ps.plan_paste(draft, MACRO).pieces[0].unsure
+
+
+def test_library_classes_are_not_missed(draft):
+    code = RUNS.replace("clsLedger", "Collection") % "ledger.Add New Scripting.Dictionary: ledger.Add New RegExp"
+    assert ps.problems(draft, choose(ps.plan_paste(draft, code))) == []
+
+
+def test_a_predeclared_class_stays_one(draft):
+    text = (
+        "VERSION 1.0 CLASS\nBEGIN\n  MultiUse = -1  'True\nEND\n"
+        'Attribute VB_Name = "clsApp"\nAttribute VB_PredeclaredId = True\n'
+        "Option Explicit\n\nPublic Function Title() As String\n    Title = \"x\"\nEnd Function\n"
+    )
+    paste(draft, text)
+    assert make_service().save_addin(draft).kind == "success"
+    again = DocumentService(adapter()).open(draft.baseline.path).find_current("clsApp")
+    saved = DocumentService(adapter()).open(draft.baseline.path).baseline.modules
+    header = next(m.hidden_header for m in saved if m.original_name == "clsApp")
+    assert "VB_PredeclaredId = True" in header and again.body.startswith("Option Explicit")
+
+
 def test_edits_made_here_since_the_last_paste_are_noticed(draft):
     path = draft.baseline.path
     module = draft.module_by_id(paste(draft, MACRO).module_ids[0])

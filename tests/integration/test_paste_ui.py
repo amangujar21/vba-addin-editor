@@ -190,7 +190,7 @@ def test_no_button_when_unticked(window, monkeypatch, clipboard):
 def test_choosing_another_module_keeps_its_own_code(window, monkeypatch, clipboard):
     def act(dialog):
         names = [m.current_name for m in dialog.current.targets]
-        dialog.set_target(1 + names.index("Module1"))
+        dialog.set_target(len(dialog.current.kinds) + names.index("Module1"))
         assert dialog.current.keep.get()
         assert "Hello" in dialog.keep_check.cget("text")
 
@@ -215,6 +215,52 @@ def test_a_page_with_a_form_lists_both(window, monkeypatch, clipboard):
     clipboard(window, page)
     window.paste_macro()
     assert window.draft.is_form(window.draft.find_current("frmAsk"))
+
+
+COUNTER = """Option Explicit
+Private mCount As Long
+
+Public Sub Clear()
+    mCount = 0
+End Sub
+"""
+
+
+def test_a_class_only_the_user_can_tell(window, monkeypatch, clipboard):
+    def act(dialog):
+        # Nothing in this code says class: it is offered as a module, with the choice beside it.
+        assert dialog.current.piece.unsure and dialog.button_row is dialog.current
+        assert dialog.target_box.cget("values")[:2] == ("New module", "New class module")
+        dialog.set_target(1)
+        assert dialog.current.name.get() == "clsClear" and dialog.button_row is None
+        dialog.set_target(0)
+        assert dialog.current.name.get() == "modClear" and dialog.button_row is dialog.current
+        dialog.set_target(1)
+        dialog.current.name.set("clsCounter")
+
+    seen = drive(monkeypatch, act)
+    before = rs.ribbon_parts(window.draft)[0].text
+    clipboard(window, COUNTER)
+    window.paste_macro()
+    made = window.draft.find_current("clsCounter")
+    assert pst.module_kind(made) == pst.CLASS and rs.ribbon_parts(window.draft)[0].text == before
+
+    drive(monkeypatch)
+    clipboard(window, COUNTER.replace("= 0", "= 1"))
+    window.paste_macro()
+    assert "= 1" in made.body and len(seen) == 1
+    window.undo()
+    window.undo()
+    assert window.draft.find_current("clsCounter") is None
+
+
+def test_a_macro_and_its_class_from_one_page(window, monkeypatch, clipboard):
+    macro = CODE.replace("    MsgBox Twice(2)", "    Dim c As New clsCounter\n    c.Clear\n    MsgBox Twice(2)")
+    drive(monkeypatch, lambda dialog: [dialog.check(), dialog.notes == [] or pytest.fail(str(dialog.notes))])
+    clipboard(window, f"```vba\n{macro}```\n\n```vba\n{COUNTER}```\n")
+    window.paste_macro()
+    assert pst.module_kind(window.draft.find_current("clsCounter")) == pst.CLASS
+    assert make_service().save_addin(window.draft).kind == "success"
 
 
 def test_a_file_without_a_ribbon(root, tmp_path, monkeypatch, clipboard):

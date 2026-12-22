@@ -12,7 +12,7 @@ import difflib
 import hashlib
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from vba_addin_editor.adapters.source_codec import split_attribute_header
@@ -78,6 +78,8 @@ class Piece:
     callback: str = ""  # its ribbon callback, when the code has one
     hints: Hints = NO_HINTS
     target_id: str | None = None  # the module holding an earlier version
+    unsure: bool = False  # looks as much like a class module: the user should choose
+    predeclared: bool = False  # an exported class whose name is also an object (VB_PredeclaredId)
 
     @property
     def title(self) -> str:
@@ -135,9 +137,21 @@ class Applied:
 _FENCE_RE = re.compile(r"^[ \t]*```[^\n]*\n(.*?)(?:^[ \t]*```[ \t]*$|\Z)", re.MULTILINE | re.DOTALL)
 _HEADING_RE = re.compile(r"^[ \t]*(?:#{1,6}[ \t]+|\*\*)(.+?)(?:\*\*)?[ \t]*$", re.MULTILINE)
 _FORM_HEADING_RE = re.compile(r"([A-Za-z]\w*)\W*\(\s*user\s*form\s*\)", re.IGNORECASE)
+_NAMED_FORM = r"([A-Za-z]\w*)\W*\(\s*%s\s*\)"
+_CLASS_HEADING_RE = re.compile(
+    _NAMED_FORM % r"class(?:\s*module)?" + r"|\bclass(?:\s*module)?\s*[:\-\u2013\u2014]\W*([A-Za-z]\w*)|\b(cls[A-Z]\w*)", re.IGNORECASE
+)
+_MODULE_HEADING_RE = re.compile(_NAMED_FORM % r"(?:standard\s*)?module", re.IGNORECASE)
+_PREDECLARED_RE = re.compile(r"^\s*Attribute\s+VB_PredeclaredId\s*=\s*True", re.IGNORECASE | re.MULTILINE)
+_CLASS_HEADER = (
+    'Attribute VB_Name = "{name}"\n'
+    'Attribute VB_Base = "0{{FCFB3D2A-A0FA-1068-A738-08002B3371B5}}"\n'
+    "Attribute VB_GlobalNameSpace = False\nAttribute VB_Creatable = False\n"
+    "Attribute VB_PredeclaredId = True\nAttribute VB_Exposed = False"
+)
 _VB_NAME_RE = re.compile(r'^\s*Attribute\s+VB_Name\s*=\s*"([^"]+)"', re.IGNORECASE | re.MULTILINE)
 _HINT_RE = re.compile(
-    r"^[ \t]*'[ \t]*(Button|Tab|Group|Icon|Size|Tip|Module|UserForm)[ \t]*:[ \t]*(\S.*?)[ \t]*$",
+    r"^[ \t]*'[ \t]*(Button|Tab|Group|Icon|Size|Tip|Module|Class|UserForm)[ \t]*:[ \t]*(\S.*?)[ \t]*$",
     re.IGNORECASE | re.MULTILINE,
 )
 _IMAGE_RE = re.compile(r"^[A-Za-z]\w*$")
@@ -202,7 +216,8 @@ def _procedures(mod: _Module) -> list[tuple[str, str, bool]]:
     ]
 
 
-def _hints(code: str, first_proc: int) -> tuple[Hints, str]:
+def _hints(code: str, first_proc: int) -> tuple[Hints, str, str]:
+    """The hints, and the names ``' UserForm:`` and ``' Class:`` give."""
     values: dict[str, str] = {}
     for match in _HINT_RE.finditer(code):
         if match.start() < first_proc:
@@ -222,14 +237,16 @@ def _hints(code: str, first_proc: int) -> tuple[Hints, str]:
         tip=values.get("tip", ""),
         module=values.get("module", ""),
     )
-    return hints, values.get("userform", "")
+    return hints, values.get("userform", ""), values.get("class", "")
 
 
-def _kind_of(header: str, mod: _Module, heading: str) -> str:
+def _kind_of(header: str, mod: _Module, heading: str) -> tuple[str, bool]:
+    """The kind of module this code belongs in, and whether the code itself leaves no doubt."""
     names = [name.casefold() for name, *_ in _procedures(mod)]
-    in_comment = any(m.group(1).casefold() == "userform" for m in _HINT_RE.finditer(mod.body))
-    if in_comment or _FORM_HEADING_RE.search(heading) or any(n.startswith("userform_") for n in names):
-        return FORM
+    first = next((i.code_start for i in mod.items if i.kind == "proc"), len(mod.body))
+    said = {m.group(1).casefold() for m in _HINT_RE.finditer(mod.body) if m.start() < first}
+    if "userform" in said or _FORM_HEADING_RE.search(heading) or any(n.startswith("userform_") for n in names):
+        return FORM, True
     if any(n.startswith(("workbook_", "worksheet_")) for n in names):
         raise PasteError(
             "This is code for ThisWorkbook or for a worksheet (it has "
@@ -239,20 +256,113 @@ def _kind_of(header: str, mod: _Module, heading: str) -> str:
     words = {_word(t) for item in mod.items if item.kind != "proc" for t in _tokens(mod, item)}
     if (
         "VERSION " in header
+        or "class" in said
         or "class_initialize" in names
         or "class_terminate" in names
         or words & {"withevents", "implements"}
         or any(n.what == "event" for item in mod.items for n in item.names.values())
     ):
-        return CLASS
+        return CLASS, True
     if any(_word(t) == "me" and not _is_op(mod.toks[k - 1] if k else None, ".") for k, t in enumerate(mod.toks)):
         # Only a form or a class can say Me; a form has the events of its controls.
-        return FORM if any(n.endswith(_CONTROL_EVENTS) for n in names) else CLASS
-    return STANDARD
+        return (FORM if any(n.endswith(_CONTROL_EVENTS) for n in names) else CLASS), True
+    callback = any(public and rs.is_ribbon_ready(signature) for _n, signature, public in _procedures(mod))
+    if callback or "module" in said or _MODULE_HEADING_RE.search(heading):
+        return STANDARD, True
+    if _CLASS_HEADING_RE.search(heading):
+        return CLASS, True
+    return STANDARD, False
+
+
+def _has_property(mod: _Module) -> bool:
+    return any(re.search(r"\bproperty\b", signature, re.IGNORECASE) for _n, signature, _p in _procedures(mod))
+
+
+def _holds_state(mod: _Module) -> bool:
+    """Variables outside its procedures: what a class has, and few macros do."""
+    return any(n.what == "var" for item in mod.items if item.kind != "proc" for n in item.names.values())
+
+
+def _public_names(mod: _Module) -> set[str]:
+    return {key for item in mod.items for key, name in item.names.items() if name.public}
+
+
+def _class_uses(mods: list[_Module]) -> dict[str, tuple[str, set[str]]]:
+    """Classes this code makes with ``New``: casefolded name -> (name, members used on them)."""
+    made: dict[str, str] = {}
+    used: dict[str, set[str]] = {}
+    for mod in mods:
+        toks = mod.toks
+        types: dict[str, str] = {}  # variable -> class
+        for k, tok in enumerate(toks):
+            word = _word(tok)
+            if word not in ("as", "new") or k + 1 >= len(toks):
+                continue
+            at = k + 2 if word == "as" and _word(toks[k + 1]) == "new" else k + 1
+            if at >= len(toks) or toks[at].kind != "id":
+                continue
+            if at + 1 < len(toks) and _is_op(toks[at + 1], "."):
+                continue  # a library's class: Scripting.Dictionary
+            name = toks[at].text
+            if word == "new" or at == k + 2:
+                made.setdefault(name.casefold(), name)
+            before = toks[k - 1] if k else None
+            if word == "new" and _is_op(before, "=") and k > 1:
+                before = toks[k - 2]  # Set x = New clsLedger
+            if before is not None and before.kind == "id" and _word(before) != "as":
+                types.setdefault(before.text.casefold(), name.casefold())
+        blocks: list[str] = []  # the class of each open With, or ""
+        for k, tok in enumerate(toks):
+            word = _word(tok)
+            before = toks[k - 1] if k else None
+            if word == "with" and not _is_op(before, "."):
+                if _word(before) == "end" if before is not None else False:
+                    if blocks:
+                        blocks.pop()
+                    continue
+                rest = toks[k + 1 : k + 4]
+                fresh = bool(rest) and _word(rest[0]) == "new"
+                rest = rest[1:] if fresh else rest
+                alone = bool(rest) and rest[0].kind == "id" and (len(rest) == 1 or rest[1].kind == "nl")
+                key = rest[0].text.casefold() if alone else ""
+                blocks.append(key if fresh else types.get(key, ""))
+            elif _is_op(tok, ".") and k + 1 < len(toks) and toks[k + 1].kind == "id":
+                joined = before is not None and before.end == tok.start
+                if joined and before is not None and before.kind == "id":
+                    owner = "" if k > 1 and _is_op(toks[k - 2], ".") else types.get(before.text.casefold(), "")
+                elif joined and _is_op(before, ")"):
+                    owner = ""
+                else:
+                    owner = blocks[-1] if blocks else ""
+                if owner:
+                    used.setdefault(owner, set()).add(toks[k + 1].text.casefold())
+    return {key: (name, used.get(key, set())) for key, name in made.items()}
+
+
+def _used_directly(mod: _Module, others: list[_Module]) -> bool:
+    """Whether other code calls this module's procedures as a macro's are: without an object."""
+    own = {name.casefold() for name, _s, public in _procedures(mod) if public}
+    for other in others:
+        foreign = own - set(other.by_name) - _declared(other)
+        for k, tok in enumerate(other.toks):
+            if tok.kind == "id" and tok.text.casefold() in foreign and not _is_op(other.toks[k - 1] if k else None, "."):
+                return True
+    return False
+
+
+def _class_made(mod: _Module, uses: dict[str, tuple[str, set[str]]]) -> str:
+    """The class in ``uses`` whose members, all of them, are in this code; or ""."""
+    names = _public_names(mod)
+    fits = [(len(members), name) for name, members in uses.values() if members and members <= names]
+    return max(fits)[1] if fits else ""
 
 
 def _tokens(mod: _Module, item) -> list[_Tok]:
     return [mod.toks[k] for k in mod.token_range(item.start, item.end)]
+
+
+def _first_word(mod: _Module, item) -> str:
+    return next((_word(t) for t in _tokens(mod, item) if t.kind != "nl"), "")
 
 
 def _main_and_callback(mod: _Module) -> tuple[str, str]:
@@ -281,12 +391,34 @@ def _main_and_callback(mod: _Module) -> tuple[str, str]:
     return next((n for n in plain if n.casefold() not in used), plain[0] if plain else ""), ""
 
 
-def _free_name(draft: DocumentDraft, wanted: str, taken: set[str], fallback: str) -> str:
+def _module_name(hints: Hints, given: str, main: str) -> tuple[str, str]:
+    """(wanted, fallback) name of a new standard module."""
+    if re.match(r"module\d*$", given, re.IGNORECASE):
+        given = ""  # what the VBA editor calls any module
+    return hints.module or given or (f"mod{main}" if main else ""), "Module1"
+
+
+def as_kind(draft: DocumentDraft, piece: Piece, kind: str) -> Piece:
+    """``piece`` as a standard module or a class module, whichever the user chose."""
+    if kind == piece.kind or FORM in (kind, piece.kind):
+        return piece
+    if kind == CLASS:
+        stem = piece.name[3:] if piece.name.startswith("mod") else ""
+        name = _free_name(draft, f"cls{stem}" if stem else "Class1", "Class1", set())
+        return replace(piece, kind=CLASS, name=name, main="", callback="", unsure=False)
+    main, callback = _main_and_callback(_module("", STANDARD, piece.code))
+    name = _free_name(draft, *_module_name(piece.hints, "", main), set())
+    return replace(piece, kind=STANDARD, name=name, main=main, callback=callback, unsure=False, predeclared=False)
+
+
+def _free_name(draft: DocumentDraft, wanted: str, fallback: str, taken: set[str]) -> str:
     stem = re.sub(r"\W", "", wanted, flags=re.ASCII)
     if not re.match(r"[A-Za-z]", stem) or stem.casefold() in VBA_RESERVED:
         stem = fallback
-    stem = stem[:28]
-    n, name = 2, stem
+    name = stem = stem[:28]
+    n = 2
+    if stem == fallback:
+        stem = stem.rstrip("0123456789")  # Module1, Module2, not Module12
     while name.casefold() in taken or validate_module_name(name, draft):
         name, n = f"{stem}{n}", n + 1
     return name
@@ -309,8 +441,10 @@ def _wanted_forms(mods: list[_Module], known: set[str]) -> list[str]:
     return [name for key, name in found.items() if key not in declared]
 
 
-def _same_macro(draft: DocumentDraft, piece_mod: _Module, kind: str, main: str, callback: str) -> str | None:
-    """The module of ``draft`` that holds an earlier version of this code."""
+def _same_macro(
+    draft: DocumentDraft, piece_mod: _Module, kind: str, main: str, callback: str
+) -> tuple[int, int, str] | None:
+    """(sure, procedures shared, id) of the module of ``draft`` with an earlier version of this code."""
     own = {n.casefold() for n, *_ in _procedures(piece_mod)}
     if kind == FORM:
         own = {n for n in own if not n.startswith("userform_")}
@@ -327,7 +461,34 @@ def _same_macro(draft: DocumentDraft, piece_mod: _Module, kind: str, main: str, 
             rank = (int(sure), shared, module.id)
             if best is None or rank[:2] > best[:2]:
                 best = rank
-    return best[2] if best else None
+    return best
+
+
+@dataclass
+class _Raw:
+    """One block of pasted code before it is known where it goes."""
+
+    kind: str
+    sure: bool
+    body: str
+    heading: str
+    vb_name: str
+    mod: _Module
+    header: str
+
+
+def _decide(draft: DocumentDraft, one: _Raw, others: list[_Module], uses: dict[str, tuple[str, set[str]]]) -> None:
+    """Module or class, for code that could be either. Nothing in VBA tells them apart but how
+    they are used: a class's members are reached through an object made with ``New``."""
+    main, callback = _main_and_callback(one.mod)
+    module = _same_macro(draft, one.mod, STANDARD, main, callback)
+    known = _same_macro(draft, one.mod, CLASS, "", "")
+    if known and (module is None or known[1] > module[1]):
+        one.kind, one.sure = CLASS, True
+    elif module or _used_directly(one.mod, others):
+        one.sure = True
+    elif one.vb_name.casefold().startswith("cls") or _has_property(one.mod) or _class_made(one.mod, uses):
+        one.kind, one.sure = CLASS, True
 
 
 def plan_paste(draft: DocumentDraft, text: str) -> Plan:
@@ -335,40 +496,55 @@ def plan_paste(draft: DocumentDraft, text: str) -> Plan:
     text = clean(text)
     if not text.strip():
         raise PasteError("The clipboard has no text. Copy the macro's code first.")
-    raw: list[tuple[str, str, str, str, _Module]] = []  # kind, code, heading, VB_Name, model
+    raw: list[_Raw] = []
     for heading, block in _blocks(text):
         header, body = split_attribute_header(block.lstrip("\n"))
         body = body.strip("\n").rstrip() + "\n"
         mod = _module("", STANDARD, body)
         if not any(item.names for item in mod.items) or not any(
-            item.kind == "proc" or _word(_tokens(mod, item)[0]) in _DECLARES for item in mod.items if item.names
+            item.kind == "proc" or _first_word(mod, item) in _DECLARES for item in mod.items if item.names
         ):
             continue  # ribbon XML, plain text, an example formula
         problem = _cut_off(body)
         if problem:
             raise PasteError(problem)
         named = _VB_NAME_RE.search(header)
-        raw.append((_kind_of(header, mod, heading), body, heading, named.group(1) if named else "", mod))
+        kind, sure = _kind_of(header, mod, heading)
+        raw.append(_Raw(kind, sure, body, heading, named.group(1) if named else "", mod, header))
     if not raw:
         raise PasteError(
             "The clipboard has no VBA code. Copy the whole code block of the macro, then try again."
         )
 
     modules = {m.current_name.casefold(): m for m in draft.modules if not m.is_deleted}
-    wanted = _wanted_forms([r[4] for r in raw], set(modules))
-    if any(r[0] == FORM for r in raw):
+    mods = [r.mod for r in raw]
+    wanted = _wanted_forms(mods, set(modules))
+    uses = _class_uses(mods)
+    if any(r.kind == FORM or r.kind == CLASS or not r.sure for r in raw):
         project = _Project(draft)
-        wanted += [n for n in _wanted_forms(list(project.modules.values()), set(modules)) if n not in wanted]
+        rest = list(project.modules.values())
+        wanted += [n for n in _wanted_forms(rest, set(modules)) if n not in wanted]
+        # What the add-in still lacks: its macro may have been pasted before the class.
+        uses = {k: v for k, v in _class_uses(rest).items() if k not in modules} | uses
+    uses = {
+        key: found for key, found in uses.items()
+        if key not in _LIBRARY_CLASSES and (key not in modules or _module_kind(modules[key]) == CLASS)
+    }
+    for one in raw:
+        if not one.sure:
+            _decide(draft, one, [m for m in mods if m is not one.mod], uses)
 
     pieces: list[Piece] = []
     taken: set[str] = set()
-    for kind, body, heading, vb_name, mod in raw:
+    for one in raw:
+        kind, body, heading, vb_name, mod = one.kind, one.body, one.heading, one.vb_name, one.mod
         first = next((i.code_start for i in mod.items if i.kind == "proc"), len(body))
-        hints, form_hint = _hints(body, first)
+        hints, form_hint, class_hint = _hints(body, first)
         main = callback = ""
         if kind == STANDARD:
             main, callback = _main_and_callback(mod)
-        target = _same_macro(draft, mod, kind, main, callback)
+        earlier = _same_macro(draft, mod, kind, main, callback)
+        target = earlier[2] if earlier else None
         if kind == FORM:
             in_heading = _FORM_HEADING_RE.search(heading)
             name = form_hint or (in_heading.group(1) if in_heading else "") or vb_name
@@ -379,18 +555,28 @@ def plan_paste(draft: DocumentDraft, text: str) -> Plan:
                 target = None
             if not name:
                 name = next((n for n in wanted if n.casefold() not in taken), "")
-            name = _free_name(draft, name, taken, fs.default_form_name(draft))
+            name = _free_name(draft, name, fs.default_form_name(draft), taken)
         elif kind == CLASS:
-            known = modules.get(vb_name.casefold()) if vb_name else None
+            in_heading = _CLASS_HEADING_RE.search(heading)
+            said = class_hint or hints.module or next((g for g in (in_heading.groups() if in_heading else ()) if g), "")
+            name = said or vb_name or _class_made(mod, uses)
+            known = modules.get(name.casefold())
             if known is not None and _module_kind(known) == CLASS:
                 target = known.id
-            name = _free_name(draft, hints.module or vb_name, taken, "Class1")
+            elif said:
+                target = None  # another class that happens to have the same members
+            name = _free_name(draft, name, "Class1", taken)
         else:
-            generic = re.match(r"module\d*$", vb_name, re.IGNORECASE)
-            base = hints.module or ("" if generic else vb_name) or (f"mod{main}" if main else "")
-            name = _free_name(draft, base, taken, "Module1")
+            in_heading = _MODULE_HEADING_RE.search(heading)
+            name = _free_name(draft, *_module_name(hints, in_heading.group(1) if in_heading else vb_name, main), taken)
         taken.add(name.casefold())
-        pieces.append(Piece(kind, body, name, main, callback, hints, target))
+        pieces.append(
+            Piece(
+                kind, body, name, main, callback, hints, target,
+                unsure=kind == STANDARD and not one.sure and target is None and _holds_state(mod),
+                predeclared=kind == CLASS and _PREDECLARED_RE.search(one.header) is not None,
+            )
+        )
     # The macro first: it is what the paste is about.
     pieces.sort(key=lambda p: (p.kind != STANDARD, p.kind != CLASS))
     return Plan(tuple(pieces))
@@ -769,6 +955,8 @@ def apply_paste(draft: DocumentDraft, choices: list[Choice], button: ButtonChoic
                 module.body = code
             else:
                 module = _new_module(choice.name, code, piece.kind == STANDARD)
+                if piece.predeclared:
+                    module.hidden_header = _CLASS_HEADER.format(name=choice.name)
                 draft.modules.append(module)
         done.module_ids.append(module.id)
         if wants_button and button is not None:
@@ -955,6 +1143,13 @@ def _missing(draft: DocumentDraft, project: _Project, module_ids: list[str]) -> 
         names = list(calls.values())
         verb = "is" if len(names) == 1 else "are"
         out.append(f"{_listed(names)} {verb} used here but not found in this add-in. Check that the code is complete.")
+    classes = [
+        name for key, (name, _used) in _class_uses(mods).items()
+        if key not in project.modules and key not in _LIBRARY_CLASSES
+    ]
+    if classes:
+        verb, what = ("is", "that class module's") if len(classes) == 1 else ("are", "those class modules'")
+        out.append(f"{_listed(classes)} {verb} not in this add-in yet. Paste {what} code next.")
     forms = _wanted_forms(mods, set(project.modules))
     if forms:
         verb = "is" if len(forms) == 1 else "are"
@@ -962,6 +1157,15 @@ def _missing(draft: DocumentDraft, project: _Project, module_ids: list[str]) -> 
     return out
 
 
+# Classes of the libraries macros use, written without the library's name.
+_LIBRARY_CLASSES = frozenset(
+    re.split(r"\s+", """collection dictionary filesystemobject regexp dataobject stdfont stdpicture application
+    connection recordset command stream parameter catalog xmlhttp xmlhttp30 xmlhttp40 xmlhttp60 serverxmlhttp
+    serverxmlhttp30 serverxmlhttp40 serverxmlhttp60 domdocument domdocument30 domdocument40 domdocument60
+    freethreadeddomdocument60 xsltemplate60 winhttprequest internetexplorer htmldocument wshshell wshnetwork shell
+    shellwindows userform workbook worksheet chart mailitem document presentation arraylist cuiautomation
+    cuiautomation8""")
+)
 _STATEMENTS = frozenset(
     re.split(r"\s+", """if else elseif end for next do loop while wend with select case exit goto gosub return on resume dim redim static
     const set let get put open close print write input line name kill mkdir rmdir chdir chdrive filecopy setattr erase
