@@ -10,8 +10,10 @@ import pytest
 from conftest import build_port_source as build_source
 from conftest import build_xlam, build_xlam_with_ribbon
 from helpers import make_service
+from pyopenvba import ExcelFile
 from sheet_builders import build_sheet_source, build_template_source
 
+from vba_addin_editor.adapters.pyopenvba_adapter import PyOpenVBAAdapter
 from vba_addin_editor.services import port_service as ps
 from vba_addin_editor.services import ribbon_service as rs
 from vba_addin_editor.services.document_service import DocumentService
@@ -577,9 +579,13 @@ def test_the_dialog_fits_every_screen(window, monkeypatch, width: int, height: i
 @pytest.mark.real_stager
 def test_save_button_works_after_a_copy_that_brings_references(window, tmp_path: Path, monkeypatch):
     """The save's head start failed on added references, and Save did nothing at all."""
-    from test_export_references import CODE, REGEXP_REF, SCRIPTING_REF, _addin, _libids
-
-    source = DocumentService().open(_addin(tmp_path / "s" / "Words.xlam", {"WordTools": CODE}, [SCRIPTING_REF, REGEXP_REF]))
+    guids = {"Scripting": "{420B2830-E718-11CF-893D-00A0C9054228}", "VBScript_RegExp_55": "{3F4DACA7-160D-11D2-A8E9-00104B365C9F}"}
+    with ExcelFile.create_new(tmp_path / "Words.xlam") as host:
+        host.vba_project().add_module("WordTools", "Public Sub Count()\r\n    Dim d As New Scripting.Dictionary\r\nEnd Sub\r\n")
+        for name, guid in guids.items():
+            host.add_reference(name, guid, 1, 0, path=f"C:\\{name}.dll", description=name)
+        host.save()
+    source = DocumentService().open(tmp_path / "Words.xlam")
     tab = window.tabs[0]
     plan = ps.plan_export(source, tab.draft, [ps.ExportItem.of_module("WordTools")], suffix="_T")
     assert len(plan.draft.added_references) == 2 and window.apply_export(tab, plan)
@@ -591,7 +597,7 @@ def test_save_button_works_after_a_copy_that_brings_references(window, tmp_path:
     window.root.update()
     assert len(reviews) == 1 and window._last_result.kind == "success", window._last_result
     assert not window.draft.is_dirty()
-    assert {SCRIPTING_REF[1], REGEXP_REF[1]} <= set(_libids(tab.path))
+    assert set(guids.values()) <= {r.guid.upper() for r in PyOpenVBAAdapter().declared_references(tab.path) if r.guid}
 
 
 def test_a_failing_head_start_does_not_stop_the_save(window, monkeypatch, _no_hidden_errors):
