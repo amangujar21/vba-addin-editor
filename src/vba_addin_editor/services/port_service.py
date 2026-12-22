@@ -445,6 +445,9 @@ def _parse_items(body: str, toks: list[_Tok]) -> list[_Item]:
             if kind == "trivia":
                 pending = pending + [line] if body[line.start : line.end].strip() else []
                 continue
+            if kind == "attribute" and re.match(r"\s*Attribute\s+VB_\w+\s*=", body[line.start : line.end], re.IGNORECASE):
+                pending = []  # a leftover Attribute VB_Name = "...": it describes the module it is in
+                continue
             if kind == "attribute" and items:
                 items[-1].end = line.end  # e.g. Attribute gVar.VB_VarHelpID = -1
                 items[-1].last_line_start = line.start

@@ -397,3 +397,16 @@ def test_with_two_copies_one_is_updated_as_a_whole(tmp_path: Path):
     after = {m.current_name: m.body for m in _apply_save_reopen(target, plan).modules}
     changed = [n for n in after if after[n] != before.get(n)]
     assert after.keys() == before.keys() and len(changed) == 1 and '"v2"' in after[changed[0]], changed
+
+
+@pytest.mark.parametrize("head", ['Attribute VB_Name = "Calc"\nOption Explicit', 'Option Explicit\n\nAttribute VB_Name = "Calc"'])
+def test_a_leftover_module_name_line_stays_behind(tmp_path: Path, head: str):
+    """Code pasted from a .bas file can hold one; in the copy it would name the wrong module."""
+    source = _source(tmp_path / "a")
+    module = source.find_current("Calc")
+    module.body = module.body.replace("Option Explicit", head, 1)
+    items, _notes = ps.everything(source, target := _target(tmp_path / "t"))
+    here = _apply_save_reopen(target, _plan(source, target, *items))
+    assert "Attribute VB_Name" not in _body(here, "Calc") and "Option Explicit" in _body(here, "Calc")
+    items, _notes = ps.everything(source, here)  # as the dialog asks again
+    _nothing_changed(_plan(source, here, *items), here)
