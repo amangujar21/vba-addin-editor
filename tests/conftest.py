@@ -484,6 +484,7 @@ def _no_live_office(monkeypatch):
         return office_live.LiveState(office_live.host_of(path), loaded=False, error="off in tests")
 
     monkeypatch.setattr(office_live, "locate", locate)
+    monkeypatch.setattr(office_live, "user_in_excel", lambda: False)  # whatever is on this desktop
 
 
 @pytest.fixture(autouse=True)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 
 from conftest import build_xlam_with_ribbon
@@ -128,3 +129,38 @@ def test_incremental_xml_snapshot_matches_full_snapshot(tmp_path: Path):
 
     full = OoxmlPackageAdapter().snapshot_xml_parts(xlam.read_bytes())
     assert draft.baseline.xml_parts == full
+
+
+def test_save_uses_the_build_already_running_for_this_draft(work_xlam: Path):
+    draft = DocumentService().open(work_xlam)
+    edit_module1(draft)
+    service = make_service()
+    building, go_on = threading.Event(), threading.Event()
+    build = service._build_candidate
+    built: list[int] = []
+
+    def slow_build(*args):
+        built.append(1)
+        building.set()
+        assert go_on.wait(10)
+        return build(*args)
+
+    service._build_candidate = slow_build  # type: ignore[method-assign]
+    stager = SpeculativeStager(opener=lambda _p: True)
+    stager.stage(draft, service)
+    assert building.wait(10)
+    threading.Timer(0.1, go_on.set).start()
+    staged = stager.take(draft)
+    assert staged is not None and staged.prescan_done.is_set() and built == [1]
+    staged.discard()
+
+    # Changed since: that build is of no use, so it is not waited for.
+    go_on.clear()
+    building.clear()
+    stager.stage(draft, service)
+    assert building.wait(10)
+    draft.modules[0].body += "\n' more"
+    assert stager.take(draft) is None and not go_on.is_set()
+    go_on.set()
+    stager.wait_idle()
+    assert not list(work_xlam.parent.glob(".*candidate*"))

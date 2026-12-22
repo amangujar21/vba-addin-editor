@@ -166,9 +166,83 @@ def _dispatch(obj: Any) -> Any:
     return dyn.Dispatch(obj.QueryInterface(pythoncom.IID_IDispatch))
 
 
-def _excel_workbook(path: Path) -> Any | None:
-    """The open Excel workbook for ``path`` from the ROT, or None. Never opens anything."""
+class _Pause:
+    """Hold off Excel's background error checking while the editor talks to it.
+
+    Excel checks the formulas on screen again when a workbook or add-in opens,
+    the user scrolls or a cell changes, and lets in one call per few cells
+    meanwhile: up to 2 s each, for 17 s, with a screen of ``SUMIFS`` over a
+    million rows. It does not check while ``Application.Interactive`` is False
+    (the user's option for the check stays as it is) and goes on afterwards.
+
+    ``begin`` therefore comes before any other call, and by dispatch ids: late
+    binding looks names up in Excel, which costs several calls more.
+    """
+
+    _APPLICATION = 148
+    _INTERACTIVE = 361
+
+    def __init__(self) -> None:
+        self._app: Any = None  # set while Excel is held
+        self.was_interactive = True  # False: another program or macro holds Excel
+
+    def begin(self, book: Any) -> None:
+        """``book``: the workbook's bare IDispatch. Best effort: without it calls are only slower."""
+        import pythoncom
+
+        if self._app is not None:
+            return
+        try:
+            app = book.Invoke(self._APPLICATION, 0, pythoncom.DISPATCH_PROPERTYGET, 1)
+            before = app.Invoke(self._INTERACTIVE, 0, pythoncom.DISPATCH_PROPERTYGET, 1)
+            self.was_interactive = before is not False
+            if before is True:
+                self._app = app  # first: a call that fails half way is undone too
+                app.Invoke(self._INTERACTIVE, 0, pythoncom.DISPATCH_PROPERTYPUT, 0, False)
+        except Exception:  # noqa: BLE001, S110 - busy, or not Excel
+            pass
+
+    def end(self) -> None:
+        """Give Excel back to the user; it would ignore the keyboard and mouse otherwise."""
+        import pythoncom
+
+        app, self._app = self._app, None
+        if app is None:
+            return
+        deadline = time.monotonic() + BUSY_WAIT_SECONDS
+        while True:
+            try:
+                app.Invoke(self._INTERACTIVE, 0, pythoncom.DISPATCH_PROPERTYPUT, 0, True)
+                return
+            except Exception as exc:  # noqa: BLE001 - Excel may have closed
+                if _com_error_code(exc) not in _BUSY or time.monotonic() >= deadline:
+                    return
+                time.sleep(0.05)
+
+
+def user_in_excel() -> bool:
+    """Is an Excel window in front? Asks Windows only, so Excel is not disturbed."""
+    import win32gui
+    import win32process
+
+    front = win32gui.GetForegroundWindow()
+    if not front:
+        return False
+    owner = win32process.GetWindowThreadProcessId(front)[1]
+    window = 0
+    while window := win32gui.FindWindowEx(0, window, "XLMAIN", None):
+        if win32process.GetWindowThreadProcessId(window)[1] == owner:
+            return True
+    return False
+
+
+def _excel_workbook(path: Path, pause: _Pause | None = None) -> Any | None:
+    """The open Excel workbook for ``path`` from the ROT, or None. Never opens anything.
+
+    With ``pause``, its Excel is held (see ``_Pause``) before anything else is asked of it.
+    """
     import pythoncom
+    import win32com.client.dynamic as dyn
 
     # pywin32's stubs miss that the ROT iterates monikers and CreateBindCtx's argument.
     rot: Any = pythoncom.GetRunningObjectTable()
@@ -181,7 +255,10 @@ def _excel_workbook(path: Path) -> Any | None:
         if not name or name.startswith("!") or not _same(name, path):
             continue
         try:
-            book = _dispatch(rot.GetObject(moniker))
+            raw = rot.GetObject(moniker).QueryInterface(pythoncom.IID_IDispatch)
+            if pause is not None:
+                pause.begin(raw)
+            book = dyn.Dispatch(raw)
             # Only an Excel workbook has these; anything else registered under
             # the path (another program) is not ours to close.
             if str(book.Application.Name).startswith("Microsoft Excel") and _same(book.FullName, path):
@@ -268,11 +345,15 @@ def locate(path: Path) -> LiveState:
 
     def work() -> LiveState:
         if host == EXCEL:
-            book = _excel_workbook(path)
-            if book is None:
-                return LiveState(host, loaded=False)
-            unsaved = _retry(lambda: _holds_unsaved(book), what="report on the add-in", label="Excel")
-            return LiveState(host, loaded=True, unsaved=unsaved)
+            pause = _Pause()
+            try:
+                book = _excel_workbook(path, pause)
+                if book is None:
+                    return LiveState(host, loaded=False)
+                unsaved = _retry(lambda: _holds_unsaved(book), what="report on the add-in", label="Excel")
+                return LiveState(host, loaded=True, unsaved=unsaved)
+            finally:
+                pause.end()
         app = _powerpoint_app()
         if app is None:
             return LiveState(host, loaded=False)
@@ -307,7 +388,7 @@ def _user_is_busy_in(app: Any) -> bool:
         return win32process.GetWindowThreadProcessId(hwnd)[1] == pid
 
     front = win32gui.GetForegroundWindow()
-    if (front and ours(front)) or not bool(app.Ready) or not bool(app.Interactive):
+    if (front and ours(front)) or not bool(app.Ready):
         return True
     found: list[int] = []
 
@@ -564,6 +645,7 @@ class HostSwap:
         self._ppam_flags: tuple[bool, bool] | None = None
         self._excel_ui_state: tuple[bool | None, int | None] | None = None
         self._started = 0.0
+        self._pause = _Pause()  # from the first call to Excel until __exit__
         self._com = False
         self._book: Any = None  # the workbook can_patch found, for apply_patch
         self.can_prime = False  # Excel lets the editor change the add-in's code
@@ -580,6 +662,7 @@ class HostSwap:
 
     def __exit__(self, *_exc) -> None:
         self._restore_excel_ui()
+        self._pause.end()
         self._book = None
         self._app = None
         if self._com:
@@ -675,7 +758,7 @@ class HostSwap:
                 pass
 
     def _unload_excel(self) -> bool:
-        book = _excel_workbook(self.path)
+        book = _excel_workbook(self.path, self._pause)
         if book is None:
             return False
         label = self.label
@@ -701,7 +784,7 @@ class HostSwap:
             # Auto_Close runs when Excel unloads an add-in, not on Workbook.Close from COM.
             _retry(lambda: book.RunAutoMacros(_XL_AUTO_CLOSE), what="run Auto_Close", label=label)
             _retry(lambda: book.Close(False), what=f"close {self.path.name}", label=label)
-            if _excel_workbook(self.path) is not None:
+            if _excel_workbook(self.path, self._pause) is not None:
                 raise LiveHostError(
                     f"Excel kept {self.path.name} open (its BeforeClose cancelled the close)."
                 )
@@ -798,11 +881,11 @@ class HostSwap:
     def prime_refusal(self) -> str | None:
         """Why the add-in should not be closed and loaded primed right now; None when it may be."""
         try:
-            book = _excel_workbook(self.path)
+            book = _excel_workbook(self.path, self._pause)
             if book is None:
                 return NOT_NOW
             app = book.Application
-            if _user_is_busy_in(app) or _holds_unsaved(book):
+            if not self._pause.was_interactive or _user_is_busy_in(app) or _holds_unsaved(book):
                 return NOT_NOW
         except Exception:  # noqa: BLE001 - Excel is busy
             return NOT_NOW
@@ -816,7 +899,7 @@ class HostSwap:
         if self.host != EXCEL or self.discard_unsaved:
             return False
         try:
-            book = _excel_workbook(self.path)
+            book = _excel_workbook(self.path, self._pause)
             if (
                 book is None
                 or not bool(book.ReadOnly)

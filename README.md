@@ -550,11 +550,14 @@ that much longer.
   until your next pause in editing, and one with `get…` callbacks is not
   refreshed there by `Invalidate`. Pin new buttons after restarting Excel:
   until then Excel ties the pin to the helper add-in, and it is lost.
-- With a huge workbook open, saves are as quick as without it. Only loading the
-  add-in that once makes Excel check the formulas on screen for errors again
-  (File → Options → Formulas → Enable background error checking). You can work
-  in Excel meanwhile, but a save waits for it: 17 s was measured with a screen
-  of `SUMIFS` over a million rows.
+- With a huge workbook open, saves are about as quick as without it. Excel checks
+  the formulas on screen for errors after an add-in is loaded, you scroll or a
+  cell changes, and answers other programs slowly meanwhile (17 s with a screen
+  of `SUMIFS` over a million rows). The editor holds that check off while it
+  updates the add-in: Excel ignores the keyboard and mouse for that moment.
+  Your error checking options are not changed.
+- The editor remembers which add-ins Excel already has ready, so closing and
+  opening the editor again needs no new load while Excel stays open.
 - If the add-in calls `ActivateTab`, Excel may go to Home after a ribbon change.
 
 - If Office holds unsaved changes to the add-in (edits in its VBA editor),

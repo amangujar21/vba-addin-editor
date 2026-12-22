@@ -431,6 +431,7 @@ def test_excel_every_kind_of_change_in_place(ui, tmp_path: Path):
         details = results[0].details
         assert details.get("live_reloaded") is True, (what, details)
         assert bool(details.get("live_in_place")) is in_place, (what, details)
+        assert bool(app.Interactive), what  # held during the save: the keyboard and mouse work again
         in_file = {m.current_name: m.body for m in DocumentService().open(work).modules}
         for component in app.Workbooks(work.name).VBProject.VBComponents:
             code = component.CodeModule

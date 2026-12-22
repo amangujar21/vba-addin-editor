@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from helpers import edit_module1, make_service
 
 from vba_addin_editor.platform import office_live
@@ -235,7 +236,7 @@ def test_excel_host_swap_suspends_and_restores_calc_and_screen(monkeypatch, tmp_
 
     reloaded_book = _Book(True)
     open_books = [_UnloadBook(True), None]
-    monkeypatch.setattr(ol, "_excel_workbook", lambda p: open_books.pop(0))
+    monkeypatch.setattr(ol, "_excel_workbook", lambda p, _pause: open_books.pop(0))
 
     swap = ol.HostSwap(tmp_path / "Custom.xlam")
     assert swap.unload() is True
@@ -295,3 +296,70 @@ def test_xml_only_save_skips_vba_reparse(monkeypatch, tmp_path: Path):
     assert result.kind == "success", result
     updated = next(p for p in draft.xml_parts if "customui" in p.path.lower()).text
     assert updated is not None and "fast-ribbon-test" in updated
+
+
+class _RawExcel:
+    """A workbook's and its Application's bare IDispatch, as ``_Pause`` uses them."""
+
+    def __init__(self, interactive: object = True, fail_put: list[Exception] | None = None) -> None:
+        self.interactive = interactive
+        self.fail_put = fail_put or []
+        self.calls = 0
+
+    def Invoke(self, dispid, _lcid, flags, _result, *args):
+        from vba_addin_editor.platform.office_live import _Pause
+
+        self.calls += 1
+        if dispid == _Pause._APPLICATION:
+            return self
+        assert dispid == _Pause._INTERACTIVE
+        if not args:
+            return self.interactive
+        if args[0] is True and self.fail_put:
+            raise self.fail_put.pop(0)
+        self.interactive = args[0]
+        return None
+
+
+def test_excel_is_held_with_three_calls_and_given_back():
+    from vba_addin_editor.platform import office_live as ol
+
+    excel, pause = _RawExcel(), ol._Pause()
+    pause.begin(excel)
+    assert excel.interactive is False and excel.calls == 3  # each may take Excel 0.2 s
+    pause.begin(excel)
+    assert excel.calls == 3
+    pause.end()
+    assert excel.interactive is True
+    pause.end()
+    assert excel.calls == 4
+
+
+def test_excel_held_by_another_program_stays_held():
+    from vba_addin_editor.platform import office_live as ol
+
+    excel, pause = _RawExcel(interactive=False), ol._Pause()
+    pause.begin(excel)
+    pause.end()
+    assert excel.interactive is False and not pause.was_interactive
+
+
+def test_excel_is_given_back_even_when_busy_at_first():
+    from vba_addin_editor.platform import office_live as ol
+
+    busy = Exception(ol._RPC_E_CALL_REJECTED, "busy")
+    excel, pause = _RawExcel(fail_put=[busy, busy]), ol._Pause()
+    pause.begin(excel)
+    pause.end()
+    assert excel.interactive is True
+
+
+def test_leaving_the_swap_gives_excel_back_after_an_error(tmp_path: Path):
+    from vba_addin_editor.platform import office_live as ol
+
+    excel = _RawExcel()
+    with pytest.raises(RuntimeError), ol.HostSwap(tmp_path / "Custom.xlam") as swap:
+        swap._pause.begin(excel)
+        assert excel.interactive is False
+        raise RuntimeError
+    assert excel.interactive is True

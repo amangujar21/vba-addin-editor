@@ -705,3 +705,63 @@ def test_an_add_in_with_load_time_code_is_not_loaded_again_just_for_being_opened
     ribbon.text = plain
     _add_module(draft, body="Sub Auto_Open()\nEnd Sub\n")
     assert lp.runs_code_at_load(draft)
+
+
+def test_excel_is_left_alone_while_the_user_is_in_it(work_xlam: Path, monkeypatch):
+    service = make_service(process_probe=lambda p: True)
+    draft = DocumentService().open(work_xlam)
+    _add_module(draft, "One")
+    monkeypatch.setattr(ol, "user_in_excel", lambda: True)
+    primer, made, _started = _prime(draft, service)
+    primer.settle()
+    assert primer.state == SKIPPED and made == []
+
+
+def test_a_refused_priming_leaves_no_copy_behind(ribbon_xlam: Path):
+    service = make_service(process_probe=lambda p: True)
+    primer, made, _started = _prime(DocumentService().open(ribbon_xlam), service, refusal=ol.NOT_NOW)
+    primer.settle()
+    assert primer.state == SKIPPED and "unload" not in made[0].calls
+    assert [p.name for p in ribbon_xlam.parent.iterdir() if "vbaae" in p.name] == []
+
+
+def test_what_excel_has_loaded_is_remembered_after_a_restart(work_xlam: Path, tmp_path: Path):
+    from vba_addin_editor.services.live_sessions import LiveSessions
+
+    file = tmp_path / "live.json"
+    service = make_service(process_probe=lambda p: True, live_sessions=LiveSessions(file))
+    primer, _made, _started = _prime(DocumentService().open(work_xlam), service)
+    primer.settle()
+    assert primer.state == READY
+    # The editor is started again: the first save needs no load.
+    again = make_service(process_probe=lambda p: True, live_sessions=LiveSessions(file))
+    draft = DocumentService().open(work_xlam)
+    _add_module(draft, "One")
+    result, swap = _save(again, draft, work_xlam)
+    assert result.kind == "success" and swap.calls == ["patch"]
+    assert LiveSessions(file)[work_xlam].sha256 == draft.baseline.file_fingerprint.sha256
+    again.live_sessions.pop(work_xlam, None)
+    assert not LiveSessions(file)
+    file.write_text('{"a": {"token": 1}, "b": 2, "c": {"other": ""}}', encoding="utf-8")
+    assert not LiveSessions(file)
+
+
+def test_later_pauses_only_ask_excel_and_load_again_when_it_lost_the_add_in(work_xlam: Path, monkeypatch):
+    service = make_service(process_probe=lambda p: True)
+    draft = DocumentService().open(work_xlam)
+    primer, made, _started = _prime(draft, service)
+    primer.settle()
+    assert primer.state == READY and "prime" in made[0].calls
+    _add_module(draft, "One")
+    with monkeypatch.context() as patched:
+        patched.setattr(lp, "plan_prime", lambda *_a, **_k: pytest.fail("planned a load"))
+        assert primer.start(draft, service)
+        primer.settle()
+    assert primer.state == READY and made[1].calls == ["exit"]
+    monkeypatch.setattr(PrimeSwap, "can_patch", lambda _self, _token: False)  # Excel was restarted
+    assert primer.start(draft, service)
+    primer.settle()
+    assert primer.state == SKIPPED and made[2].calls == ["exit"]
+    assert primer.start(draft, service)
+    primer.settle()
+    assert primer.state == READY and "prime" in made[3].calls

@@ -249,7 +249,15 @@ class SpeculativeStager:
                     self._in_flight_key = None
 
     def take(self, draft: DocumentDraft) -> StagedCandidate | None:
-        """Claim the staged candidate if it matches ``draft``, else discard any stale one."""
+        """Claim the staged candidate if it matches ``draft``, else discard any stale one.
+
+        One of this very draft still being built is waited for: that is sooner
+        than building it again. Not for the Tk thread.
+        """
+        with self._lock:
+            building, thread = self._in_flight_key, self._thread
+        if building is not None and thread is not None and building == draft_state_key(draft):
+            thread.join()
         with self._lock:
             self._generation += 1
             self._in_flight_key = None

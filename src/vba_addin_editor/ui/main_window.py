@@ -52,6 +52,7 @@ from vba_addin_editor.services.import_export_service import ImportExportService
 from vba_addin_editor.services.live_primer import FAILED as PRIME_FAILED
 from vba_addin_editor.services.live_primer import READY as PRIMED
 from vba_addin_editor.services.live_primer import LivePrimer
+from vba_addin_editor.services.live_sessions import LiveSessions
 from vba_addin_editor.services.recovery_service import (
     IDLE_MS,
     MAX_INTERVAL_MS,
@@ -130,6 +131,7 @@ _T = TypeVar("_T")
 # Save blocks that clear once Office closes or lets go of the file.
 _HOST_WAIT_REASONS = frozenset({"office_running", "file_in_use"})
 QUEUED_SAVE_POLL_MS = 500
+AFTER_LOAD_MS = 1000  # Excel starts checking formulas within about this time of a load
 NEW_SHEET_MODULE_MESSAGE = (
     "This is the code module of a worksheet the export added. Its name is the sheet's code "
     "name, so it cannot be renamed or deleted on its own: undo the export to take the sheet out."
@@ -248,7 +250,11 @@ class MainWindow(TabsMixin):
         self.session_service = SessionService(
             document_service=self.doc_service, session_root=root_path
         )
-        self.save_service = SaveService(adapter=self.doc_service.adapter, progress=self._on_progress)
+        self.save_service = SaveService(
+            adapter=self.doc_service.adapter,
+            progress=self._on_progress,
+            live_sessions=LiveSessions(root_path / "live.json" if root_path is not None else None),
+        )
         self.ie_service = ImportExportService(adapter=self.doc_service.adapter)
         self.backup_service = BackupService(adapter=self.doc_service.adapter)
         self.recovery_service = RecoveryService(session_root=root_path)
@@ -1559,7 +1565,7 @@ class MainWindow(TabsMixin):
         SUMIFS over a million rows. Done now, it is over before the first save.
         """
         if self._primer_after is None and self.draft is not None and not live_patch.runs_code_at_load(self.draft):
-            self._primer_after = self.root.after(300, self._prime_opened)
+            self._primer_after = self.root.after(30, self._prime_opened)  # once the file is on screen
 
     def _prime_opened(self) -> None:
         self._primer_after = None
@@ -1591,6 +1597,9 @@ class MainWindow(TabsMixin):
         name = self._primer.path.name if self._primer.path is not None else ""
         if self._primer.state == PRIMED:
             self.status.config(text=f"{name} is ready in Excel: Save updates it there without a reload.")
+            if self._primer.loaded and self._primer_after is None:
+                # Loading it made Excel check its formulas: asking once more ends that.
+                self._primer_after = self.root.after(AFTER_LOAD_MS, self._prime_opened)
         elif self._primer.state == PRIME_FAILED:
             self.status.config(text=f"{name} may no longer be loaded in Excel: {self._primer.error}")
 
