@@ -53,6 +53,7 @@ _XML = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
 
 _SUB = r"^[ \t]*(?:(?:Public|Private|Friend|Static)[ \t]+)*Sub[ \t]+"
 _OPEN_RE = re.compile(_SUB + r"Workbook_Open\b", re.IGNORECASE | re.MULTILINE)
+_AUTO_OPEN_RE = re.compile(_SUB + r"Auto_Open\b", re.IGNORECASE | re.MULTILINE)
 _BEFORE_CLOSE_RE = re.compile(_SUB + r"Workbook_BeforeClose\b", re.IGNORECASE | re.MULTILINE)
 _ACTIVATE_TAB_RE = re.compile(r"\bActivateTab\b", re.IGNORECASE)
 # The VBA editor writes this one itself, for every WithEvents variable.
@@ -158,6 +159,15 @@ def _can_live_in_place(draft: DocumentDraft) -> bool:
         _saves_itself(m.body)
         or (m.project_item_kind == "document" and re.search(r"\bMe[ \t]*\.[ \t]*Save(?:As)?\b", m.body, re.IGNORECASE))
         for m in draft.final_module_state()
+    )
+
+
+def runs_code_at_load(draft: DocumentDraft) -> bool:
+    """Does loading the add-in do something of its own (``Auto_Open``, ``Workbook_Open``, ``onLoad``)?"""
+    ribbon = effective_ribbon(draft)
+    root = rs.root_element(ribbon.text or "") if ribbon is not None else None
+    return (root is not None and root.attr("onLoad") is not None) or any(
+        _OPEN_RE.search(m.body) or _AUTO_OPEN_RE.search(m.body) for m in draft.final_module_state()
     )
 
 

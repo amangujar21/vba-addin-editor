@@ -129,3 +129,23 @@ def test_mismatched_captured_package_is_invalid(work_xlam: Path, tmp_path: Path)
     opened = RecoveryOpenService(recovery, sessions).open_recoverable(directory)
     assert opened.status == "invalid"
     assert opened.session is None
+
+
+def test_only_folders_with_edits_are_offered(work_xlam: Path, tmp_path: Path):
+    """An editor that was killed leaves its folder behind; without edits it is nobody's business."""
+    root, sessions, recovery, directory = _prepare_dirty(work_xlam, tmp_path)
+    killed_at_once = sessions.open(work_xlam)
+    sessions.close(killed_at_once)
+    no_metadata = sessions.open(work_xlam)
+    (no_metadata.session_dir / "session.json").unlink()
+    sessions.close(no_metadata)
+    unedited = sessions.open(work_xlam)
+    assert recovery.checkpoint(unedited) is None
+    sessions.close(unedited)
+    assert len([p for p in root.iterdir() if p.is_dir()]) == 4  # nothing is deleted
+    listed = recovery.list_recoverable()
+    assert [(item.directory, item.invalid) for item in listed] == [(directory, False)]
+    # Edits that cannot be read are still reported.
+    for file in directory.glob("gen_*/checkpoint.json"):
+        file.write_text("{not-json", encoding="utf-8")
+    assert [(item.directory, item.invalid) for item in recovery.list_recoverable()] == [(directory, True)]

@@ -588,6 +588,13 @@ class RecoveryService:
         return gen
 
     def _inspect(self, directory: Path) -> RecoveryListing | None:
+        """What the folder has to recover; None when it holds no edits.
+
+        An editor that was killed before its first checkpoint leaves only a copy
+        of the file as it was opened: there is nothing in it to recover.
+        """
+        if not any((directory / gen / "checkpoint.json").exists() for gen in GENERATIONS):
+            return None
         try:
             meta = read_json(directory / "session.json")
         except (OSError, json.JSONDecodeError, ValueError):
@@ -604,6 +611,8 @@ class RecoveryService:
             )
         try:
             data, _fallback = self.load_checkpoint_with_fallback(directory)
+            if not _has_edits(data["draft"]):
+                return None
             source = data.get("source_locator", {}).get("path") or meta.get("source_path", "")
             return RecoveryListing(
                 session_id=meta.get("session_id", directory.name),
@@ -627,6 +636,24 @@ class RecoveryService:
                 invalid=True,
                 reason=str(type(exc).__name__),
             )
+
+
+def _has_edits(draft: dict) -> bool:
+    """Does a checkpoint's draft differ from the file it was made from? In doubt, yes."""
+    return bool(
+        draft.get("added_parts")
+        or draft.get("removed_parts")
+        or draft.get("added_references")
+        or any(
+            m.get("is_new")
+            or m.get("is_deleted")
+            or m.get("form_storage") is not None
+            or m.get("current_name") != m.get("origin_name")
+            or m.get("body") != m.get("original_body")
+            for m in draft["modules"]
+        )
+        or any(p.get("is_new") or p.get("text") != p.get("original_text") for p in draft.get("xml_parts") or [])
+    )
 
 
 class RecoveryOpenService:

@@ -526,8 +526,9 @@ a second or less, and the tab you are on stays selected. PowerPoint reloads the
 add-in, which takes it a fraction of a second.
 
 For this Excel has to load the add-in once in a special way. The editor does
-that at a pause after your first edit, in the background (three to five seconds
-for a large add-in). The file is not changed by it. It waits while you are in
+that when you open the file, in the background (three to five seconds for a
+large add-in); for an add-in that runs code when it loads, only at a pause
+after your first edit. The file is not changed by it. It waits while you are in
 Excel, a form or dialog is open there, Excel is busy, or Excel holds unsaved
 changes to the add-in; if you save before it could, the save does it and takes
 that much longer.
@@ -549,6 +550,11 @@ that much longer.
   until your next pause in editing, and one with `get…` callbacks is not
   refreshed there by `Invalidate`. Pin new buttons after restarting Excel:
   until then Excel ties the pin to the helper add-in, and it is lost.
+- With a huge workbook open, saves are as quick as without it. Only loading the
+  add-in that once makes Excel check the formulas on screen for errors again
+  (File → Options → Formulas → Enable background error checking). You can work
+  in Excel meanwhile, but a save waits for it: 17 s was measured with a screen
+  of `SUMIFS` over a million rows.
 - If the add-in calls `ActivateTab`, Excel may go to Home after a ribbon change.
 
 - If Office holds unsaved changes to the add-in (edits in its VBA editor),

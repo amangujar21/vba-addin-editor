@@ -689,3 +689,19 @@ def test_an_interrupted_priming_is_undone_on_open(ribbon_xlam: Path):
     # The user's own newer file is never replaced by a left-over.
     old.write_bytes(b"left over")
     assert ol.recover_held(ribbon_xlam) is False and ribbon_xlam.read_bytes() == saved
+
+
+def test_an_add_in_with_load_time_code_is_not_loaded_again_just_for_being_opened(ribbon_xlam: Path):
+    draft, ribbon = _open(ribbon_xlam)
+    ribbon.text = re.sub(r'\sonLoad="[^"]*"', "", ribbon.text or "")
+    assert not lp.runs_code_at_load(draft)
+    # Opened and not edited yet, it can be made ready.
+    assert ribbon.is_dirty() or lp.plan_prime(
+        draft, compute_changes(draft), draft.baseline.package_bytes or b"", make_service().package_adapter
+    ) is not None
+    plain = ribbon.text
+    ribbon.text = plain.replace("<customUI ", '<customUI onLoad="L" ', 1)
+    assert lp.runs_code_at_load(draft)
+    ribbon.text = plain
+    _add_module(draft, body="Sub Auto_Open()\nEnd Sub\n")
+    assert lp.runs_code_at_load(draft)

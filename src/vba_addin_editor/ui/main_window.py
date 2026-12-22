@@ -32,7 +32,7 @@ from vba_addin_editor.platform.paths import appdata_root
 from vba_addin_editor.platform.prescan import READY, Prescan
 from vba_addin_editor.platform.settings import load_settings, save_settings
 from vba_addin_editor.services import form_service as fs
-from vba_addin_editor.services import icon_service
+from vba_addin_editor.services import icon_service, live_patch
 from vba_addin_editor.services import port_service as ps
 from vba_addin_editor.services import removal_service as rms
 from vba_addin_editor.services import ribbon_service as rs
@@ -1551,6 +1551,20 @@ class MainWindow(TabsMixin):
             self._prescan_holds_gc = False
             self._release_gc()
 
+    def _prime_soon(self) -> None:
+        """Get a file just opened ready in Excel before the first edit.
+
+        Opening an add-in makes Excel check the formulas on screen for errors
+        again, during which it answers no other program: 17 s with a sheet of
+        SUMIFS over a million rows. Done now, it is over before the first save.
+        """
+        if self._primer_after is None and self.draft is not None and not live_patch.runs_code_at_load(self.draft):
+            self._primer_after = self.root.after(300, self._prime_opened)
+
+    def _prime_opened(self) -> None:
+        self._primer_after = None
+        self._maybe_prime_live()
+
     def _maybe_prime_live(self) -> None:
         """Get Excel ready while the user edits, so that Save needs no reload."""
         if (
@@ -1956,6 +1970,7 @@ class MainWindow(TabsMixin):
         if remember:
             self._remember_recent(path)
         self.status.config(text=f"Opened {path.name}")
+        self._prime_soon()
         self._offer_icon_repair()
         self._offer_form_caption_repair()
         return True
@@ -4832,11 +4847,8 @@ class MainWindow(TabsMixin):
 
     def _offer_one_recovery(self, first) -> None:
         if first.invalid:
-            messagebox.showwarning(
-                APP_NAME,
-                f"A recovery folder is present but invalid ({first.reason}). "
-                "It was left in place for inspection/export.",
-            )
+            # Nothing the user could do about it, so no question: just say where it is.
+            self.status.config(text=f"A damaged recovery draft was skipped. It is in {first.directory}")
             return
         choice = messagebox.askyesnocancel(
             APP_NAME,
