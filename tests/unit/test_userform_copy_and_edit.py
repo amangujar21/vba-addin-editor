@@ -109,7 +109,8 @@ def test_second_copy_is_renamed_and_reuses_identical_code(tmp_path: Path, source
     _save(target)
 
     target = _open(target_path)
-    plan = ps.plan_form_port(source, target, ["EntryForm"], suffix="_Two", check_references=False)
+    again = [ps.ExportItem.of_form("EntryForm")]
+    plan = ps.plan_export(source, target, again, suffix="_Two", check_references=False, update=False)
     assert plan.ok, plan.describe()
     assert ("module", "EntryForm", "EntryForm_Two") in plan.renames
     assert any("Reuses identical code" in line for line in plan.summary)

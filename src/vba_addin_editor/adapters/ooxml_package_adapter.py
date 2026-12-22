@@ -66,7 +66,15 @@ def open_package(source: PackageSource) -> zipfile.ZipFile:
     return zipfile.ZipFile(Path(source))
 
 
-MAX_ADDED_MEMBER_BYTES = 1024 * 1024
+MAX_ADDED_MEMBER_BYTES = 1024 * 1024  # a ribbon image
+MAX_ADDED_SHEET_MEMBER_BYTES = 32 * 1024 * 1024  # a picture on a worksheet an export copies
+
+
+def added_member_limit(name: str) -> int:
+    """How large a binary member the editor adds under ``name`` may be."""
+    return MAX_ADDED_SHEET_MEMBER_BYTES if name.lower().startswith("xl/") else MAX_ADDED_MEMBER_BYTES
+
+
 _ADDED_MEMBER_DATE = (1980, 1, 1, 0, 0, 0)  # Office writes this date on every entry
 
 
@@ -353,10 +361,11 @@ class OoxmlPackageAdapter:
         for binary in draft.binary_parts:
             if binary.path in added:
                 raise PackageError(f"Package member {binary.path!r} is added twice.")
-            if len(binary.data) > MAX_ADDED_MEMBER_BYTES:
+            limit = added_member_limit(binary.path)
+            if len(binary.data) > limit:
                 raise PackageError(
                     f"{binary.path} is {len(binary.data):,} bytes; an added image may be "
-                    f"at most {MAX_ADDED_MEMBER_BYTES:,} bytes."
+                    f"at most {limit:,} bytes."
                 )
             added[binary.path] = binary.data
         unsafe = sorted(name for name in added if not is_safe_member_name(name))

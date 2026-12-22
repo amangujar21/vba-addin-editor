@@ -18,6 +18,8 @@ clash with the target or with the add-in it came from:
   control ids in strings (``InvalidateControl "btnX"``) and macro names in
   strings (``Application.Run "'Source.xlam'!Proc"``);
 * code the target already has, identically, is reused instead of duplicated;
+* what an earlier export copied is brought up to date where it is
+  (``export_links`` finds it): same module, same names, same place on the ribbon;
 * a copied ``IRibbonUI`` variable is set from the target's ribbon onLoad
   (a small hook Sub is added, and called from the target's onLoad).
 
@@ -31,13 +33,13 @@ from __future__ import annotations
 
 import bisect
 import dataclasses
+import functools
 import re
 from dataclasses import dataclass, field
 from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from vba_addin_editor.adapters.ooxml_package_adapter import open_package
 from vba_addin_editor.adapters.source_codec import fresh_designer_header, replace_vb_name
 from vba_addin_editor.domain.capabilities import DOCUMENT
 from vba_addin_editor.domain.document import (
@@ -47,9 +49,11 @@ from vba_addin_editor.domain.document import (
     clone_draft,
     new_module_id,
 )
+from vba_addin_editor.services import export_links as links
 from vba_addin_editor.services import icon_service
 from vba_addin_editor.services import ribbon_service as rs
 from vba_addin_editor.services import sheet_copy as sc
+from vba_addin_editor.services import sheet_parts as sp
 from vba_addin_editor.services import starter_service as ss
 from vba_addin_editor.services.validation_service import VBA_RESERVED, validate_module_name
 
@@ -544,23 +548,22 @@ def _module_kind(module: ModuleDraft) -> str:
 def _model(module: ModuleDraft, body: str | None = None) -> _Module:
     """The structure of ``module``'s code (or of ``body``, an edited version of it)."""
     body = module.body if body is None else body
+    return _Module(module.current_name, _module_kind(module), module, body, *_parsed(body))
+
+
+@functools.lru_cache(maxsize=2048)
+def _parsed(body: str) -> tuple:
+    """The parts of a ``_Module`` that depend on its code alone; nothing changes them.
+
+    Kept: the export window works a plan out again at every click, over the same modules.
+    """
     toks = _lex(body)
     items = _parse_items(body, toks)
     by_name: dict[str, list[_Item]] = {}
     for item in items:
         for key in item.names:
             by_name.setdefault(key, []).append(item)
-    return _Module(
-        name=module.current_name,
-        kind=_module_kind(module),
-        draft=module,
-        body=body,
-        toks=toks,
-        starts=[t.start for t in toks],
-        items=items,
-        by_name=by_name,
-        type_members=_type_member_starts(body, toks),
-    )
+    return toks, [t.start for t in toks], items, by_name, _type_member_starts(body, toks)
 
 
 @dataclass(frozen=True)
@@ -628,7 +631,7 @@ class _Project:
 
 def _normalized(text: str) -> str:
     lines = [line.rstrip() for line in text.replace("\r", "").split("\n")]
-    return "\n".join(line for line in lines if line).strip()
+    return links.without_marker("\n".join(line for line in lines if line).strip()).strip()
 
 
 def _item_code(mod: _Module, item: _Item) -> str:
@@ -1126,8 +1129,20 @@ class ExportItem:
     procedure: str = ""
 
     @staticmethod
-    def of_control(control: PortableControl, where: PortTarget) -> ExportItem:
+    def of_control(control: PortableControl, where: PortTarget | None = None) -> ExportItem:
+        """``where`` None: where its earlier copy is, else its default place."""
         return ExportItem("control", control=control, where=where)
+
+    @property
+    def key(self) -> str:
+        """One word for this thing, the same in every plan (``PortPlan.outcomes``)."""
+        if self.control is not None:
+            return f"c:{self.control.key}"
+        if self.kind == "macro":
+            return f"m:{self.module}.{self.procedure}"
+        return {"module": "mod:", "form": "f:", "sheet": "w:"}.get(self.kind, "") + self.module or {
+            "startup": "s:startup", "names": "n:names"
+        }[self.kind]
 
     @staticmethod
     def of_macro(module: str, procedure: str) -> ExportItem:
@@ -1185,12 +1200,22 @@ def default_label_suffix(target: DocumentDraft) -> str:
 # -- the plan ---------------------------------------------------------------------------------
 
 
+# What happens to a thing that is copied (PortPlan.outcomes).
+NEW, UPDATE, SAME = "new", "update", "same"
+
+
 @dataclass
 class PortPlan:
     draft: DocumentDraft | None  # the target with the port applied; None when blocked
     problems: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     summary: list[str] = field(default_factory=list)
+    updates: list[str] = field(default_factory=list)  # what an earlier export copied, brought up to date
+    unchanged: list[str] = field(default_factory=list)  # what it copied that is up to date already
+    minor: list[str] = field(default_factory=list)  # the warnings that are only good to know
+    outcomes: dict[str, str] = field(default_factory=dict)  # ExportItem.key -> NEW | UPDATE | SAME
+    sheets: dict[str, str] = field(default_factory=dict)  # source worksheet that comes along -> NEW | ...
+    places: dict[str, str] = field(default_factory=dict)  # ExportItem.key of a control -> where its copy is
     renames: list[tuple[str, str, str]] = field(default_factory=list)  # (what, old, new)
     new_module_ids: list[str] = field(default_factory=list)
     changed_module_ids: list[str] = field(default_factory=list)
@@ -1212,6 +1237,14 @@ class PortPlan:
             lines.append("Adds:")
             lines += [f"  • {s}" for s in self.summary]
             lines.append("")
+        if self.updates:
+            lines.append("Updates the copy that is already here:")
+            lines += [f"  • {s}" for s in self.updates]
+            lines.append("")
+        if self.unchanged:
+            lines.append("Already up to date:")
+            lines += [f"  • {s}" for s in self.unchanged]
+            lines.append("")
         if self.renames:
             lines.append("Renamed so nothing clashes with this add-in or the one it came from:")
             lines += [f"  • {what} {old} → {new}" for what, old, new in self.renames]
@@ -1224,15 +1257,6 @@ class PortPlan:
 
 def _blocked(*problems: str) -> PortPlan:
     return PortPlan(draft=None, problems=list(problems))
-
-
-def _package_member(draft: DocumentDraft, member: str) -> bytes | None:
-    data = draft.baseline.package_bytes
-    try:
-        with open_package(data if data is not None else draft.baseline.path) as package:
-            return package.read(member)
-    except (KeyError, OSError, ValueError):
-        return None
 
 
 class _Namer:
@@ -1320,6 +1344,8 @@ def plan_export(
     group_label: str = "",
     check_references: bool = True,
     label_suffix: str | None = None,
+    update: bool = True,
+    skip_sheets: frozenset[str] = frozenset(),
 ) -> PortPlan:
     """Copy ``items`` (and everything they need) from ``source`` into a copy of ``target``.
 
@@ -1330,6 +1356,10 @@ def plan_export(
     ``label_suffix`` is added to the label of a copied tab, and of a group copied
     onto a built-in tab, so that with both add-ins loaded the two can be told
     apart; None means " (<target file name>)", "" adds nothing.
+
+    ``update``: what an earlier export from ``source`` copied is brought up to
+    date where it is; False adds another copy next to it. ``skip_sheets``:
+    worksheets (casefolded) to leave behind although the code uses them.
     """
     if Path(source.baseline.path).resolve() == Path(target.baseline.path).resolve():
         return _blocked("Choose a different add-in: this is the file that is open.")
@@ -1342,28 +1372,54 @@ def plan_export(
         return _blocked(
             "This file has a package digital signature; editing its ribbon would break it."
         )
-    for item in controls:
-        control, where = item.control, item.where
-        if control is None or where is None:
-            return _blocked("Choose where each ribbon control goes.")
-        src_part = source.xml_part_by_path(control.part_path)
-        tgt_part = target.xml_part_by_path(where.container.part_path)
-        if src_part is None or src_part.text is None:
-            return _blocked(f"{control.part_path} could not be read in {source.baseline.path.name}.")
-        if where.new_ribbon:
-            problem = ss.ribbon_blocker(target)
-            if problem:
-                return _blocked(problem)
-        elif tgt_part is None or tgt_part.text is None or not tgt_part.editable:
-            return _blocked(f"{where.container.part_path} is not editable in this add-in.")
-        if not _accepts(where.element, control.element):
-            return _blocked(f"A {control.element} cannot go in a {where.element}.")
     if label_suffix is None:
         label_suffix = default_label_suffix(target)
     try:
-        return _Porter(source, target, suffix, group_label, check_references, label_suffix).run(items)
+        porter = _Porter(source, target, suffix, group_label, check_references, label_suffix, update, skip_sheets)
+        checked: list[ExportItem] = []
+        for item in items:
+            if item.kind == "control":
+                placed = porter.choose_place(item)
+                if isinstance(placed, str):
+                    return _blocked(placed)
+                item = placed
+            checked.append(item)
+        return porter.run(checked)
     except PortError as exc:
         return _blocked(str(exc))
+
+
+def earlier_copies(source: DocumentDraft, target: DocumentDraft, *, suffix: str) -> list[ExportItem]:
+    """Everything of ``source`` an earlier export copied into ``target``: exporting these
+    items again brings all of it up to date (see ``PortPlan.outcomes`` for what changed)."""
+    if Path(source.baseline.path).resolve() == Path(target.baseline.path).resolve():
+        return []
+    porter = _Porter(source, target, suffix, "", False)
+    earlier = porter.earlier
+    if not earlier:
+        return []
+    controls = [
+        control
+        for control in portable_controls(source)
+        if not control.builtin and porter.earlier_control(control) is not None
+    ]
+    items = [ExportItem.of_control(c) for c in controls]
+    for key in earlier.modules:
+        mod = porter.src.modules[key]
+        items += [
+            ExportItem.of_macro(mod.name, name.name)
+            for item in mod.items
+            if item.kind == "proc"
+            for nk, name in item.names.items()
+            if (key, nk) in earlier.names
+        ]
+    items += [ExportItem.of_module(porter.src.modules[key].name) for key in earlier.classes]
+    items += [ExportItem.of_form(porter.src.modules[key].name) for key in earlier.forms]
+    if porter.src_book is not None:
+        items += [ExportItem.of_sheet(s.name) for s in porter.src_book.worksheets() if s.name.casefold() in earlier.sheets]
+    if earlier.book_class is not None and startup_code(source):
+        items.append(ExportItem.of_startup())
+    return items
 
 
 @dataclass(frozen=True)
@@ -1431,6 +1487,7 @@ def everything(source: DocumentDraft, target: DocumentDraft) -> tuple[list[Expor
     that runs when it opens and closes.
     """
     notes: list[str] = []
+    here = {item.key for item in earlier_copies(source, target, suffix=default_suffix(target)) if item.control}
     controls = portable_controls(source)
     parts = sorted({c.part_path for c in controls}, key=lambda path: not path.lower().endswith("customui14.xml"))
     if len(parts) > 1:
@@ -1446,6 +1503,9 @@ def everything(source: DocumentDraft, target: DocumentDraft) -> tuple[list[Expor
             for other in controls
         ):
             continue  # comes along with the control around it
+        if f"c:{control.key}" in here:
+            items.append(ExportItem.of_control(control))  # its copy is brought up to date where it is
+            continue
         targets = port_targets(target, control)
         index = default_target(control, targets)
         if index < 0:
@@ -1563,6 +1623,36 @@ class _Placed:
     elements: list[rs.RibbonElement]
     top: rs.RibbonElement
     subtree: list[rs.RibbonElement]
+    key: str = ""  # of the ExportItem
+    copy: _Copy | None = None  # the earlier copy, updated where it is
+    moved: _Copy | None = None  # the earlier copy, which goes: another place was chosen
+
+
+@dataclass(frozen=True)
+class _Copy:
+    """The control in the target's ribbon that an earlier export copied."""
+
+    part_path: str
+    element: str
+    control_id: str
+    display: str
+
+    def find(self, text: str) -> rs.RibbonElement | None:
+        return next(
+            (
+                e
+                for e in rs.element_tree(text)
+                if e.complete
+                and _local(e.name) == self.element
+                and rs.unescape(e.attr("id") or e.attr("idQ") or "").rsplit(":", 1)[-1] == self.control_id
+            ),
+            None,
+        )
+
+
+# One thing the export copies, for working out what changed: ("item", module, index),
+# ("class" | "form", module), ("sheet", name), ("control", key) or ("startup",).
+_Node = tuple
 
 
 class _Porter:
@@ -1574,6 +1664,8 @@ class _Porter:
         group_label: str,
         check_references: bool,
         label_suffix: str = "",
+        update: bool = True,
+        skip_sheets: frozenset[str] = frozenset(),
     ) -> None:
         self.label_suffix = label_suffix
         self.source = source
@@ -1659,10 +1751,174 @@ class _Porter:
         self.sheet_codes: dict[str, str] = {}  # source sheet name (casefold) -> its code name here
         self.name_names: dict[str, str] = {}  # source workbook name (casefold) -> its name here
         self._said_no_sheets = False
+        self.skip_sheets = skip_sheets
+        self.table_names: dict[str, str] = {}  # source table (casefold) -> its name here, when renamed
+        # Sheets the code picks by a name it works out: (module, token index, how the code says it).
+        self.computed: list[tuple[_Module, int, str]] = []
+        self.seen_strings: list[tuple[_Module, int]] = []
+        self.found_sheets: set[str] = set()  # sheets such code can find: named in cells or strings
+        self.cell_sheets: set[str] = set()  # ... named in a cell of a copied sheet
+        self._aliases: dict[tuple[str, int | None], set[str]] | None = None
+        # What an earlier export left here, and what becomes of each piece of it.
+        self.earlier = (
+            links.find(self.src, self.tgt, self.src_file, suffix, self.src_book, self.tgt_book)
+            if update
+            else links.Earlier()
+        )
+        self._mapped = {
+            (self.earlier.modules[module].name.casefold(), here.casefold())
+            for (module, _name), here in self.earlier.names.items()
+        }
+        self._controls_here: dict[tuple[str, str], _Copy] | None = None  # (element, id) -> it, on the target's ribbon
+        self._refreshed: set[str] = set()  # source modules whose earlier copy is written again
+        self.old_hooks: dict[str, str] = {}  # source module -> the ribbon hook its copy has
+        self.edges: dict[_Node, set[_Node]] = {}
+        self.pieces: dict[_Node, str] = {}  # NEW | UPDATE | SAME
+        self._node: _Node | None = None  # what is being collected
+        self.minor: list[str] = []
 
-    def note(self, text: str) -> None:
+    def note(self, text: str, *, minor: bool = False) -> None:
         if text not in self.notes:
             self.notes.append(text)
+            if minor:
+                self.minor.append(text)
+
+    def _uses(self, node: _Node) -> None:
+        """What is being collected needs ``node``."""
+        if self._node is not None and self._node != node:
+            self.edges.setdefault(self._node, set()).add(node)
+
+    # -- earlier copies --------------------------------------------------------------------
+
+    def earlier_control(self, control: PortableControl) -> _Copy | None:
+        """The copy of ``control`` an earlier export put on the target's ribbon."""
+        here = self.earlier.ids.get(control.control_id.rsplit(":", 1)[-1]) if not control.builtin else None
+        if here is None:
+            return None
+        if self._controls_here is None:
+            self._controls_here = {}
+            for part in rs.ribbon_parts(self.target):
+                elements = rs.element_tree(part.text) if part.editable and part.text is not None else []
+                for e in elements:
+                    own = rs.unescape(e.attr("id") or e.attr("idQ") or "").rsplit(":", 1)[-1]
+                    if own and e.complete:
+                        copy = _Copy(part.path, _local(e.name), own, rs.element_path(elements, e))
+                        self._controls_here.setdefault((copy.element, own), copy)
+        return self._controls_here.get((control.element, here))
+
+    def choose_place(self, item: ExportItem) -> ExportItem | str:
+        """``item`` with the place it goes, checked; or why it cannot go there."""
+        control, where = item.control, item.where
+        assert control is not None
+        src_part = self.source.xml_part_by_path(control.part_path)
+        if src_part is None or src_part.text is None:
+            return f"{control.part_path} could not be read in {self.src_file}."
+        if where is None and self.earlier_control(control) is None:
+            targets = port_targets(self.target, control)
+            index = default_target(control, targets)
+            if index < 0:
+                return f"{control.display} ({control.element}) has no place in this add-in's ribbon."
+            where = targets[index]
+        if where is None:
+            return item
+        tgt_part = self.target.xml_part_by_path(where.container.part_path)
+        if where.new_ribbon:
+            problem = ss.ribbon_blocker(self.target)
+            if problem:
+                return problem
+        elif tgt_part is None or tgt_part.text is None or not tgt_part.editable:
+            return f"{where.container.part_path} is not editable in this add-in."
+        if not _accepts(where.element, control.element):
+            return f"A {control.element} cannot go in a {where.element}."
+        return dataclasses.replace(item, where=where)
+
+    def _stays(self, copy: _Copy, where: PortTarget) -> bool:
+        """The earlier copy already is in the place ``where``."""
+        if where.new_tab:
+            return True
+        if copy.part_path != where.container.part_path:
+            return False
+        part = self.target.xml_part_by_path(copy.part_path)
+        elements = rs.element_tree((part.text or "") if part is not None else "")
+        current = copy.find((part.text or "") if part is not None else "")
+        while current is not None and current.parent >= 0:
+            current = elements[current.parent]
+            if current.start == where.container.open_start:
+                return True
+        return False
+
+    def _outcome(self, root: _Node) -> str:
+        """What happens to ``root``: new here, changed (it or anything it uses), or the same."""
+        state = self.pieces.get(root, SAME)
+        if state == NEW:
+            return NEW
+        seen, queue = {root}, [root]
+        while queue:
+            for node in self.edges.get(queue.pop(), ()):
+                if node not in seen:
+                    seen.add(node)
+                    queue.append(node)
+                    if self.pieces.get(node, SAME) != SAME:
+                        return UPDATE
+        return state
+
+    def _item_nodes(self, item: ExportItem) -> list[_Node]:
+        """The pieces an export item stands for."""
+        if item.control is not None:
+            return [("control", item.key)]
+        if item.kind in ("startup", "names"):
+            return [(item.kind,)]
+        key = item.module.casefold()
+        if item.kind == "sheet":
+            return [("sheet", key)]
+        mod = self.src.modules.get(key)
+        if mod is None:
+            return []
+        if mod.kind != "standard":
+            return [("form" if mod.kind == "form" else "class", key)]
+        return [
+            ("item", key, it.index)
+            for it in mod.items
+            if it.kind != "option" and (item.kind != "macro" or item.procedure.casefold() in it.names)
+        ]
+
+    def _record_outcomes(self, items: list[ExportItem]) -> None:
+        rank = {SAME: 0, UPDATE: 1, NEW: 2}
+        for item in items:
+            states = {self._outcome(node) for node in self._item_nodes(item)}
+            if states == {NEW} or not states:
+                self.plan.outcomes[item.key] = NEW
+            else:
+                self.plan.outcomes[item.key] = SAME if max(states, key=lambda x: rank[x]) == SAME else UPDATE
+        for key, sheet in self.sheets.items():
+            self.plan.sheets[sheet.name] = self.pieces.get(("sheet", key), NEW)
+
+    def _dependents(self) -> list[tuple[_Module, _Item]]:
+        """Copies in other modules that call a copied procedure whose parameters changed: they
+        are brought up to date too. Code of the target's own that does is mentioned."""
+        roots: list[tuple[_Module, _Item]] = []
+        for key in list(self._refreshed):
+            here = self.earlier.modules[key]
+            for index in self.selected.get(key, ()):
+                item = self.src.modules[key].items[index]
+                for nk in item.names if item.kind == "proc" else ():
+                    name = self.earlier.names.get((key, nk), "").casefold()
+                    old = next((it for it in here.by_name.get(name, []) if it.kind == "proc"), None)
+                    if old is None or _call_shape(old.signature) == _call_shape(item.signature):
+                        continue
+                    for mod in self.tgt.modules.values():
+                        if mod is here or not any(t.kind == "id" and t.text.casefold() == name for t in mod.toks):
+                            continue
+                        source = next((k for k, m in self.earlier.modules.items() if m is mod), None)
+                        if source is None:
+                            self.note(
+                                f"{mod.name} uses {self.earlier.names[(key, nk)]}, whose parameters changed: "
+                                "check that it still fits."
+                            )
+                        elif source not in self._refreshed:
+                            theirs = self.src.modules[source]
+                            roots += [(theirs, it) for it in theirs.items if self.earlier.holds(source, it)]
+        return roots
 
     # -- 1. the XML subtree and its callbacks ----------------------------------------------
 
@@ -1674,8 +1930,7 @@ class _Porter:
         parsed: dict[str, tuple[str, list[rs.RibbonElement]]] = {}
         for item in items:
             if item.kind == "control":
-                assert item.control is not None and item.where is not None
-                self._place(item.control, item.where, parsed, callback_refs)
+                self._place(item, parsed, callback_refs)
                 continue
             if item.kind == "startup":
                 roots += self._startup_roots()
@@ -1727,6 +1982,14 @@ class _Porter:
                     "copied; copy its macros instead."
                 )
         self._find_image_loader(callback_refs)
+        for placed in self.placed:
+            for e in placed.subtree:
+                for _attr, raw in _callback_attrs(e):
+                    ref = callback_refs.get(raw)
+                    if ref is not None:
+                        self.edges.setdefault(("control", placed.key), set()).update(
+                            ("item", ref[0].name.casefold(), it.index) for it in ref[0].by_name.get(ref[1], [])
+                        )
         for ref in callback_refs.values():
             if ref is not None:
                 mod, key = ref
@@ -1740,11 +2003,14 @@ class _Porter:
             more = self._sheet_closure()
             queued = self._take_sheet_queue()
             if not more and not queued:
-                break
+                more = self._dependents()
+                if not more:
+                    break
             self._collect(more, (), (), queued)
+        self._note_computed()
         self._decide_names([e for p in self.placed for e in p.subtree])
         draft = clone_draft(self.target)
-        if any(p.where.new_ribbon for p in self.placed):
+        if any(p.where.new_ribbon for p in self.placed if p.copy is None):
             part = ss.add_ribbon_part(draft, ss.blank_ribbon_xml())
             self.plan.summary.append(f"A ribbon for this add-in ({part.path})")
         self._write_modules(draft)
@@ -1756,11 +2022,14 @@ class _Porter:
         self._hook_image_loader(draft, callback_refs)
         self._chain_auto_macros(draft)
         self._locate_first(draft)
+        self._record_outcomes(items)
         self._final_checks(draft)
         self.plan.draft = None if self.plan.problems else draft
         return self.plan
 
-    def _place(self, control: PortableControl, where: PortTarget, parsed, callback_refs) -> None:
+    def _place(self, item: ExportItem, parsed, callback_refs) -> None:
+        control = item.control
+        assert control is not None
         if control.part_path not in parsed:
             part = self.source.xml_part_by_path(control.part_path)
             text = (part.text or "") if part is not None else ""
@@ -1785,7 +2054,21 @@ class _Porter:
             )
         ]
         subtree = _subtree(elements, top)
-        self.placed.append(_Placed(control, where, text, elements, top, subtree))
+        copy = self.earlier_control(control)
+        moved = None
+        if copy is not None and item.where is not None and not self._stays(copy, item.where):
+            copy, moved = None, copy
+        where = item.where
+        if where is None:
+            assert copy is not None  # choose_place gave the others one
+            here = self.target.xml_part_by_path(copy.part_path)
+            here_text = (here.text or "") if here is not None else ""
+            here_elements = rs.element_tree(here_text)
+            element = copy.find(here_text)
+            assert element is not None and element.parent >= 0
+            parent = here_elements[element.parent]
+            where = PortTarget(rs.element_container(here_text, parent, copy.part_path, rs.element_path(here_elements, parent)))
+        self.placed.append(_Placed(control, where, text, elements, top, subtree, item.key, copy, moved))
         callback_refs.update(self._callbacks(subtree))
 
     def _find_image_loader(self, callback_refs) -> None:
@@ -1856,6 +2139,7 @@ class _Porter:
     def _add_form(self, mod: _Module, *, root: bool = False) -> None:
         """Copy UserForm ``mod`` whole: its code, and its layout byte for byte."""
         key = mod.name.casefold()
+        self._uses(("form", key))
         if key in self.forms or key in self.reused_forms:
             return
         storage = self.source.form_storage_of(mod.draft)
@@ -1875,6 +2159,7 @@ class _Porter:
         existing = self.tgt.modules.get(key)
         if (
             not root
+            and key not in self.earlier.forms
             and existing is not None
             and existing.kind == "form"
             and _normalized(existing.body) == _normalized(mod.body)
@@ -1902,10 +2187,22 @@ class _Porter:
             if mod.kind != "standard":
                 return
             key = (mod.name.casefold(), item.index)
+            self._uses(("item", *key))
             chosen = self.selected.setdefault(key[0], set())
             if item.index in chosen or key in self.reused:
                 return
-            if key not in root_keys and not self._stateful(mod, item):
+            if key[0] in self.earlier.modules and key[0] not in self._refreshed:
+                # An earlier export copied code of this module: all of that is brought up to date.
+                self._refreshed.add(key[0])
+                node, self._node = self._node, None
+                for other in mod.items:
+                    if other.kind != "option" and self.earlier.holds(key[0], other):
+                        add_item(mod, other)
+                self._node = node
+                if item.index in chosen:
+                    return
+            held = self.earlier.holds(key[0], item)
+            if key not in root_keys and not held and not self._stateful(mod, item):
                 reuse = self._reusable(mod, item)
                 if reuse is not None:
                     self.reused[key] = reuse
@@ -1915,9 +2212,10 @@ class _Porter:
 
         def add_class(mod: _Module) -> None:
             key = mod.name.casefold()
+            self._uses(("class", key))
             if key in self.whole or key in self.reused_classes:
                 return
-            existing = self.tgt.modules.get(key)
+            existing = self.tgt.modules.get(key) if key not in self.earlier.classes else None
             if existing is not None and self._same_class(mod, existing):
                 self.reused_classes.add(key)
                 return
@@ -1925,6 +2223,7 @@ class _Porter:
             queue.append((mod, None))
 
         self._form_queue = queue
+        self._node = None
         for mod, item in roots:
             add_item(mod, item)
         for mod in form_roots:
@@ -1933,6 +2232,7 @@ class _Porter:
             add_class(mod)
         while queue:
             mod, item = queue.pop(0)
+            self._node = self._node_of(mod, item)
             span = range(len(mod.toks)) if item is None else mod.token_range(item.start, item.end)
             for k in span:
                 tok = mod.toks[k]
@@ -1943,8 +2243,10 @@ class _Porter:
                         self._follow(ref, add_item, add_class)
                     self._state_ref(mod, k)
                 elif tok.kind == "str":
+                    self.seen_strings.append((mod, k))
                     self._string_ref(mod, k, add_item)
                     self._state_ref(mod, k)
+        self._node = None
         # Option / Def* / #Const lines of each module code comes from; drop modules
         # that turned out to contribute nothing (all their code was reused).
         for key in list(self.selected):
@@ -1953,6 +2255,16 @@ class _Porter:
                 del self.selected[key]
                 continue
             self.selected[key] |= {it.index for it in mod.items if it.kind == "option"}
+
+    def _node_of(self, mod: _Module, item: _Item | None) -> _Node:
+        key = mod.name.casefold()
+        if item is not None and mod.kind == "standard":
+            return ("item", key, item.index)
+        if mod is self.book:
+            return ("startup",)
+        if key in self.sheet_modules:
+            return ("sheet", self.sheet_modules[key].name.casefold())
+        return ("form" if mod.kind == "form" else "class", key)
 
     def _follow(self, ref: _Ref, add_item, add_class) -> None:
         target = ref.module
@@ -1997,6 +2309,9 @@ class _Porter:
             self.note(f"{sheet.name} is a {sheet.kind or 'sheet'} of {self.src_file}; only worksheets are copied.")
             return False
         key = sheet.name.casefold()
+        if key in self.skip_sheets:
+            return False
+        self._uses(("sheet", key))
         if key in self.sheets:
             return True
         self.sheets[key] = sheet
@@ -2024,10 +2339,76 @@ class _Porter:
             obj = toks[k - 2] if k >= 2 else None
             if _word(obj) == "thisworkbook" or (_word(obj) == "me" and mod is self.book):
                 return True
+            if obj is not None and obj.kind == "id" and not (k >= 3 and _is_op(toks[k - 3], ".")):
+                return _word(obj) in self._book_aliases(mod, toks[k].start)  # Set wb = ThisWorkbook
+            if _is_op(obj, ")"):
+                start = _call_start(toks, k - 2)
+                return start is not None and self._own_book(mod, toks[start : k - 1])
             if obj is None or obj.kind == "nl" or (obj.kind == "op" and obj.text not in (")",)):
                 return self._with_book(mod, k)  # .Worksheets(...) inside a With block
             return False
         return mod is self.book  # ThisWorkbook's own code: Worksheets(...) is its own
+
+    def _own_book(self, mod: _Module, expr: list[_Tok]) -> bool:
+        """``expr`` is the source workbook: ThisWorkbook, Workbooks("<its name>")."""
+        words = [_word(t) or t.text for t in expr]
+        if words[:2] == ["application", "."]:
+            expr, words = expr[2:], words[2:]
+        if words == ["thisworkbook"] or (words == ["me"] and mod is self.book):
+            return True
+        if words[:2] != ["workbooks", "("] or words[-1] != ")":
+            return False
+        if words[2:-1] == ["thisworkbook", ".", "name"]:
+            return True
+        return len(expr) == 4 and expr[2].kind == "str" and expr[2].text.casefold() == self.src_file.casefold()
+
+    def _book_aliases(self, mod: _Module, pos: int) -> set[str]:
+        """Names (casefolded) that stand for the source workbook at ``pos`` of ``mod``: variables
+        and functions only ever set to it (``Set wb = ThisWorkbook``)."""
+        if self._aliases is None:
+            self._aliases = self._find_aliases()
+        item = next((it for it in mod.items if it.start <= pos < it.end), None)
+        key = mod.name.casefold()
+        found = self._aliases.get(("", None), set()) | self._aliases.get((key, None), set())
+        return found | (self._aliases.get((key, item.index), set()) if item is not None else set())
+
+    def _find_aliases(self) -> dict[tuple[str, int | None], set[str]]:
+        found: dict[tuple[str, int | None], set[str]] = {}
+        other: set[tuple[str, int | None, str]] = set()
+        sets: list[tuple[str, _Module, int, int, str, bool]] = []
+        for key, mod in self.src.modules.items():
+            for k, tok in enumerate(mod.toks[:-3]):
+                if tok.kind != "id" or tok.text.casefold() != "set" or mod.toks[k + 1].kind != "id" or not _is_op(mod.toks[k + 2], "="):
+                    continue
+                if k and mod.toks[k - 1].kind != "nl" and not _is_op(mod.toks[k - 1], ":") and (
+                    _word(mod.toks[k - 1]) not in ("then", "else")
+                ):
+                    continue
+                end = k + 3
+                while end < len(mod.toks) and mod.toks[end].kind != "nl" and not _is_op(mod.toks[end], ":"):
+                    end += 1
+                own = self._own_book(mod, mod.toks[k + 3 : end])
+                if own or [_word(t) for t in mod.toks[k + 3 : end]] != ["nothing"]:
+                    sets.append((key, mod, k, end, _word(mod.toks[k + 1]), own))
+        books = {name for *_rest, name, own in sets if own}
+        for key, mod, k, _end, name, own in sets:
+            if name not in books:
+                continue
+            at = mod.toks[k].start
+            item = next((it for it in mod.items if it.start <= at < it.end), None)
+            scope: tuple[str, int | None] = (key, item.index if item is not None else None)
+            if item is not None and name not in _local_names(mod, item):
+                # A module's variable, or what the function returns.
+                owner = next((it for it in mod.by_name.get(name, [])), None)
+                public = name in self.src.public if owner is None else owner.names[name].public
+                scope = ("" if public else key, None)
+            if own:
+                found.setdefault(scope, set()).add(name)
+            else:
+                other.add((*scope, name))
+        for scope, name in [((a, b), c) for a, b, c in other]:
+            found.get(scope, set()).discard(name)
+        return found
 
     def _with_book(self, mod: _Module, k: int) -> bool:
         """The innermost With block around token ``k`` is ``With ThisWorkbook``."""
@@ -2048,8 +2429,11 @@ class _Porter:
                 depth += 1
             elif first == "with":
                 if depth == 0:
-                    return any(_word(t) == "thisworkbook" for t in toks[start:j + 1]) or (
-                        mod is self.book and _word(toks[start + 1]) == "me"
+                    return (
+                        any(_word(t) == "thisworkbook" for t in toks[start:j + 1])
+                        or (mod is self.book and _word(toks[start + 1]) == "me")
+                        or self._own_book(mod, toks[start + 1 : j + 1])
+                        or (j == start + 1 and _word(toks[j]) in self._book_aliases(mod, toks[k].start))
                     )
                 depth -= 1
             elif first in ("sub", "function", "property") or second in ("sub", "function", "property"):
@@ -2107,18 +2491,10 @@ class _Porter:
                 if word != "names":
                     self.whole_collections.add((mod.name, collection))  # said if sheets are copied
                 return
-            if word != "names" and self.tgt_book is not None:
-                own = len(self.tgt_book.sheets)
-                self.note(
-                    f"{mod.name} picks a sheet with {collection}(…) worked out as it runs: if that is a number, "
-                    f"it counts {self.tgt_file}'s own {own} sheet(s) first here, so it finds a different sheet."
-                )
-            if not self.all_names:
-                self.note(
-                    f"{mod.name} reads {collection} with a name worked out as it runs: "
-                    f"only the sheets and names the code spells out are copied (export everything "
-                    f"from {self.src_file} to bring them all)."
-                )
+            if word != "names":
+                self.computed.append((mod, k, collection))  # see _find_computed
+            elif not self.all_names:
+                self._note_worked_out(mod, collection)
             return
         owner, tok = literal
         if word == "names":
@@ -2131,6 +2507,74 @@ class _Porter:
         if sheet is not None and self._want_sheet(sheet):
             self.book_strings[(owner.name, tok.start)] = ("sheet", tok.text)
 
+    def _note_worked_out(self, mod: _Module, collection: str) -> None:
+        self.note(
+            f"{mod.name} reads {collection} with a name worked out as it runs: "
+            f"only the sheets and names the code spells out are copied (export everything "
+            f"from {self.src_file} to bring them all)."
+        )
+
+    def _find_computed(self) -> bool:
+        """The sheets code can mean that picks one by a name it works out: those named in a
+        cell of a copied sheet (an index of templates), in a string of the copied code, or
+        with the beginning the code spells out (``Worksheets("TPL_" & id)``)."""
+        book = self.src_book
+        if book is None or self.tgt_book is None or not (self.computed or self.whole_collections):
+            return False
+        before = len(self.sheets)
+        named = {s.name.casefold(): s for s in book.worksheets()}
+
+        def take(key: str) -> bool:
+            if key not in self.sheets and not self._want_sheet(named[key]):
+                return False
+            self.found_sheets.add(key)
+            return True
+
+        for mod, k in list(self.seen_strings):
+            tok = mod.toks[k]
+            key = tok.text.casefold()
+            if key in named and (mod.name, tok.start) not in self.book_strings and not _names_a_sheet_elsewhere(mod, k):
+                self._node = self._node_of(mod, next((i for i in mod.items if i.start <= tok.start < i.end), None))
+                if take(key):
+                    self.book_strings[(mod.name, tok.start)] = ("sheet", tok.text)
+        for mod, k, _collection in self.computed:
+            toks = mod.toks
+            first = toks[k + 2] if k + 3 < len(toks) and _is_op(toks[k + 3], "&") else None
+            literal = None
+            if first is not None and first.kind == "str":
+                literal = first
+            elif first is not None and first.kind == "id":
+                found = self._const_literal(mod, k + 2)
+                literal = found[1] if found is not None and found[1].kind == "str" else None
+            if literal is not None and len(literal.text) > 1:
+                self._node = self._node_of(mod, next((i for i in mod.items if i.start <= toks[k].start < i.end), None))
+                for key in named:
+                    if key.startswith(literal.text.casefold()):
+                        take(key)
+        if any(not _numeric_argument(mod, k) for mod, k, _collection in self.computed):
+            for key, sheet in list(self.sheets.items()):
+                self._node = ("sheet", key)
+                for name in sorted((sc.cell_texts(book, sheet) & set(named)) - {key}):
+                    if take(name):
+                        self.cell_sheets.add(name)
+        self._node = None
+        return len(self.sheets) > before
+
+    def _note_computed(self) -> None:
+        """Say so when nothing tells which sheets a computed name can mean."""
+        if self.tgt_book is None:
+            return
+        for mod, k, collection in self.computed:
+            if self.found_sheets and not _numeric_argument(mod, k):
+                continue
+            own = len(self.tgt_book.sheets)
+            self.note(
+                f"{mod.name} picks a sheet with {collection}(…) worked out as it runs: if that is a number, "
+                f"it counts {self.tgt_file}'s own {own} sheet(s) first here, so it finds a different sheet."
+            )
+            if not self.all_names:
+                self._note_worked_out(mod, collection)
+
     def _sheet_closure(self) -> list[tuple[_Module, _Item]]:
         """What the copied sheets and names refer to: more sheets and names (taken here)
         and the worksheet functions their formulas call (returned, to collect)."""
@@ -2140,12 +2584,21 @@ class _Porter:
             return roots
         changed = True
         while changed:
-            changed = False
+            changed = self._find_computed()
             for sheet in list(self.sheets.values()):
                 if ("sheet", sheet.name.casefold()) not in self._scanned:
                     self._scanned.add(("sheet", sheet.name.casefold()))
-                    deps = sc.sheet_dependencies(book.part_text(sheet.part))
+                    self._node = ("sheet", sheet.name.casefold())
+                    deps = sc.sheet_dependencies(book.part_text(sheet.part), sp.part_formulas(book.draft, sheet.part))
                     changed |= self._take(deps, roots, sheet.index)
+                    # Macros the shapes on the sheet run are run by name, as a callback is.
+                    for word in sp.part_macros(book.draft, sheet.part):
+                        for mod, item in self.src.public.get(word, []):
+                            if item.names[word].what == "proc":
+                                self._uses(("item", mod.name.casefold(), item.index))
+                                self.forced.add((mod.name.casefold(), word))
+                                roots.append((mod, item))
+                    self._node = None
             for key, name in list(self.def_names.items()):
                 if ("name", key) not in self._scanned:
                     self._scanned.add(("name", key))
@@ -2191,6 +2644,7 @@ class _Porter:
             self._scanned.add(("function", word))
             for mod, item in self.src.public.get(word, []):
                 if item.names[word].what == "proc":
+                    self._uses(("item", mod.name.casefold(), item.index))
                     roots.append((mod, item))
         return changed
 
@@ -2199,8 +2653,13 @@ class _Porter:
         if (not self.sheets and not self.def_names) or self.tgt_book is None:
             return
         taken = {s.name.casefold() for s in self.tgt_book.sheets}
+        for key, here in self.earlier.sheets.items():
+            if key in self.sheets:
+                self.sheet_names[key], self.sheet_codes[key] = here.name, here.code_name
         stem = re.sub(r"[\[\]:*?/\\']", "", Path(self.src_file).stem).strip() or "Copy"
         for sheet in sorted(self.sheets.values(), key=lambda s: s.index):
+            if sheet.name.casefold() in self.sheet_names:
+                continue  # its earlier copy
             new, n = sheet.name, 1
             while new.casefold() in taken or sc.valid_sheet_name(new) is not None:
                 tail = f" ({stem})" if n == 1 else f" ({stem} {n})"
@@ -2214,6 +2673,8 @@ class _Porter:
         by_sheet = {s.name.casefold(): key for key, s in self.sheet_modules.items()}
         for sheet in sorted(self.sheets.values(), key=lambda s: s.index):
             key = by_sheet.get(sheet.name.casefold())
+            if sheet.name.casefold() in self.sheet_codes:
+                continue
             if key is not None:
                 self.sheet_codes[sheet.name.casefold()] = self.module_names[key]
                 continue
@@ -2223,6 +2684,7 @@ class _Porter:
             self.sheet_codes[sheet.name.casefold()] = code
             if code != (sheet.code_name or code):
                 self.plan.renames.append(("sheet code name", sheet.code_name, code))
+        self._decide_table_names()
         taken_names = {n.name.casefold() for n in self.tgt_book.names if n.local is None}
         for (key, local), name in list(self.def_names.items()):
             if local is not None:
@@ -2230,6 +2692,11 @@ class _Porter:
             if name.builtin:
                 if key in taken_names:
                     del self.def_names[(key, local)]  # this workbook's own setting stays
+                continue
+            here = self._earlier_name(name)
+            if here is not None:
+                if here != name.name:
+                    self.name_names[key] = here
                 continue
             new, n = name.name, 1
             while new.casefold() in taken_names:
@@ -2240,6 +2707,40 @@ class _Porter:
                 self.name_names[key] = new
                 self.plan.renames.append(("name", name.name, new))
 
+    def _earlier_name(self, name: sc.DefinedName) -> str | None:
+        """What the copy of defined name ``name`` that an earlier export made is called here."""
+        assert self.tgt_book is not None
+        if not self.earlier:
+            return None
+        sheets = {here.name.casefold() for here in self.earlier.sheets.values()}
+        for wanted in (name.name, name.name + self.suffix):
+            for here in self.tgt_book.names:
+                if here.local is not None or here.name.casefold() != wanted.casefold():
+                    continue
+                refs = sc.scan_formula(here.formula).sheets()
+                plain = re.sub(re.escape(self.suffix) + r"\b", "", here.formula)  # as it was before renames
+                if (refs and refs <= sheets) or (not refs and (wanted != name.name or plain == name.formula)):
+                    return here.name
+        return None
+
+    def _decide_table_names(self) -> None:
+        """A table's name is unique in a workbook: a clash gets a new one, which code and formulas follow."""
+        assert self.tgt_book is not None and self.src_book is not None
+        ours = {here.part for key, here in self.earlier.sheets.items() if key in self.sheets}
+        taken = {n.name.casefold() for n in self.tgt_book.names if n.local is None}
+        for sheet in self.tgt_book.sheets:
+            if sheet.part and sheet.part not in ours:
+                taken |= {t.casefold() for t in sp.sheet_tables(self.target, sheet.part)}
+        for sheet in sorted(self.sheets.values(), key=lambda s: s.index):
+            for table in sp.sheet_tables(self.source, sheet.part):
+                new, n = table, 1
+                while new.casefold() in taken:
+                    new, n = f"{table}{self.suffix}{n if n > 1 else ''}", n + 1
+                taken.add(new.casefold())
+                if new != table:
+                    self.table_names[table.casefold()] = new
+                    self.plan.renames.append(("table", table, new))
+
     def _write_sheets(self, draft: DocumentDraft) -> None:
         """The copied worksheets and defined names (names come along without any sheet too)."""
         if (not self.sheets and not self.def_names) or self.src_book is None:
@@ -2248,21 +2749,6 @@ class _Porter:
         if target_book is None:
             return
         by_sheet = {s.name.casefold(): key for key, s in self.sheet_modules.items()}
-        copies: list[sc.SheetCopy] = []
-        for sheet in sorted(self.sheets.values(), key=lambda s: s.index):
-            code = self.sheet_codes[sheet.name.casefold()]
-            key = by_sheet.get(sheet.name.casefold())
-            body, header = "", ""
-            if key is not None:
-                mod = self.src.modules[key]
-                body = self._rewrite(mod, 0, len(mod.body)).lstrip("\n")
-                header = mod.draft.hidden_header or ""
-            if "attribute vb_base" not in header.casefold():
-                header = _SHEET_HEADER
-            module = _new_sheet_module(code, body, replace_vb_name(header, code))
-            draft.modules.append(module)
-            self.new_modules[key or f"sheet:{sheet.name.casefold()}"] = module
-            copies.append(sc.SheetCopy(sheet, self.sheet_names[sheet.name.casefold()], code))
         names = [
             (n, self.name_names.get(n.name.casefold(), n.name) if n.local is None else n.name)
             for n in self.def_names.values()
@@ -2270,25 +2756,90 @@ class _Porter:
         functions = {
             nk: new for (k, nk), new in self.symbol_names.items() if self.src.modules[k].kind == "standard"
         }
+        copies: list[sc.SheetCopy] = []
+        kept: dict[str, str] = {}
+        for sheet in sorted(self.sheets.values(), key=lambda s: s.index):
+            sheet_key = sheet.name.casefold()
+            code, name = self.sheet_codes[sheet_key], self.sheet_names[sheet_key]
+            here = target_book.sheet_named(name) if sheet_key in self.earlier.sheets else None
+            digest = sc.sheet_digest(self.src_book, sheet, self._sheet_renames(sheet, functions))
+            key = by_sheet.get(sheet_key)
+            body, header = "", ""
+            if key is not None:
+                mod = self.src.modules[key]
+                body = self._rewrite(mod, 0, len(mod.body)).lstrip("\n")
+                header = mod.draft.hidden_header or ""
+            body = f"{links.marker(self.src_file, links.SHEET, sheet.name, digest)}\n{body}"
+            was = f" (from {sheet.name})" if name != sheet.name else ""
+            existing = draft.find_current(code) if here is not None else None
+            if here is not None and existing is not None:
+                same = self.earlier.digests.get(sheet_key) == digest
+                changed = self._rewrite_module(existing, body) or not same
+                self.pieces[("sheet", sheet_key)] = UPDATE if changed else SAME
+                (self.plan.updates if changed else self.plan.unchanged).append(f"Worksheet {name}{was}")
+                if same:
+                    kept[sheet_key] = name
+                    continue
+            else:
+                if "attribute vb_base" not in header.casefold():
+                    header = _SHEET_HEADER
+                module = _new_sheet_module(code, body, replace_vb_name(header, code))
+                draft.modules.append(module)
+                self.new_modules[key or f"sheet:{sheet_key}"] = module
+                self.pieces[("sheet", sheet_key)] = NEW
+                self.plan.summary.append(f"Worksheet {name}{was}, code module {code}")
+            copies.append(sc.SheetCopy(sheet, name, code, here))
+        renamed = {key: new for key, new in self.sheet_names.items() if key in self.cell_sheets}
         try:
-            notes = sc.copy_into(self.src_book, target_book, copies, names, functions=functions)
+            notes = sc.copy_into(
+                self.src_book, target_book, copies, names, functions=functions, known=kept,
+                macros=functions, tables=self.table_names,
+                cells={k: v for k, v in renamed.items() if v.casefold() != k},
+            )
         except (sc.SheetCopyError, rs.RibbonEditError) as exc:
             self.plan.problems.append(str(exc))
             return
         for text in notes:
             self.note(text)
-        for name, collection in sorted(self.whole_collections) if copies else ():
+        for name, collection in sorted(self.whole_collections) if self.sheets else ():
             self.note(
                 f"{name} goes through {collection} as a whole (a count or a loop): here that also "
                 f"includes {self.tgt_file}'s own sheets."
             )
-        for copy in copies:
-            was = f" (from {copy.sheet.name})" if copy.name != copy.sheet.name else ""
-            self.plan.summary.append(f"Worksheet {copy.name}{was}, code module {copy.code_name}")
-        shown = sorted((new for n, new in names if not n.builtin), key=str.casefold)
-        if shown:
+        have = {(n.name.casefold(), n.local) for n in target_book.names}
+        shown = sorted(
+            (new for n, new in names if not n.builtin and (n.local is not None or (new.casefold(), None) not in have)),
+            key=str.casefold,
+        )
+        if shown and (copies or any(n.local is None for n, _new in names)):
+            self.pieces[("names",)] = NEW
             self.plan.summary.append(f"Defined names: {', '.join(shown)}")
-        self.plan.new_module_ids += [m.id for m in self.new_modules.values() if m.id not in self.plan.new_module_ids]
+        self.plan.new_module_ids += [
+            m.id for m in self.new_modules.values()
+            if m.id not in self.plan.new_module_ids and self.target.module_by_id(m.id) is None
+        ]
+
+    def _sheet_renames(self, sheet: sc.Sheet, functions: dict[str, str]) -> str:
+        """How the formulas and shapes of ``sheet`` are rewritten here, as one text."""
+        assert self.src_book is not None
+        info = sc.sheet_dependencies(self.src_book.part_text(sheet.part), sp.part_formulas(self.source, sheet.part))
+        maps = {**self.table_names, **self.name_names}
+        words = [(w, maps[w]) for w in sorted(info.names()) if w in maps]
+        words += [(w, self.sheet_names[w]) for w in sorted(info.sheets()) if w in self.sheet_names]
+        used = set(info.functions()) | sp.part_macros(self.source, sheet.part)
+        words += [(w, functions[w]) for w in sorted(used) if w in functions]
+        if self.cell_sheets:
+            words += [(w, self.sheet_names[w]) for w in sorted(self.cell_sheets & sc.cell_texts(self.src_book, sheet))]
+        return ";".join(f"{old}={new}" for old, new in words if old != new.casefold())
+
+    def _rewrite_module(self, module: ModuleDraft, body: str) -> bool:
+        """Give a module that is here already this code; True when that changes it."""
+        if module.body == body:
+            return False
+        module.body = body
+        if module.id not in self.plan.changed_module_ids:
+            self.plan.changed_module_ids.append(module.id)
+        return True
 
     def _statement_words(self, mod: _Module, k: int) -> set[str]:
         words: set[str] = set()
@@ -2304,6 +2855,9 @@ class _Porter:
         value = tok.text
         if not value or (mod.name, tok.start) in self.macro_strings:
             return  # empty, or already known to name a macro (a constant joined into ribbon XML)
+        if _argument_of(mod, k)[0] == "listobjects":
+            self.book_strings.setdefault((mod.name, tok.start), ("table", value))
+            return
         if value.casefold() in self.src_ids:
             self.id_strings.add((mod.name, tok.start))
             return
@@ -2675,7 +3229,7 @@ class _Porter:
         code = _item_code(mod, item)
         key = next(iter(item.names))
         for tmod, titem in self.tgt.public.get(key, []):
-            if self._same_item(mod, item, tmod, titem):
+            if (tmod.name.casefold(), key) not in self._mapped and self._same_item(mod, item, tmod, titem):
                 return tmod.name
         if len(item.names) != 1:
             return None
@@ -2685,7 +3239,7 @@ class _Porter:
             if tkey == key or not tkey.startswith(key):
                 continue
             for tmod, titem in entries:
-                if set(titem.names) != {tkey}:
+                if set(titem.names) != {tkey} or (tmod.name.casefold(), tkey) in self._mapped:
                     continue
                 other = titem.names[tkey].name
                 renamed = re.sub(
@@ -2784,6 +3338,7 @@ class _Porter:
         stem = Path(self.tgt_file).stem
         bars = {value.casefold() for role, value in self.state_refs.values() if role == "bar_new"}
         chosen: dict[tuple[str, str], str] = {}
+        here = [t for m in self.earlier.modules.values() for t in m.toks]
         for key, (role, value) in self.state_refs.items():
             if not value or (role == "bar_ref" and value.casefold() not in bars):
                 continue  # a built-in toolbar ("Cell", "Worksheet Menu Bar" ...)
@@ -2792,7 +3347,8 @@ class _Porter:
                 new = f"{value} ({stem})" if kind == "toolbar" else value + self.suffix
                 chosen[(kind, value.casefold())] = new
                 label = {"setting": "registry settings", "toolbar": "toolbar", "tag": "control tag"}[kind]
-                self.plan.renames.append((label, value, new))
+                if not (self.earlier and any(t.kind == "str" and t.text == new for t in here)):
+                    self.plan.renames.append((label, value, new))
             self.state_names[key] = chosen[(kind, value.casefold())]
         for key in sorted(self.shortcuts, key=str.casefold):
             mine = any(key in _shortcuts_of(mod) for mod in self.tgt.modules.values())
@@ -2814,8 +3370,11 @@ class _Porter:
         tgt_codes = {s.code_name.casefold() for s in self.tgt_book.sheets if s.code_name} if self.tgt_book else set()
         modules = _Namer(tgt_modules | tgt_public | tgt_callbacks | tgt_codes, self.suffix)
         interfaces = self._interfaces()
+        self._keep_names()
         for key in [*self.selected, *sorted(self.whole), *sorted(self.forms), *sorted(self.sheet_modules)]:
             mod = self.src.modules[key]
+            if key in self.module_names:
+                continue  # its earlier copy
             # VBA splits Interface_Member at the first underscore: an interface's new name has none.
             suffix = self.suffix.replace("_", "") if key in interfaces else None
             new = modules.fresh(mod.name, limit=MAX_MODULE_NAME, suffix=suffix)
@@ -2831,15 +3390,18 @@ class _Porter:
             stem = re.sub(r"[^A-Za-z0-9]", "", Path(self.src_file).stem)[:18] or "Imported"
             stem = stem if stem[0].isalpha() else "A" + stem
             avoid = set(self.src.modules) | set(self.src.public)
+            if self.earlier.book_class is not None:
+                self.book_class = self.earlier.book_class.name
+            if self.earlier.book_class is not None and self.earlier.book_module is not None:
+                self.book_module = self.earlier.book_module.name
+        if self.book is not None and not self.book_class:
             self.book_class = modules.fresh(stem + "Workbook", limit=MAX_MODULE_NAME)
+        if self.book is not None and not self.book_module:
             self.book_module = modules.fresh(stem + "Startup", limit=MAX_MODULE_NAME)
+        if self.book is not None and self.earlier.book_class is None:
             for name in (self.book_class, self.book_module):
                 if name.casefold() in avoid:
                     raise PortError(f"{name} is used in {self.src_file}; rename it there first.")
-            self.plan.summary.append(
-                f"Class module {self.book_class}: {self.src_file}'s {self.book.name} code "
-                "(its workbook events)"
-            )
         self._decide_sheet_names(modules)
 
         # A renamed symbol must not equal anything in the target, any new module, or
@@ -2876,6 +3438,13 @@ class _Porter:
                     force = (key, name_key) in self.forced or (
                         name.what == "proc" and name.public and _is_routine(item)
                     )
+                    if (key, name_key) in self.earlier.names:
+                        if name.what == "proc" and name_key in _AUTO_MACROS:
+                            if self.symbol_names[(key, name_key)].casefold() == name_key:
+                                kept_autos.add(name_key)
+                            else:
+                                self.auto_chains.append((key, item, name_key))
+                        continue
                     if name.what == "proc" and name_key in _AUTO_MACROS:
                         if name_key in tgt_autos or name_key in kept_autos:
                             force = True
@@ -2896,7 +3465,9 @@ class _Porter:
             if new != name.name:
                 self.symbol_names[(key, name_key)] = new
                 self.plan.renames.append((_WHAT_LABELS.get(name.what, name.what), name.name, new))
-        if self.book is not None:
+        if self.book is not None and self.earlier.book_holder:
+            self.book_holder = self.earlier.book_holder
+        elif self.book is not None:
             self.book_holder = symbols.fresh(
                 self.book_class.removesuffix("Workbook") + "Book",
                 avoid=copied | source_names | {self.book_class.casefold(), self.book_module.casefold()},
@@ -2936,6 +3507,37 @@ class _Porter:
                 own = re.sub(r"[^A-Za-z0-9_]", "", Path(self.tgt_file).stem) or "Addin"
                 self.new_tab_id = ids.fresh("tab" + own[0].upper() + own[1:])
 
+    def _keep_names(self) -> None:
+        """What an earlier export copied keeps the names it has here."""
+        for found in (self.earlier.modules, self.earlier.classes, self.earlier.forms):
+            for key, mod in found.items():
+                if key in self.selected or key in self.whole or key in self.forms:
+                    self.module_names[key] = mod.name
+        for key, sheet in self.sheet_modules.items():
+            here = self.earlier.sheets.get(sheet.name.casefold())
+            if here is not None:
+                self.module_names[key] = here.code_name
+        for (key, name), here in self.earlier.names.items():
+            if key in self.selected:
+                self.symbol_names[(key, name)] = here
+        for placed in self.placed:
+            if placed.copy is None:
+                continue
+            part = self.target.xml_part_by_path(placed.copy.part_path)
+            text = (part.text or "") if part is not None else ""
+            old = placed.copy.find(text)
+            assert old is not None
+            inside = {
+                rs.unescape(e.attr("id") or e.attr("idQ") or "").rsplit(":", 1)[-1]
+                for e in rs.element_tree(text)
+                if old.start <= e.start < old.end
+            }
+            for e in placed.subtree:
+                raw = e.attr("id") or e.attr("idQ")
+                here = self.earlier.ids.get(rs.unescape(raw).rsplit(":", 1)[-1]) if raw else None
+                if raw and here in inside:
+                    self.id_names[raw] = here
+
     # -- 4. the VBA text ---------------------------------------------------------------------------
 
     def _rewrite(self, mod: _Module, start: int, end: int) -> str:
@@ -2957,7 +3559,7 @@ class _Porter:
                 edits.append((tok.start, tok.end, '"' + new.replace('"', '""') + '"'))
                 self.note(
                     f'{mod.name}: {said} now names its sheet, "{new}": here the copied sheets come '
-                    f"after {self.tgt_file}'s own, so the number would find another sheet."
+                    f"after {self.tgt_file}'s own, so the number would find another sheet.", minor=True
                 )
                 continue
             if tok.kind == "id":
@@ -3048,7 +3650,7 @@ class _Porter:
         book_ref = self.book_strings.get((mod.name, tok.start))
         if book_ref is not None:
             kind, value = book_ref
-            names = self.sheet_names if kind == "sheet" else self.name_names
+            names = {"sheet": self.sheet_names, "table": self.table_names}.get(kind, self.name_names)
             new = names.get(value.casefold())
             return new if new is not None and new != tok.text else None
         callbacks = self.xml_strings.get((mod.name, tok.start))
@@ -3094,27 +3696,144 @@ class _Porter:
             return new if new != tok.text else None
         return None
 
-    def _module_body(self, mod: _Module, chosen: set[int]) -> str:
+    def _module_body(self, mod: _Module, chosen: set[int], kept: list[tuple[str, str]] | tuple = ()) -> str:
+        """The copy of ``mod``'s ``chosen`` items; ``kept``: (kind, code) this add-in added to the copy."""
         items = [mod.items[i] for i in sorted(chosen)]
         options = [it for it in items if it.kind == "option"]
         decls = [it for it in items if it.kind == "decl"]
         procs = [it for it in items if it.kind == "proc"]
-        head = [f"' Imported from {self.src_file} (module {mod.name}) by VBA Add-in Editor."]
+        head = [links.marker(self.src_file, links.MODULE, mod.name)]
         head += [self._rewrite(mod, it.start, it.end).strip("\n") for it in options]
         blocks = ["\n".join(head)]
-        if decls:
-            texts = [self._rewrite(mod, it.start, it.end).strip("\n") for it in decls]
+        texts = [self._rewrite(mod, it.start, it.end).strip("\n") for it in decls]
+        texts += [text for kind, text in kept if kind != "proc"]
+        if texts:
             joined = texts[0]
             for before, text in pairwise(texts):
                 # One-line declarations stay together; blocks get a blank line around them.
                 joined += ("\n\n" if "\n" in before or "\n" in text else "\n") + text
             blocks.append(joined)
         blocks += [self._rewrite(mod, it.start, it.end).strip("\n") for it in procs]
+        blocks += [text for kind, text in kept if kind == "proc"]
         return "\n\n".join(blocks) + "\n"
+
+    def _update_module(self, draft: DocumentDraft, mod: _Module, chosen: set[int], here: _Module) -> None:
+        """Bring the copy ``here`` of ``mod`` up to date. Code this add-in's author added to it
+        stays, and so do the calls another export added to the copied procedures."""
+        key = mod.name.casefold()
+        module = draft.module_by_id(here.draft.id)
+        assert module is not None
+        fresh = _model(module, self._module_body(mod, chosen))
+        kept: list[tuple[str, str]] = []
+        gone: list[str] = []
+        codes = {_item_code(fresh, it) for it in fresh.items}
+        for it in here.items:
+            if it.kind == "option" or any(name in fresh.by_name for name in it.names) or _item_code(here, it) in codes:
+                continue
+            text = here.body[it.start : it.end].strip("\n")
+            if it.kind == "proc" and text.startswith(links.HOOK_NOTE):
+                self.old_hooks[key] = next(iter(it.names.values())).name
+                continue
+            kept.append((it.kind, text))
+            gone += [n.name for nk, n in it.names.items() if nk.endswith(self.suffix.casefold())]
+        body = self._module_body(mod, chosen, kept)
+        body = self._keep_calls(module, here, body)
+        if key in self.old_hooks:  # written again, with what it sets now, by _hook_ribbon_vars
+            hook = next(it for it in here.by_name[self.old_hooks[key].casefold()])
+            body = body.rstrip("\n") + "\n\n" + here.body[hook.start : hook.end].strip("\n") + "\n"
+        if gone:
+            self.note(
+                f"{module.current_name}: {', '.join(gone)} is not in {self.src_file}'s {mod.name} any more; "
+                "it was kept.", minor=True,
+            )
+        new = _model(module, body)
+        changed: list[str] = []
+        added: list[str] = []
+        for index in sorted(chosen):
+            item = mod.items[index]
+            if item.kind == "option":
+                continue
+            nk = next(iter(item.names), "")
+            name = self.symbol_names.get((key, nk), item.names[nk].name) if nk else ""
+            before, after = here.by_name.get(name.casefold()), new.by_name.get(name.casefold())
+            state = SAME
+            if before is None and nk:
+                state = NEW
+                added.append(name)
+            elif before and after and [_item_code(here, i) for i in before] != [_item_code(new, i) for i in after]:
+                state = UPDATE
+                changed.append(name)
+            self.pieces[("item", key, index)] = state
+        written = self._rewrite_module(module, body)
+        if added:
+            self.plan.summary.append(f"In module {module.current_name}: {', '.join(dict.fromkeys(added))}")
+        if changed or (written and not added):
+            self.plan.updates.append(f"Module {module.current_name}: {', '.join(dict.fromkeys(changed)) or 'its layout'}")
+        elif not written:
+            self.plan.unchanged.append(f"Module {module.current_name}")
+        self.new_modules[key] = module
+
+    def _keep_calls(self, module: ModuleDraft, here: _Module, body: str) -> str:
+        """``body`` with the calls in ``here``'s procedures that did not come from the source:
+        another export's start-up code run from a copied Auto_Open or onLoad."""
+        ours = {name for _module, name in self._mapped}
+        holder = self.earlier.book_holder.casefold()
+        for it in here.items:
+            if it.kind != "proc":
+                continue
+            for line in here.body[it.code_start : it.end].split("\n"):
+                call = re.fullmatch(r"\s*(?:Call\s+)?(\w+)(?:\.\w+)?(?:[ (]\w+\)?)?\s*", line, re.IGNORECASE)
+                word = call.group(1).casefold() if call is not None else ""
+                public = [i for _m, i in self.tgt.public.get(word, []) if i.names[word].what in ("proc", "var")]
+                if not word or word in ours or not (public or word == holder):
+                    continue
+                model = _model(module, body)
+                item = next((i for n in it.names for i in model.by_name.get(n, []) if i.kind == "proc"), None)
+                if item is None or line.strip() in {x.strip() for x in body[item.code_start : item.end].split("\n")}:
+                    continue
+                body = _call_from(model, item, line + "\n")
+        return body
+
+    def _write_whole(self, draft: DocumentDraft, key: str, here: _Module | None, body: str) -> ModuleDraft | None:
+        """Update the earlier copy ``here`` of a class or UserForm; None when there is none."""
+        module = draft.module_by_id(here.draft.id) if here is not None else None
+        if module is None:
+            return None
+        mod = self.src.modules[key]
+        changed = self._rewrite_module(module, body)
+        storage = self.source.form_storage_of(mod.draft) if mod.kind == "form" else None
+        if storage is not None and not self._same_layout(draft, module, storage):
+            module.form_storage = storage
+            changed = True
+            if module.id not in self.plan.changed_module_ids:
+                self.plan.changed_module_ids.append(module.id)
+        what = "UserForm" if mod.kind == "form" else "Class module"
+        self.pieces[("form" if mod.kind == "form" else "class", key)] = UPDATE if changed else SAME
+        (self.plan.updates if changed else self.plan.unchanged).append(f"{what} {module.current_name}")
+        self.new_modules[key] = module
+        return module
+
+    def _same_layout(self, draft: DocumentDraft, module: ModuleDraft, storage) -> bool:
+        """The form ``module`` already looks like ``storage`` (but for its name)."""
+        from vba_addin_editor.adapters import pyopenvba_adapter as pa
+
+        page = draft.baseline.code_page
+        mine = draft.form_storage_of(module)
+        if mine is None:
+            return False
+        ignore = "x"  # the two differ in the class id and name of the form in the header
+        return pa.same_layout(
+            pa.form_storage_named(mine, ignore, page), pa.form_storage_named(storage, ignore, page)
+        )
 
     def _write_modules(self, draft: DocumentDraft) -> None:
         for key, chosen in self.selected.items():
             mod = self.src.modules[key]
+            here = self.earlier.modules.get(key)
+            if here is not None:
+                self._update_module(draft, mod, chosen, here)
+                continue
+            self.pieces.update({("item", key, index): NEW for index in chosen})
             new = _new_module(self.module_names[key], self._module_body(mod, chosen), standard=True)
             draft.modules.append(new)
             self.new_modules[key] = new
@@ -3125,7 +3844,11 @@ class _Porter:
         for key in sorted(self.whole):
             mod = self.src.modules[key]
             name = self.module_names[key]
-            new = _new_module(name, self._rewrite(mod, 0, len(mod.body)).lstrip("\n"), standard=False)
+            body = f"{links.marker(self.src_file, links.CLASS, mod.name)}\n" + self._rewrite(mod, 0, len(mod.body)).lstrip("\n")
+            if self._write_whole(draft, key, self.earlier.classes.get(key), body) is not None:
+                continue
+            self.pieces[("class", key)] = NEW
+            new = _new_module(name, body, standard=False)
             if mod.draft.hidden_header:
                 new.hidden_header = replace_vb_name(mod.draft.hidden_header, name)
             draft.modules.append(new)
@@ -3136,9 +3859,13 @@ class _Porter:
             name = self.module_names[key]
             storage = self.source.form_storage_of(mod.draft)
             assert storage is not None  # checked by _add_form
+            body = f"{links.marker(self.src_file, links.FORM, mod.name)}\n" + self._rewrite(mod, 0, len(mod.body)).lstrip("\n")
+            if self._write_whole(draft, key, self.earlier.forms.get(key), body) is not None:
+                continue
+            self.pieces[("form", key)] = NEW
             new = _new_form_module(
                 name,
-                self._rewrite(mod, 0, len(mod.body)).lstrip("\n"),
+                body,
                 fresh_designer_header(mod.draft.hidden_header or "", name),
                 storage,
             )
@@ -3154,7 +3881,8 @@ class _Porter:
                 "Reuses identical UserForm(s) already here: "
                 + ", ".join(self.src.modules[k].name for k in sorted(self.reused_forms))
             )
-        self.plan.new_module_ids = [m.id for m in self.new_modules.values()]
+        self.plan.new_module_ids = [m.id for m in self.new_modules.values() if m.id not in self.plan.changed_module_ids
+                                    and self.target.module_by_id(m.id) is None]
         reused = sorted(
             {
                 f"{', '.join(n.name for n in self.src.modules[k].items[i].names.values())} ({v})"
@@ -3197,8 +3925,20 @@ class _Porter:
             return f"{self.module_names.get(mod.name.casefold(), module_name)}.{new_proc}"
         return new_proc
 
-    def _copy_images(self, draft, placed: _Placed, src_root) -> dict[str, str]:
-        """Copy each image the controls show; returns source rId -> target rId."""
+    def _images_of(self, draft: DocumentDraft, part_path: str, xml: str) -> dict[str, bytes]:
+        """rId -> picture, for the images the ribbon markup ``xml`` shows."""
+        shown = {rs.unescape(e.attr("image") or "") for e in rs.element_tree(xml)}
+        out: dict[str, bytes] = {}
+        for link in sp.links_of(draft, part_path):
+            member = rs.relationship_target_path(part_path, link.target)
+            data = sp.member_bytes(draft, member) if member and link.rid in shown and not link.external else None
+            if data is not None:
+                out[link.rid] = data
+        return out
+
+    def _copy_images(self, draft, placed: _Placed, src_root, have: dict[str, bytes] | None = None) -> dict[str, str]:
+        """Copy each image the controls show; returns source rId -> target rId. ``have``: the
+        pictures of the earlier copy, used again when they are the same."""
         images: dict[str, str] = {}
         subtree, part_path = placed.subtree, placed.control.part_path
         rels_part = self.source.xml_part_by_path(rs.relationships_path(part_path))
@@ -3213,7 +3953,7 @@ class _Porter:
                 continue
             target = rels.get(rs.unescape(raw))
             member = rs.relationship_target_path(part_path, target) if target else None
-            data = _source_image(self.source, member) if member else None
+            data = sp.member_bytes(self.source, member) if member else None
             if data is None or member is None:
                 loader = src_root.attr("loadImage") if src_root is not None else None
                 if loader and loader == self.loader:
@@ -3226,6 +3966,10 @@ class _Porter:
                 else:
                     self.note(f'The image "{rs.unescape(raw)}" is missing from {self.src_file}.')
                 continue
+            again = next((rid for rid, old in (have or {}).items() if old == data), None)
+            if again is not None:
+                images[raw] = again
+                continue
             stem = self.id_names.get(e.attr("id") or e.attr("idQ") or "", "icon")
             try:
                 path, rid = icon_service.add_image_member(
@@ -3237,8 +3981,107 @@ class _Porter:
             self.plan.summary.append(f"Icon {path}")
         return images
 
+    def _update_control(self, draft: DocumentDraft, placed: _Placed, callback_refs, part_path: str, find) -> bool:
+        """Replace the control ``find(text)`` gives, the earlier copy, with the source's as it is
+        now; True when that changes the ribbon. What this add-in added inside it stays."""
+        part = draft.xml_part_by_path(part_path)
+        assert part is not None and part.text is not None
+        text = part.text
+        old = find(text)
+        elements = rs.element_tree(text)
+        before = text[old.start : old.end]
+        parent = elements[old.parent]
+        label = None
+        relabel = placed.control.element == "tab" or (
+            placed.control.element == "group" and parent.attr("idMso") is not None
+        )
+        if relabel and not placed.control.builtin and old.attr("label") is not None:
+            label = rs.unescape(old.attr("label") or "")  # it tells the two add-ins apart, or was changed here
+        src_root = rs.root_element(placed.text)
+        had = self._images_of(draft, part_path, before)
+        images = self._copy_images(draft, placed, src_root, had)
+        xml = self._element_xml(
+            placed, _local(parent.name), images, callback_refs, rs.line_indent(text, old.start), label,
+            rs.element_prefix(old.name),
+        )
+        placing = {name: value for name, value, _o in old.attrs if name in _POSITION_ATTRS}
+        if placing:
+            top = rs.element_tree(xml)[0]
+            tag = xml[: top.open_end]
+            for name, value in placing.items():
+                tag = rs.set_tag_attr(tag, name, rs.unescape(value))
+            xml = tag + xml[top.open_end :]
+        xml = self._with_own_children(text, elements, old, xml, placed)
+        if " ".join(before.split()) == " ".join(xml.split()):
+            return False
+        part.text = text[: old.start] + xml + text[old.end :]
+        icon_service.release_images(draft, part_path, list(had))
+        return True
+
+    def _with_own_children(self, text: str, elements: list[rs.RibbonElement], old: rs.RibbonElement, xml: str,
+                           placed: _Placed) -> str:
+        """``xml`` with the controls inside ``old`` that it does not have: they are this add-in's own."""
+
+        def name(e: rs.RibbonElement) -> str:
+            return rs.unescape(e.attr("id") or e.attr("idQ") or e.attr("idMso") or "").rsplit(":", 1)[-1]
+
+        kept: list[str] = []
+        now = {name(e): e for e in reversed(rs.element_tree(xml))}
+        inside: dict[int, list[rs.RibbonElement]] = {}
+        for e in elements:
+            if old.start < e.start < old.end and e.complete and name(e):
+                inside.setdefault(e.parent, []).append(e)
+
+        def merge(element: rs.RibbonElement) -> None:
+            nonlocal xml, now
+            for child in inside.get(element.index, []):
+                if name(child) in now:
+                    merge(child)
+                    continue
+                around = now.get(name(element))
+                if around is not None and rs.can_contain(around, child.name):
+                    xml, _at, _n = rs.insert_child(xml, around, text[child.start : child.end])
+                    now = {name(e): e for e in reversed(rs.element_tree(xml))}
+                    kept.append(rs.unescape(child.attr("label") or "") or name(child))
+
+        merge(old)
+        if kept:
+            self.note(f"Kept in {placed.control.label or placed.control.control_id}, only here: {', '.join(kept)}.",
+                      minor=True)
+        return xml
+
+    def _drop_control(self, draft: DocumentDraft, copy: _Copy) -> None:
+        """Take the earlier copy off the ribbon (it goes to another place), and the group an
+        export made for it when that is left empty."""
+        part = draft.xml_part_by_path(copy.part_path)
+        old = copy.find(part.text or "") if part is not None else None
+        if part is None or part.text is None or old is None:
+            return
+        had = self._images_of(draft, copy.part_path, part.text[old.start : old.end])
+        elements = rs.element_tree(part.text)
+        parent = elements[old.parent]
+        alone = sum(1 for e in elements if e.parent == parent.index) == 1
+        made = _local(parent.name) == "group" and rs.unescape(parent.attr("id") or "").startswith("grp")
+        part.text = rs.delete_element(part.text, parent if alone and made else old)
+        icon_service.release_images(draft, copy.part_path, list(had))
+
+    def _record_control(self, placed: _Placed, changed: bool, where: str) -> None:
+        control = placed.control
+        self.pieces[("control", placed.key)] = UPDATE if changed else SAME
+        self.plan.places[placed.key] = where
+        what = f'{control.element} "{control.label or control.control_id}"'
+        (self.plan.updates if changed else self.plan.unchanged).insert(0, what)
+
     def _write_ribbon(self, draft, placed: _Placed, callback_refs, index: int) -> None:
-        text, elements, top, subtree = placed.text, placed.elements, placed.top, placed.subtree
+        if placed.copy is not None:
+            changed = self._update_control(draft, placed, callback_refs, placed.copy.part_path, placed.copy.find)
+            self._record_control(placed, changed, placed.copy.display)
+            return
+        self.pieces[("control", placed.key)] = NEW
+        if placed.moved is not None:
+            self._drop_control(draft, placed.moved)
+            self.pieces[("control", placed.key)] = UPDATE
+        text, elements, top = placed.text, placed.elements, placed.top
         control = placed.control
         where = placed.where
         group_key = _group_key(where)
@@ -3251,7 +4094,20 @@ class _Porter:
         else:
             # Earlier controls of this export moved the offsets: find the container again.
             container = _current_container(self.target, part.text, where)
-        if control.builtin and self._has_builtin(part.text, container, control):
+        existing = self._builtin_here(part.text, container, control) if control.builtin else None
+        if existing is not None:
+            ours = {name.casefold() for name in self.earlier.names.values()}
+            runs = {rs.split_callback_name(m)[1].casefold() for _a, m in rs.callback_attrs(existing)}
+            if runs and runs <= ours:
+                start = existing.start
+                changed = self._update_control(
+                    draft, placed, callback_refs, part.path, lambda text: rs.element_by_start(text, start)
+                )
+                self._record_control(placed, changed, where.describe())
+                return
+            self.pieces[("control", placed.key)] = SAME
+            if not runs and part.text[existing.start : existing.end].split() == text[top.start : top.end].split():
+                return
             self.note(
                 f"This add-in already has {control.element} {control.control_id} in "
                 f"{where.describe()}; the copy of it was left out."
@@ -3289,71 +4145,19 @@ class _Porter:
             control.element == "tab" or (control.element == "group" and on_builtin_tab)
         )
         src_root, tgt_root = rs.root_element(text), rs.root_element(part.text)
-        src_prefix = rs.element_prefix(src_root.name) if src_root else ""
         tgt_prefix = rs.element_prefix(tgt_root.name) if tgt_root else ""
         images = self._copy_images(draft, placed, src_root)  # leaves the ribbon part as it is
 
-        # Attributes the top element may not carry where it now goes.
-        drop_top = set(_POSITION_ATTRS)
-        if control.element == "tab":
-            drop_top = {"insertAfterQ", "insertBeforeQ"}  # Mso positions still hold here
-        if where.element != "group":
-            drop_top |= {"size", "getSize"}  # only controls directly in a group have a size
-        if where.element != "menu":
-            drop_top |= {"description", "getDescription"}  # menu items only
-        dropped = sorted(name for name, _v, _o in top.attrs if name in drop_top)
-
-        # Rewrite each copied opening tag, last first so offsets hold.
-        sub_text = text[top.start : top.end]
-        for e in sorted(subtree, key=lambda x: x.start, reverse=True):
-            tag = text[e.start : e.open_end]
-            if e is top:
-                tag = rs.remove_tag_attrs(tag, drop_top)
-                label = top.attr("label")
-                if relabel and label is not None:
-                    tag = rs.set_tag_attr(tag, "label", self._suffixed(rs.unescape(label), part.text))
-            idq = e.attr("idQ")
-            if idq is not None:
-                tag = rs.set_tag_attr(rs.remove_tag_attrs(tag, {"idQ"}), "id", self.id_names[idq])
-            for name, raw, _offset in e.attrs:
-                if name == "id" and self.id_names.get(raw, rs.unescape(raw)) != rs.unescape(raw):
-                    tag = rs.set_tag_attr(tag, "id", self.id_names[raw])
-                elif name == "image" and raw in images:
-                    tag = rs.set_tag_attr(tag, "image", images[raw])
-                elif raw in callback_refs and rs.is_callback_attribute(name):
-                    new = self._callback_value(raw, callback_refs[raw])
-                    if new != rs.unescape(raw).strip():
-                        tag = rs.set_tag_attr(tag, name, new)
-            a, b = e.start - top.start, e.open_end - top.start
-            sub_text = sub_text[:a] + tag + sub_text[b:]
-        if dropped:
-            self.note(
-                f"Left out {', '.join(dropped)} on the {control.element}: not valid in a "
-                f"{where.element}."
-            )
-        if any(e.attr("idQ") is not None for e in subtree):
-            self.note(
-                "The control had a shared (idQ) id; it now has its own id, so the two add-ins "
-                "do not compete for it."
-            )
-        sub_text = _swap_prefix(sub_text, src_prefix, tgt_prefix)
-
-        # Re-indent for the new place.
-        src_indent = rs.line_indent(text, top.start)
         child_indent = container.child_indent
-        if group_id is not None:
-            unit = container.child_indent[len(container.indent) :] or "  "
-            child_indent = container.child_indent + unit
         unit = container.child_indent[len(container.indent) :] or "  "
+        if group_id is not None:
+            child_indent = container.child_indent + unit
         if new_tab:
             child_indent += unit
-        lines = sub_text.split("\n")
-        element_xml = "\n".join(
-            [lines[0]]
-            + [
-                child_indent + (line[len(src_indent) :] if line.startswith(src_indent) else line.lstrip())
-                for line in lines[1:]
-            ]
+        label = top.attr("label")
+        element_xml = self._element_xml(
+            placed, where.element, images, callback_refs, child_indent,
+            self._suffixed(rs.unescape(label), part.text) if relabel and label is not None else None, tgt_prefix,
         )
         p = f"{tgt_prefix}:" if tgt_prefix else ""
         if group_id is not None:
@@ -3375,12 +4179,78 @@ class _Porter:
         new_text, _offset, _length = rs.insert_into_container(part.text, container, element_xml)
         part.text = new_text
         what = control.label or control.control_id
-        self.plan.summary.insert(index, f'{control.element} "{what}" in {placed.where.describe()}')
+        self.plan.places[placed.key] = placed.where.describe()
+        if placed.moved is not None:
+            self.plan.updates.insert(0, f'{control.element} "{what}", moved to {placed.where.describe()}')
+        else:
+            self.plan.summary.insert(index, f'{control.element} "{what}" in {placed.where.describe()}')
         if control.element == "command":
             self.note(
                 f"Both add-ins now take over the built-in command {control.control_id}; with "
                 "both loaded, Office runs only one of them for it."
             )
+
+    def _element_xml(
+        self, placed: _Placed, into: str, images: dict[str, str], callback_refs, child_indent: str,
+        new_label: str | None, tgt_prefix: str,
+    ) -> str:
+        """The control's markup as it goes into an ``into`` element here: new ids, callbacks,
+        images and (``new_label``) label, its later lines indented by ``child_indent``."""
+        text, top, subtree, control = placed.text, placed.top, placed.subtree, placed.control
+        src_root = rs.root_element(text)
+        src_prefix = rs.element_prefix(src_root.name) if src_root else ""
+        drop_top = set(_POSITION_ATTRS)
+        if control.element == "tab":
+            drop_top = {"insertAfterQ", "insertBeforeQ"}  # Mso positions still hold here
+        if into != "group":
+            drop_top |= {"size", "getSize"}  # only controls directly in a group have a size
+        if into != "menu":
+            drop_top |= {"description", "getDescription"}  # menu items only
+        dropped = sorted(name for name, _v, _o in top.attrs if name in drop_top)
+
+        # Rewrite each copied opening tag, last first so offsets hold.
+        sub_text = text[top.start : top.end]
+        for e in sorted(subtree, key=lambda x: x.start, reverse=True):
+            tag = text[e.start : e.open_end]
+            if e is top:
+                tag = rs.remove_tag_attrs(tag, drop_top)
+                if new_label is not None:
+                    tag = rs.set_tag_attr(tag, "label", new_label)
+            idq = e.attr("idQ")
+            if idq is not None:
+                tag = rs.set_tag_attr(rs.remove_tag_attrs(tag, {"idQ"}), "id", self.id_names[idq])
+            for name, raw, _offset in e.attrs:
+                if name == "id" and self.id_names.get(raw, rs.unescape(raw)) != rs.unescape(raw):
+                    tag = rs.set_tag_attr(tag, "id", self.id_names[raw])
+                elif name == "image" and raw in images:
+                    tag = rs.set_tag_attr(tag, "image", images[raw])
+                elif raw in callback_refs and rs.is_callback_attribute(name):
+                    new = self._callback_value(raw, callback_refs[raw])
+                    if new != rs.unescape(raw).strip():
+                        tag = rs.set_tag_attr(tag, name, new)
+            a, b = e.start - top.start, e.open_end - top.start
+            sub_text = sub_text[:a] + tag + sub_text[b:]
+        if dropped:
+            self.note(
+                f"Left out {', '.join(dropped)} on the {control.element}: not valid in a {into}.", minor=True
+            )
+        if any(e.attr("idQ") is not None for e in subtree):
+            self.note(
+                "The control had a shared (idQ) id; it now has its own id, so the two add-ins "
+                "do not compete for it.", minor=True
+            )
+        sub_text = _swap_prefix(sub_text, src_prefix, tgt_prefix)
+
+        # Re-indent for the new place.
+        src_indent = rs.line_indent(text, top.start)
+        lines = sub_text.split("\n")
+        return "\n".join(
+            [lines[0]]
+            + [
+                child_indent + (line[len(src_indent) :] if line.startswith(src_indent) else line.lstrip())
+                for line in lines[1:]
+            ]
+        )
 
     def _suffixed(self, label: str, text: str = "") -> str:
         """``label`` with the label suffix; numbered when the ribbon ``text`` already shows that
@@ -3400,13 +4270,13 @@ class _Porter:
         return new
 
     @staticmethod
-    def _has_builtin(text: str, container: rs.RibbonContainer, control: PortableControl) -> bool:
-        """``container`` (in ``text``) already holds the built-in element ``control`` is."""
+    def _builtin_here(text: str, container: rs.RibbonContainer, control: PortableControl) -> rs.RibbonElement | None:
+        """The built-in element ``control`` is, when ``container`` (in ``text``) already holds it."""
         if container.open_start < 0:
-            return False
+            return None
         elements = rs.element_tree(text)
         parent = next((e for e in elements if e.start == container.open_start), None)
-        return parent is not None and _find_child(elements, parent, control.element, control.control_id) is not None
+        return _find_child(elements, parent, control.element, control.control_id) if parent is not None else None
 
     def _source_group_label(self, elements, top) -> str:
         current = top
@@ -3511,7 +4381,7 @@ class _Porter:
             ])
             for key, chosen in self.selected.items()
         ]
-        holders = [(key, names) for key, names in holders if names]
+        holders = [(key, names) for key, names in holders if names or key in self.old_hooks]
         if not holders and not hooks:
             return
         part = self._hook_part(draft)
@@ -3540,15 +4410,20 @@ class _Porter:
         param = "loadedRibbon"
         for key, names in holders:
             module = self.new_modules[key]
-            hook = namer.fresh("RibbonLoaded", force=True)
+            old = self.old_hooks.get(key)
+            hook = old or namer.fresh("RibbonLoaded", force=True)
             sets = "".join(
                 f"    Set {self.symbol_names.get((key, v.casefold()), v)} = {param}\n" for v in names
             )
             hooks.append((module, hook))
-            module.body = module.body.rstrip("\n") + (
-                "\n\n' Called from the ribbon's onLoad so the copied ribbon variable is set.\n"
-                f"Public Sub {hook}({param} As IRibbonUI)\n{sets}End Sub\n"
-            )
+            code = f"{links.HOOK_NOTE}\nPublic Sub {hook}({param} As IRibbonUI)\n{sets}End Sub"
+            if old is not None:
+                model = _model(module)
+                item = model.by_name[old.casefold()][0]
+                if model.body[item.start : item.end].strip("\n") != code:
+                    self._rewrite_module(module, model.body[: item.start] + code + "\n" + model.body[item.end :])
+            else:
+                module.body = module.body.rstrip("\n") + f"\n\n{code}\n"
         what = "to set the ribbon variable" if not set_by_on_load else f"to run {self.src_file}'s ribbon start-up"
         if not on_load:
             first_module, first_hook = hooks[0]
@@ -3577,7 +4452,7 @@ class _Porter:
         )
         if model is not None and item is not None:
             # Already this onLoad, or already called from it (an earlier export): not again.
-            called = {model.toks[k].text.casefold() for k in model.token_range(item.code_start, item.end)}
+            called = _reached(_Project(draft), model, item)
             hooks = [(m, h) for m, h in hooks if h.casefold() not in called]
             if not hooks:
                 return
@@ -3597,8 +4472,7 @@ class _Porter:
             )
             return
         calls = "".join(f"    {h} {first}\n" for _m, h in hooks)
-        module.body = _call_from(model, item, calls)
-        self.plan.changed_module_ids.append(module.id)
+        self._rewrite_module(module, _call_from(model, item, calls))
         self.plan.summary.append(f"{location.name} (the onLoad, in {module.current_name}) now calls {names}")
         if location.name.casefold() in self._source_callbacks():
             # Excel finds a ribbon callback by name in every open workbook: with the source
@@ -3699,18 +4573,33 @@ class _Porter:
             f"' Imported from {self.src_file} ({book.name}) by VBA Add-in Editor.\n"
             f"' {self.tgt_file}'s {book.name} runs its workbook events through {self.book_holder}."
         )
-        klass = _new_module(self.book_class, f"{head}\n{body}\n", standard=False)
-        holder = _new_module(
-            self.book_module,
-            f"' Imported from {self.src_file} by VBA Add-in Editor.\n"
-            "Option Explicit\n\n"
-            f"' The copy of {self.src_file}'s {book.name} code ({self.book_class}).\n"
-            f"Public {self.book_holder} As New {self.book_class}\n",
-            standard=True,
-        )
-        draft.modules += [klass, holder]
-        self.plan.new_module_ids += [klass.id, holder.id]
-        self.plan.summary.append(f"Module {self.book_module}: holds {self.book_holder}, which runs them")
+        old_class = draft.module_by_id(self.earlier.book_class.draft.id) if self.earlier.book_class is not None else None
+        self.pieces[("startup",)] = NEW
+        if old_class is not None:
+            changed = self._rewrite_module(old_class, f"{head}\n{body}\n")
+            self.pieces[("startup",)] = UPDATE if changed else SAME
+            (self.plan.updates if changed else self.plan.unchanged).append(
+                f"Class module {self.book_class}: {self.src_file}'s {book.name} code"
+            )
+        else:
+            klass = _new_module(self.book_class, f"{head}\n{body}\n", standard=False)
+            draft.modules.append(klass)
+            self.plan.new_module_ids.append(klass.id)
+            self.plan.summary.append(
+                f"Class module {self.book_class}: {self.src_file}'s {book.name} code (its workbook events)"
+            )
+        if old_class is None or self.earlier.book_module is None:
+            holder = _new_module(
+                self.book_module,
+                f"' Imported from {self.src_file} by VBA Add-in Editor.\n"
+                "Option Explicit\n\n"
+                f"' The copy of {self.src_file}'s {book.name} code ({self.book_class}).\n"
+                f"Public {self.book_holder} As New {self.book_class}\n",
+                standard=True,
+            )
+            draft.modules.append(holder)
+            self.plan.new_module_ids.append(holder.id)
+            self.plan.summary.append(f"Module {self.book_module}: holds {self.book_holder}, which runs them")
         target = _target_workbook_module(draft)
         events = [it for it in book.items if it.kind == "proc" and _event_names_of(it)]
         if target is None:
@@ -3721,8 +4610,16 @@ class _Porter:
                 )
             return
         changed = False
+        for line in re.findall(rf"^[ \t]*{re.escape(self.book_holder)}\.(Workbook_\w+)\b", target.body, re.MULTILINE):
+            if line.casefold() not in book.by_name:  # the source has no such event any more
+                target.body = re.sub(
+                    rf"^[ \t]*{re.escape(self.book_holder)}\.{line}\b.*\n?", "", target.body, flags=re.MULTILINE
+                )
+                changed = True
         for item in events:
             name = _event_names_of(item)[0]
+            if re.search(rf"\b{re.escape(self.book_holder)}\.{name}\b", target.body, re.IGNORECASE):
+                continue  # an earlier export did
             model = _model(target)
             own = next((it for it in model.by_name.get(name.casefold(), []) if it.kind == "proc"), None)
             if own is not None:
@@ -3767,6 +4664,8 @@ class _Porter:
             if found is None:
                 continue
             module, model, own = found
+            if new_name.casefold() in _reached(_Project(draft), model, own):
+                continue  # an earlier export did
             module.body = _call_from(model, own, f"    {new_name}\n")
             if module.id not in self.plan.changed_module_ids:
                 self.plan.changed_module_ids.append(module.id)
@@ -3817,7 +4716,7 @@ class _Porter:
             self.note(
                 f"This add-in's ribbon and {self.src_file}'s both call {', '.join(shared)}. Office finds a "
                 "ribbon callback by name in every open file, so with both loaded one ribbon can run the "
-                "other add-in's procedure: give this add-in's its own name."
+                "other add-in's procedure: give this add-in's its own name.", minor=True
             )
         src_host, tgt_host = self.source.baseline.host_kind, self.target.baseline.host_kind
         if src_host != tgt_host:
@@ -3840,6 +4739,7 @@ class _Porter:
         if self.check_references and self.new_modules:
             self._bring_references(draft)
         self.plan.warnings.extend(self.notes)
+        self.plan.minor.extend(self.minor)
 
     def _bring_references(self, draft: DocumentDraft) -> None:
         """Add the libraries the source declares and this add-in does not (Tools → References).
@@ -3862,6 +4762,9 @@ class _Porter:
         added: list[str] = []
         for ref in _references(self.source):
             guid = ref.guid.casefold()
+            twin = names.get(ref.name.casefold())
+            if twin is not None and ref.description and ref.description.casefold() == twin.description.casefold():
+                continue  # the same library, registered under another id (MSForms' is per user)
             if guid in built_in or (guid and guid in guids):
                 continue
             if guid == _MSFORMS_GUID:
@@ -3963,6 +4866,80 @@ def _declare_without_alias(toks: list[_Tok], k: int) -> _Tok | None:
     if k + 3 < len(toks) and _word(toks[k + 3]) == "alias":
         return None
     return toks[k + 2]
+
+
+def _call_start(toks: list[_Tok], close: int) -> int | None:
+    """The token of the called name, for the ``)`` at ``close``."""
+    depth = 0
+    for j in range(close, -1, -1):
+        if toks[j].kind == "nl":
+            return None
+        depth += _is_op(toks[j], ")") - _is_op(toks[j], "(")
+        if depth == 0:
+            return j - 1 if j >= 1 and toks[j - 1].kind == "id" else None
+    return None
+
+
+def _numeric_argument(mod: _Module, k: int) -> bool:
+    """The collection at token ``k`` is indexed by a variable or constant that holds a number."""
+    toks = mod.toks
+    if k + 3 >= len(toks) or toks[k + 2].kind != "id" or not _is_op(toks[k + 3], ")"):
+        return False
+    name = _word(toks[k + 2])
+    item = next((i for i in mod.items if i.start <= toks[k].start < i.end), None)
+    places = [item] if item is not None and name in _local_names(mod, item) else mod.by_name.get(name, [item])
+    for place in places:
+        span = [toks[j] for j in mod.token_range(place.start, place.end)] if place is not None else []
+        for before, tok, after, kind in zip([None, *span], span, [*span[1:], None], [*span[2:], None, None]):
+            if _word(tok) == name and (
+                (_word(before) == "for" and _is_op(after, "="))
+                or (_word(after) == "as" and _word(kind) in ("long", "integer", "byte", "longlong", "longptr"))
+            ):
+                return True
+    return False
+
+
+def _names_a_sheet_elsewhere(mod: _Module, k: int) -> bool:
+    """The string at token ``k`` names a sheet of another workbook, or one being made:
+    ``Worksheets("Data")`` of whatever is active, ``ws.Name = "Data"``."""
+    if _argument_of(mod, k)[0] in ("worksheets", "sheets", "charts"):
+        return True  # one of the source's own is known already (_sheet_check)
+    toks = mod.toks
+    if k < 2 or not _is_op(toks[k - 1], "=") or _word(toks[k - 2]) != "name":
+        return False
+    j = k - 1
+    while j > 0 and toks[j - 1].kind != "nl" and not _is_op(toks[j - 1], ":"):
+        j -= 1
+    return _word(toks[j]) not in ("if", "elseif", "do", "while", "until", "loop", "select", "case")
+
+
+def _call_shape(signature: str) -> str:
+    """What a call has to match: the parameters without their names' case and defaults, and the kind."""
+    kind = re.search(r"\b(Sub|Function|Property\s+\w+)\b", signature, re.IGNORECASE)
+    parts = []
+    for seg in _parameter_segments(signature):
+        words = [_word(t) or t.text for t in seg]
+        parts.append(" ".join(w for w in words if w not in ("byref", "byval")))
+    return f"{kind.group(1).casefold() if kind else ''}({', '.join(parts)})"
+
+
+def _reached(project: _Project, model: _Module, item: _Item) -> set[str]:
+    """Every name (casefolded) procedure ``item`` uses, and the procedures it calls use."""
+    words: set[str] = set()
+    queue, seen = [(model, item)], set()
+    while queue:
+        mod, current = queue.pop()
+        if (mod.name, current.start) in seen:
+            continue
+        seen.add((mod.name, current.start))
+        for k in mod.token_range(current.code_start, current.end):
+            if mod.toks[k].kind != "id":
+                continue
+            words.add(mod.toks[k].text.casefold())
+            for ref in project.resolve(mod, k):
+                if ref.item is not None and ref.item.kind == "proc" and ref.module.kind == "standard":
+                    queue.append((ref.module, ref.item))
+    return words
 
 
 def _group_key(where: PortTarget) -> tuple[str, int] | None:
@@ -4203,16 +5180,6 @@ def _shortcuts_of(mod: _Module) -> set[str]:
     }
 
 
-def _source_image(draft: DocumentDraft, member: str) -> bytes | None:
-    """An image of the source add-in, as its draft has it (unsaved icons included)."""
-    if member in draft.removed_parts:
-        return None
-    binary = draft.binary_part_by_path(member)
-    if binary is not None:
-        return binary.data
-    return _package_member(draft, member)
-
-
 def _new_module(name: str, body: str, *, standard: bool) -> ModuleDraft:
     return ModuleDraft(
         id=new_module_id(),
@@ -4377,16 +5344,17 @@ def apply_port(target: DocumentDraft, plan: PortPlan) -> None:
         mine = existing.get(module.id)
         if mine is None:
             target.modules.append(module)
-        elif mine.body != module.body:
-            mine.body = module.body
+            continue
+        mine.body = module.body
+        if module.form_storage is not mine.form_storage:
+            mine.form_storage = module.form_storage
     for part in result.xml_parts:
         mine = target.xml_part_by_path(part.path)
         if mine is None:
             target.xml_parts.append(part)
         elif mine.text != part.text:
             mine.text = part.text
-    for binary in result.binary_parts:
-        if target.binary_part_by_path(binary.path) is None:
-            target.binary_parts.append(binary)
+    target.binary_parts[:] = result.binary_parts
+    target.removed_parts[:] = result.removed_parts
     have = {r.guid.casefold() for r in target.added_references}
     target.added_references.extend(r for r in result.added_references if r.guid.casefold() not in have)

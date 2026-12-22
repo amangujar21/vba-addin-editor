@@ -202,3 +202,169 @@ def build_sheet_target(path: Path, *, rates: bool = True) -> Path:
         host.vba_project().add_module("Sheet2", _document_header("Sheet2"), kind=VBAModuleKind.other)
         host.save()
     return path
+
+
+TEMPLATE_CODE = """Option Explicit
+Private Const INDEX_SHEET As String = "TPL_INDEX"
+
+Private Function Store() As Workbook
+    Set Store = ThisWorkbook
+End Function
+
+Public Sub ApplyTemplate(control As IRibbonControl)
+    Dim wb As Workbook, id As String
+    Set wb = ThisWorkbook
+    id = Store.Worksheets(INDEX_SHEET).Range("A2").Value
+    wb.Worksheets(id).Copy
+    Debug.Print wb.Worksheets(id).ListObjects("tblPrices").Name
+End Sub
+"""
+TEMPLATE_RIBBON = """<customUI xmlns="http://schemas.microsoft.com/office/2009/07/customui">
+  <ribbon>
+    <tabs>
+      <tab id="tabTools" label="Tools">
+        <group id="grpTemplates" label="Templates">
+          <button id="btnApply" label="Apply Template" size="large" onAction="ApplyTemplate" imageMso="FileOpen" />
+        </group>
+      </tab>
+    </tabs>
+  </ribbon>
+</customUI>
+"""
+PNG = bytes.fromhex(
+    "89504e470d0a1a0a0000000d4948445200000001000000010806000000"
+    "1f15c4890000000d49444154789c6360f8cfc0000003010100c9fe92ef0000000049454e44ae426082"
+)
+_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+_SML = "application/vnd.openxmlformats-officedocument.spreadsheetml"
+_DML = "application/vnd.openxmlformats-officedocument"
+
+
+def _text_cell(ref: str, text: str) -> str:
+    return f'<c r="{ref}" t="inlineStr"><is><t>{text}</t></is></c>'
+
+
+def _links(*links: tuple[str, str, str]) -> bytes:
+    lines = "".join(f'<Relationship Id="{i}" Type="{_REL}/{k}" Target="{t}"/>' for i, k, t in links)
+    return (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns='
+        f'"http://schemas.openxmlformats.org/package/2006/relationships">{lines}</Relationships>'
+    ).encode()
+
+
+def build_template_source(path: Path, *, price: str = "10", title: str = "Quote", code: str = TEMPLATE_CODE) -> Path:
+    """An add-in whose button copies a template sheet named in a cell of its hidden index sheet.
+
+    ``TPL_A`` has a picture, a chart, a note and a table; ``Unrelated`` belongs to nothing.
+    ``price`` and ``title`` are in cells of ``TPL_A``, to change it.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with ExcelFile.create_new(path) as host:
+        host.vba_project().add_module("Templates", code.replace("\n", "\r\n"))
+        host.save()
+
+    def sheet(rows: str, after: str = "") -> bytes:
+        return (
+            f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<worksheet xmlns="{MAIN}" xmlns:r="{R}">'
+            f"<sheetData>{rows}</sheetData>{after}</worksheet>"
+        ).encode()
+
+    def edit(m: dict) -> None:
+        m["xl/worksheets/sheet1.xml"] = sheet(
+            f'<row r="1">{_text_cell("A1", "Template")}</row><row r="2">{_text_cell("A2", "TPL_A")}</row>'
+        )
+        m["xl/worksheets/sheet2.xml"] = sheet(
+            f'<row r="1">{_text_cell("A1", title)}{_text_cell("B1", "Price")}</row>'
+            f'<row r="2">{_text_cell("A2", "Pen")}<c r="B2"><v>{price}</v></c></row>',
+            '<drawing r:id="rId1"/><legacyDrawing r:id="rId2"/>'
+            '<tableParts count="1"><tablePart r:id="rId4"/></tableParts>',
+        )
+        m["xl/worksheets/sheet3.xml"] = sheet(f'<row r="1">{_text_cell("A1", "Mine")}</row>')
+        m["xl/worksheets/_rels/sheet2.xml.rels"] = _links(
+            ("rId1", "drawing", "../drawings/drawing1.xml"), ("rId2", "vmlDrawing", "../drawings/vmlDrawing1.vml"),
+            ("rId3", "comments", "../comments1.xml"), ("rId4", "table", "../tables/table1.xml"),
+        )
+        place = (
+            "<xdr:from><xdr:col>{0}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>4</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>"
+            "<xdr:to><xdr:col>{1}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>9</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>"
+        )
+        a = "http://schemas.openxmlformats.org/drawingml/2006"
+        m["xl/drawings/drawing1.xml"] = (
+            f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<xdr:wsDr xmlns:xdr="{a}/spreadsheetDrawing" '
+            f'xmlns:a="{a}/main"><xdr:twoCellAnchor>{place.format(0, 2)}<xdr:pic><xdr:nvPicPr><xdr:cNvPr id="2" name="Logo"/>'
+            f'<xdr:cNvPicPr/></xdr:nvPicPr><xdr:blipFill><a:blip xmlns:r="{R}" r:embed="rId1"/><a:stretch><a:fillRect/>'
+            '</a:stretch></xdr:blipFill><xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="600000" cy="600000"/></a:xfrm>'
+            '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic><xdr:clientData/></xdr:twoCellAnchor>'
+            f'<xdr:twoCellAnchor>{place.format(3, 8)}<xdr:graphicFrame macro=""><xdr:nvGraphicFramePr>'
+            '<xdr:cNvPr id="3" name="Chart 1"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/>'
+            f'<a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic><a:graphicData uri="{a}/chart"><c:chart xmlns:c="{a}/chart" '
+            f'xmlns:r="{R}" r:id="rId2"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor></xdr:wsDr>'
+        ).encode()
+        m["xl/drawings/_rels/drawing1.xml.rels"] = _links(
+            ("rId1", "image", "../media/image1.png"), ("rId2", "chart", "../charts/chart1.xml")
+        )
+        m["xl/media/image1.png"] = PNG
+        m["xl/charts/chart1.xml"] = (
+            f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<c:chartSpace xmlns:c="{a}/chart" xmlns:a="{a}/main">'
+            "<c:chart><c:autoTitleDeleted val=\"1\"/><c:plotArea><c:layout/><c:barChart><c:barDir val=\"col\"/>"
+            '<c:grouping val="clustered"/><c:varyColors val="0"/><c:ser><c:idx val="0"/><c:order val="0"/>'
+            "<c:cat><c:strRef><c:f>TPL_A!$A$2</c:f></c:strRef></c:cat><c:val><c:numRef><c:f>TPL_A!$B$2</c:f></c:numRef></c:val>"
+            '</c:ser><c:axId val="1"/><c:axId val="2"/></c:barChart><c:catAx><c:axId val="1"/><c:scaling><c:orientation '
+            'val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="b"/><c:crossAx val="2"/></c:catAx><c:valAx>'
+            '<c:axId val="2"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="l"/>'
+            '<c:crossAx val="1"/></c:valAx></c:plotArea><c:plotVisOnly val="1"/></c:chart></c:chartSpace>'
+        ).encode()
+        m["xl/comments1.xml"] = (
+            f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<comments xmlns="{MAIN}"><authors><author>Me</author>'
+            '</authors><commentList><comment ref="B2" authorId="0"><text><t>Without tax</t></text></comment></commentList></comments>'
+        ).encode()
+        m["xl/drawings/vmlDrawing1.vml"] = (
+            b'<xml xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" '
+            b'xmlns:x="urn:schemas-microsoft-com:office:excel"><v:shapetype id="_x0000_t202" coordsize="21600,21600" o:spt="202" '
+            b'path="m,l,21600r21600,l21600,xe"/><v:shape id="_x0000_s1025" type="#_x0000_t202" style="position:absolute;'
+            b'margin-left:100pt;margin-top:10pt;width:96pt;height:55pt;visibility:hidden" o:insetmode="auto"><x:ClientData '
+            b'ObjectType="Note"><x:Anchor>3, 15, 1, 2, 5, 15, 5, 3</x:Anchor><x:Row>1</x:Row><x:Column>1</x:Column>'
+            b'</x:ClientData></v:shape><v:shape id="_x0000_s1026"><x:ClientData ObjectType="Button"/></v:shape></xml>'
+        )
+        m["xl/tables/table1.xml"] = (
+            f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<table xmlns="{MAIN}" id="1" name="tblPrices" '
+            f'displayName="tblPrices" ref="A1:B2" totalsRowShown="0"><autoFilter ref="A1:B2"/><tableColumns count="2">'
+            f'<tableColumn id="1" name="{title}"/><tableColumn id="2" name="Price"/></tableColumns></table>'
+        ).encode()
+        m["customUI/customUI14.xml"] = TEMPLATE_RIBBON.encode()
+        _sub(
+            m, "_rels/.rels", "</Relationships>",
+            '<Relationship Id="rIdUI14" Type="http://schemas.microsoft.com/office/2007/relationships/ui/extensibility" '
+            'Target="customUI/customUI14.xml"/></Relationships>',
+        )
+        _sub(
+            m, "xl/workbook.xml", '<sheet name="Sheet1" sheetId="1" r:id="rId1"/>',
+            '<sheet name="TPL_INDEX" sheetId="1" state="veryHidden" r:id="rId1"/><sheet name="TPL_A" sheetId="2" '
+            'state="veryHidden" r:id="rId10"/><sheet name="Unrelated" sheetId="3" r:id="rId11"/>',
+        )
+        _sub(
+            m, "xl/_rels/workbook.xml.rels", "</Relationships>",
+            f'<Relationship Id="rId10" Type="{R}/worksheet" Target="worksheets/sheet2.xml"/>'
+            f'<Relationship Id="rId11" Type="{R}/worksheet" Target="worksheets/sheet3.xml"/></Relationships>',
+        )
+        parts = {
+            "worksheets/sheet2.xml": f"{_SML}.worksheet+xml", "worksheets/sheet3.xml": f"{_SML}.worksheet+xml",
+            "drawings/drawing1.xml": f"{_DML}.drawing+xml", "charts/chart1.xml": f"{_DML}.drawingml.chart+xml",
+            "comments1.xml": f"{_SML}.comments+xml", "tables/table1.xml": f"{_SML}.table+xml",
+        }
+        defaults = "".join(
+            f'<Default Extension="{e}" ContentType="{c}"/>'
+            for e, c in (("png", "image/png"), ("vml", f"{_DML}.vmlDrawing"))
+        )
+        types = m["[Content_Types].xml"].decode()
+        first = types.index("<Default")
+        overrides = "".join(f'<Override PartName="/xl/{n}" ContentType="{c}"/>' for n, c in parts.items())
+        m["[Content_Types].xml"] = (types[:first] + defaults + types[first:]).replace("</Types>", overrides + "</Types>").encode()
+
+    _rewrite(path, edit)
+    with ExcelFile(path) as host:
+        host._document_names.update({"sheet2", "sheet3"})
+        for name in ("Sheet2", "Sheet3"):
+            host.vba_project().add_module(name, _document_header(name), kind=VBAModuleKind.other)
+        host.save()
+    return path

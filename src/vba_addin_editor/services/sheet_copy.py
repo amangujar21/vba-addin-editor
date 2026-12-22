@@ -7,9 +7,9 @@ so every byte it does not mean to change stays as it was:
 
 * the new sheet part is the source sheet's XML with its cell formats
   re-indexed into the target's styles.xml, shared strings written inline,
-  formulas following renamed sheets, names and worksheet functions, and the
-  parts it cannot bring along (pictures, charts, comments, tables, controls)
-  left out;
+  formulas following renamed sheets, names and worksheet functions;
+* its pictures, shapes, charts, comments and tables come along as parts of
+  their own (``sheet_parts``); embedded objects and form controls are left out;
 * xl/workbook.xml gets a ``<sheet>`` entry and the copied ``<definedName>``s;
 * xl/_rels/workbook.xml.rels a relationship, [Content_Types].xml an Override;
 * xl/styles.xml the fonts, fills, borders, number formats, cell formats and
@@ -19,12 +19,17 @@ Between a workbook on the 1904 date system and one on the 1900 system, the
 number in each date-formatted cell moves by 1462 days, so the cell shows
 the same date it showed in the source.
 
+A sheet an earlier export copied can be replaced where it is (``SheetCopy.replaces``):
+its tab, place and code name stay, its content becomes the source's.
+
 Nothing here decides names: the caller (port_service) says what each sheet,
 code name and defined name is called in the target.
 """
 
 from __future__ import annotations
 
+import functools
+import hashlib
 import re
 import uuid
 from collections.abc import Callable
@@ -32,8 +37,9 @@ from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from xml.sax.saxutils import escape
 
-from vba_addin_editor.domain.document import DocumentDraft, XmlPartDraft
+from vba_addin_editor.domain.document import DocumentDraft
 from vba_addin_editor.services import ribbon_service as rs
+from vba_addin_editor.services import sheet_parts as sp
 
 _REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 OFFICE_DOCUMENT_REL = _REL_NS + "/officeDocument"
@@ -46,15 +52,18 @@ _MAIN_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 MAX_SHEET_NAME = 31
 _BAD_SHEET_CHARS = set("[]:*?/\\")
 
-# Parts of a sheet that live in parts of their own; a copy leaves them out.
-_DROPPED = {
+# Elements of a sheet that link to parts of their own, which come along (``sheet_parts``).
+_LINKED = {
     "drawing": "pictures, shapes and charts",
     "legacyDrawing": "comments (notes)",
     "legacyDrawingHF": "header/footer pictures",
     "picture": "the background picture",
+    "tableParts": "tables (they become plain ranges)",
+}
+# Parts of a sheet a copy leaves out.
+_DROPPED = {
     "oleObjects": "embedded objects",
     "controls": "ActiveX and form controls",
-    "tableParts": "tables (they become plain ranges)",
     "webPublishItems": "web publishing settings",
     "customProperties": "custom sheet properties",
 }
@@ -415,10 +424,11 @@ def sheet_formulas(text: str) -> list[str]:
     return [_xml_text(m.group(3)) for m in _FORMULA_RE.finditer(text) if m.group(3)]
 
 
-def sheet_dependencies(text: str) -> FormulaInfo:
-    """What a sheet's formulas (and in-sheet hyperlinks) refer to, merged into one."""
+def sheet_dependencies(text: str, others: list[str] | tuple = ()) -> FormulaInfo:
+    """What a sheet's formulas (and in-sheet hyperlinks) refer to, merged into one, with ``others``:
+    those in the charts and tables on it."""
     merged = FormulaInfo()
-    for formula in sheet_formulas(text) + [
+    for formula in sheet_formulas(text) + list(others) + [
         rs.unescape(v) for v in re.findall(r'<(?:\w+:)?hyperlink\b[^>]*\slocation="([^"]*)"', text)
     ]:
         info = scan_formula(formula)
@@ -679,6 +689,7 @@ class SheetCopy:
     sheet: Sheet
     name: str  # in the target
     code_name: str  # in the target
+    replaces: Sheet | None = None  # the earlier copy in the target this one takes the place of
 
 
 @dataclass
@@ -691,6 +702,8 @@ class CopyContext:
     notes: list[str] = field(default_factory=list)
     # Days added to a date serial: +1462 from a 1904 workbook into a 1900 one, -1462 back.
     date_shift: int = 0
+    # Cell texts that name a renamed sheet (an index the code reads names from): casefold -> new.
+    cells: dict[str, str] = field(default_factory=dict)
 
     def note(self, text: str) -> None:
         if text not in self.notes:
@@ -713,8 +726,40 @@ class CopyContext:
         return text.rstrip("0").rstrip(".") if "." in text else text
 
 
-def copy_sheet_xml(source: Book, copy: SheetCopy, context: CopyContext) -> tuple[str, list[tuple[str, str, str]]]:
-    """The new sheet part's text, and the (Id, Type, Target) of the relationships it keeps."""
+def _bring_linked(
+    source: Book, copy: SheetCopy, context: CopyContext, parts: sp.PartCopier, text: str, prefix: str, part_path: str
+) -> tuple[str, list[str]]:
+    """The sheet with the pictures, charts, comments and tables it links to brought along: its
+    text (without the links that could not be) and the relationships for it."""
+    links = {link.rid: link for link in sp.links_of(source.draft, copy.sheet.part)}
+    kept: list[str] = []
+    for element, what in _LINKED.items():
+        spans = re.findall(rf"<{element}\b[^>]*?/>|<{element}\b[^>]*>.*?</{element}>", text, re.DOTALL)
+        if not spans:
+            continue
+        ids = [rs.unescape(v) for span in spans for v in re.findall(rf'\s{prefix}:id="([^"]*)"', span)]
+        state = parts.mark()
+        made: list[str] = []
+        try:
+            wanted = [links[rid] for rid in ids]
+            if element == "legacyDrawing":  # the comments' text is a part of its own
+                wanted += [link for link in links.values() if link.tail == "comments"]
+            for link in wanted:
+                target = parts.bring(copy.sheet.part, link)
+                made.append(sp.relationship(link.rid, link.kind, sp.relative(part_path, target)))
+        except (sp.CannotBring, KeyError):
+            parts.undo(state)
+            text, _count = _remove_balanced(text, element)
+            context.note(f"Sheet {copy.sheet.name}: its {what} were not copied.")
+        else:
+            kept += made
+    return text, kept
+
+
+def copy_sheet_xml(
+    source: Book, copy: SheetCopy, context: CopyContext, parts: sp.PartCopier, part_path: str
+) -> tuple[str, list[str]]:
+    """The new sheet part's text, and the relationships (XML) it needs. ``part_path``: where it goes."""
     text = source.part_text(copy.sheet.part)
     root = re.search(r"<(\w+:)?worksheet\b[^>]*>", text)
     if root is None or root.group(1):
@@ -737,13 +782,10 @@ def copy_sheet_xml(source: Book, copy: SheetCopy, context: CopyContext) -> tuple
         text, count = _remove_balanced(text, element)
         if count:
             context.note(f"Sheet {label}: its {what} were not copied.")
+    text, kept = _bring_linked(source, copy, context, parts, text, prefix, part_path)
 
     # Hyperlinks: each keeps its relationship (a web address or a file); nothing else is linked.
-    sheet_rels_part = source.draft.xml_part_by_path(rs.relationships_path(copy.sheet.part))
-    sheet_rels = {rid: (kind, target) for rid, kind, target in rs.relationships(
-        (sheet_rels_part.text or "") if sheet_rels_part is not None else ""
-    )}
-    kept: list[tuple[str, str, str]] = []
+    sheet_rels = {link.rid: (link.kind, link.target) for link in sp.links_of(source.draft, copy.sheet.part)}
 
     def hyperlink(match: re.Match) -> str:
         tag = match.group()
@@ -755,7 +797,7 @@ def copy_sheet_xml(source: Book, copy: SheetCopy, context: CopyContext) -> tuple
             return tag
         kind, target = sheet_rels.get(rs.unescape(rid), ("", ""))
         if kind == HYPERLINK_REL:
-            kept.append((rs.unescape(rid), kind, target))
+            kept.append(sp.relationship(rs.unescape(rid), kind, target, external=True))
             return tag
         context.note(f"Sheet {label}: a hyperlink to {target or 'another file'} was not copied.")
         return ""
@@ -773,7 +815,9 @@ def copy_sheet_xml(source: Book, copy: SheetCopy, context: CopyContext) -> tuple
     if count:
         context.note(f"Sheet {label}: slicers, timelines or other linked extras were not copied.")
     text = re.sub(r"<extLst>\s*</extLst>", "", text)
-    unlinked = re.sub(r"<hyperlink\b[^>]*?/>", "", text[root.end() :])
+    unlinked = re.sub(
+        r"<(?:hyperlink|drawing|legacyDrawing|legacyDrawingHF|picture|tablePart)\b[^>]*?/>", "", text[root.end() :]
+    )
     leftover = re.search(rf"\s{prefix}:\w+\s*=", unlinked)
     if leftover is not None:
         raise SheetCopyError(f"Sheet {label} links to parts this export cannot copy ({leftover.group().strip()}).")
@@ -836,7 +880,15 @@ def copy_sheet_xml(source: Book, copy: SheetCopy, context: CopyContext) -> tuple
             if 0 <= index < len(strings):
                 attrs = rs.set_tag_attr(attrs, "t", "inlineStr")
                 body = re.sub(r"<v>.*?</v>", "", body, flags=re.DOTALL)
+                if context.cells:
+                    renamed = context.cells.get(_plain_text(strings[index]).casefold())
+                    if renamed is not None:
+                        return f'<c{attrs}><is><t xml:space="preserve">{escape(renamed)}</t></is>{body}</c>'
                 return f"<c{attrs}><is>{strings[index]}</is>{body}</c>"
+        elif context.cells and body is not None and _tag_attr(attrs, "t") == "inlineStr":
+            renamed = context.cells.get(_plain_text(body).casefold())
+            if renamed is not None:
+                body = f'<is><t xml:space="preserve">{escape(renamed)}</t></is>'
         return f"<c{attrs}/>" if body is None else f"<c{attrs}>{body}</c>"
 
     text = re.sub(r"<c\b([^>]*?)(/>|>(.*?)</c>)", lambda m: cell(m) if m.group(2) else m.group(), text, flags=re.DOTALL)
@@ -928,28 +980,6 @@ def valid_sheet_name(name: str) -> str | None:
     return None
 
 
-def _next_member(draft: DocumentDraft, folder: str, stem: str) -> str:
-    taken = {p.path.casefold() for p in draft.xml_parts} | {b.path.casefold() for b in draft.binary_parts}
-    n = 1
-    while f"{folder}/{stem}{n}.xml".casefold() in taken:
-        n += 1
-    return f"{folder}/{stem}{n}.xml"
-
-
-def _new_part(path: str, text: str, like: XmlPartDraft | None) -> XmlPartDraft:
-    return XmlPartDraft(
-        path=path,
-        text=text,
-        original_text=None,
-        encoding="utf-8",
-        bom=b"",
-        newline=like.newline if like is not None else "\r\n",
-        is_relationships_part=path.endswith(".rels"),
-        is_content_types_part=False,
-        is_new=True,
-    )
-
-
 def _insert_children(text: str, container: str, children: str, after: tuple[str, ...]) -> str:
     """``text`` (a workbook) with ``children`` appended to ``<container>``, made if missing."""
     elements = rs.element_tree(text)
@@ -975,6 +1005,31 @@ def _insert_children(text: str, container: str, children: str, after: tuple[str,
     return text[: anchor.end] + f"<{tag}>{children}</{tag}>" + text[anchor.end :]
 
 
+def _remove_names(text: str, unwanted: Callable[[str, int | None], bool]) -> str:
+    """The workbook part without the defined names ``unwanted(name, local sheet)`` picks."""
+    edits: list[tuple[int, int]] = []
+    left = 0
+    holder = None
+    elements = rs.element_tree(text)
+    for element in elements:
+        local_name = rs.local_name(element.name)
+        if local_name == "definedNames":
+            holder = element
+        if local_name != "definedName" or not element.complete:
+            continue
+        local = element.attr("localSheetId")
+        index = int(local) if local is not None and local.isdigit() else None
+        if unwanted(rs.unescape(element.attr("name") or ""), index):
+            edits.append((element.start, element.end))
+        else:
+            left += 1
+    if edits and not left and holder is not None and holder.complete:
+        edits = [(holder.start, holder.end)]  # an empty <definedNames> is not allowed
+    for start, end in reversed(edits):
+        text = text[:start] + text[end:]
+    return text
+
+
 def copy_into(
     source: Book,
     target: Book,
@@ -982,8 +1037,18 @@ def copy_into(
     names: list[tuple[DefinedName, str]],
     *,
     functions: dict[str, str],
+    known: dict[str, str] | None = None,
+    macros: dict[str, str] | None = None,
+    tables: dict[str, str] | None = None,
+    cells: dict[str, str] | None = None,
 ) -> list[str]:
     """Add ``copies`` and ``names`` (each with its target name) to ``target``'s draft.
+
+    A copy that ``replaces`` a sheet is written over it; a name the target
+    already has under its target name gets the source's formula. ``known``:
+    source sheets (casefolded) that are in the target already, under these
+    names; ``macros``/``tables``: new names of macros shapes run and of tables;
+    ``cells``: cell texts to change (see ``CopyContext``).
 
     Returns notes on what could not come along. Raises SheetCopyError, with
     the draft untouched, when a sheet's XML is not as Excel writes it.
@@ -997,79 +1062,223 @@ def copy_into(
     if workbook is None or rels is None or types is None or styles_part is None or not src_styles:
         raise SheetCopyError("The workbook has no styles or relationships part to copy sheets into.")
     context = CopyContext(
-        sheets={c.sheet.name.casefold(): c.name for c in copies},
-        names={d.name.casefold(): new for d, new in names if d.local is None and new != d.name},
+        sheets={**(known or {}), **{c.sheet.name.casefold(): c.name for c in copies}},
+        # A table is named like a defined name in a formula: Table1[Column].
+        names={**(tables or {}), **{d.name.casefold(): new for d, new in names if d.local is None and new != d.name}},
         functions=functions,
         strings=source.shared_strings(),
         styles=StyleMerger(src_styles, styles_part.text or ""),
         date_shift=DATE_SYSTEM_DAYS * (int(source.date1904) - int(target.date1904)),
+        cells=cells or {},
     )
-    made: list[tuple[str, str, list[tuple[str, str, str]]]] = []
+    parts = sp.PartCopier(
+        source.draft, draft, source.path, target.path,
+        sp.PartRewrites(context.formula, context.styles.differential, macros or {}, tables or {}),
+    )
+    made: list[tuple[str, str, list[str]]] = []
     for copy in copies:
-        text, kept = copy_sheet_xml(source, copy, context)
-        made.append((copy.name, text, kept))
+        old = copy.replaces.part if copy.replaces is not None else None
+        path = old or parts.fresh_sheet()
+        parts.start(old)
+        text, kept = copy_sheet_xml(source, copy, context, parts, path)
+        made.append((path, text, kept))
 
     workbook_text, rels_text, types_text = workbook.text or "", rels.text or "", types.text or ""
-    root = _root_tag(workbook_text)
-    prefix = _rel_prefix(root.group() if root else "")
-    if copies and root is not None and f'"{_REL_NS}"' not in root.group():
-        tag = root.group()
-        end = len(tag) - (2 if tag.endswith("/>") else 1)
-        tag = tag[:end] + f' xmlns:{prefix}="{_REL_NS}"' + tag[end:]
-        workbook_text = workbook_text[: root.start()] + tag + workbook_text[root.end() :]
+    folder = target.path.rpartition("/")[0] + "/"
+    if copies or parts.externals:
+        workbook_text, prefix = _with_rel_prefix(workbook_text)
+    else:
+        prefix = "r"
     sheet_id = max([0, *(s.sheet_id for s in target.sheets)])
     entries: list[str] = []
-    new_parts: list[XmlPartDraft] = []
+    places: dict[int, int] = {}  # source sheet index -> its place among the target's sheets
     like = draft.xml_part_by_path(target.sheets[0].part) if target.sheets and target.sheets[0].part else workbook
-    pending = DocumentDraft(baseline=draft.baseline, xml_parts=list(draft.xml_parts), binary_parts=draft.binary_parts)
-    for (name, text, kept), copy in zip(made, copies, strict=True):
-        path = _next_member(pending, "xl/worksheets", "sheet")
-        part = _new_part(path, text, like)
-        pending.xml_parts.append(part)
-        new_parts.append(part)
-        if kept:
-            sheet_rels = rs.new_relationships_text()
-            for rid, kind, link in kept:
-                element = (
-                    f'<Relationship Id="{escape(rid, {chr(34): "&quot;"})}" Type="{kind}" '
-                    f'Target="{escape(link, {chr(34): "&quot;"})}" TargetMode="External"/>'
-                )
-                sheet_rels = sheet_rels.replace("</Relationships>", element + "</Relationships>")
-            rels_part = _new_part(rs.relationships_path(path), sheet_rels, None)
-            pending.xml_parts.append(rels_part)
-            new_parts.append(rels_part)
-        rels_text, rid = rs.add_relationship(
-            rels_text, WORKSHEET_REL, path.removeprefix(target.path.rpartition("/")[0] + "/"), id_prefix="rId"
-        )
+    newline = like.newline if like is not None else "\r\n"
+    for (path, _text, _kept), copy in zip(made, copies, strict=True):
+        if copy.replaces is not None:
+            places[copy.sheet.index] = copy.replaces.index
+            continue
+        rels_text, rid = rs.add_relationship(rels_text, WORKSHEET_REL, path.removeprefix(folder), id_prefix="rId")
         types_text = rs.add_override_content_type(types_text, "/" + path, WORKSHEET_CONTENT_TYPE)
         sheet_id += 1
+        places[copy.sheet.index] = len(target.sheets) + len(entries)
         state = f' state="{copy.sheet.state}"' if copy.sheet.state else ""
         entries.append(
-            f'<sheet name="{escape(name, {chr(34): "&quot;"})}" sheetId="{sheet_id}"{state} {prefix}:id="{rid}"/>'
+            f'<sheet name="{escape(copy.name, {chr(34): "&quot;"})}" sheetId="{sheet_id}"{state} {prefix}:id="{rid}"/>'
         )
     if entries:
         workbook_text = _insert_children(workbook_text, "sheets", "".join(entries), ())
+    if parts.externals:
+        listed: list[str] = []
+        for path in parts.externals:
+            rels_text, rid = rs.add_relationship(rels_text, sp.EXTERNAL_LINK_REL, path.removeprefix(folder), id_prefix="rId")
+            listed.append(f'<externalReference {prefix}:id="{rid}"/>')
+        workbook_text = _insert_children(
+            workbook_text, "externalReferences", "".join(listed), ("sheets", "functionGroups")
+        )
 
-    # Defined names: a sheet's own names point at its new place among the sheets.
-    places = {c.sheet.index: len(target.sheets) + i for i, c in enumerate(copies)}
+    # Defined names: a sheet's own names point at its place among the sheets here.
+    replaced = {c.replaces.index for c in copies if c.replaces is not None}
+    have = {(n.name.casefold(), n.local): n.formula for n in target.names}
     defined: list[str] = []
+    unwanted: set[tuple[str, int | None]] = {key for key in have if key[1] in replaced}
     for name, new in names:
-        attrs = "".join(f' {k}="{v}"' for k, v in name.attrs)
-        local = ""
+        place = None
         if name.local is not None:
             if name.local not in places:
                 continue
-            local = f' localSheetId="{places[name.local]}"'
-        formula = escape(context.formula(name.formula))
-        defined.append(f'<definedName name="{escape(new, {chr(34): "&quot;"})}"{local}{attrs}>{formula}</definedName>')
+            place = places[name.local]
+        formula = context.formula(name.formula)
+        key = (new.casefold(), place)
+        if have.get(key) == formula:
+            unwanted.discard(key)
+            continue
+        if key in have:
+            unwanted.add(key)
+        attrs = "".join(f' {k}="{v}"' for k, v in name.attrs)
+        local = f' localSheetId="{place}"' if place is not None else ""
+        defined.append(
+            f'<definedName name="{escape(new, {chr(34): "&quot;"})}"{local}{attrs}>{escape(formula)}</definedName>'
+        )
+    if unwanted:
+        workbook_text = _remove_names(workbook_text, lambda name, local: (name.casefold(), local) in unwanted)
     if defined:
         workbook_text = _insert_children(
             workbook_text, "definedNames", "".join(defined), ("sheets", "functionGroups", "externalReferences")
         )
 
     styles_text = context.styles.result()
+    types_text = parts.commit(types_text)
+    for path, text, kept in made:
+        rels_path = rs.relationships_path(path)
+        sp.write_part(draft, path, text, newline)
+        if kept or draft.xml_part_by_path(rels_path) is not None:
+            sp.write_part(draft, rels_path, sp.relationships_text(kept))
     workbook.text, rels.text, types.text = workbook_text, rels_text, types_text
     if styles_text != styles_part.text:
         styles_part.text = styles_text
-    draft.xml_parts.extend(new_parts)
-    return context.notes
+    return context.notes + parts.notes
+
+
+def _with_rel_prefix(workbook_text: str) -> tuple[str, str]:
+    """The workbook part with the relationships namespace declared, and its prefix."""
+    root = _root_tag(workbook_text)
+    prefix = _rel_prefix(root.group() if root else "")
+    if root is not None and f'"{_REL_NS}"' not in root.group():
+        tag = root.group()
+        end = len(tag) - (2 if tag.endswith("/>") else 1)
+        tag = tag[:end] + f' xmlns:{prefix}="{_REL_NS}"' + tag[end:]
+        workbook_text = workbook_text[: root.start()] + tag + workbook_text[root.end() :]
+    return workbook_text, prefix
+
+
+# -- has a sheet changed? ------------------------------------------------------------------------
+
+
+def _plain_text(si: str) -> str:
+    """The text of a shared string's inner XML, without phonetic readings."""
+    si = re.sub(r"<rPh\b.*?</rPh>", "", si, flags=re.DOTALL)
+    return "".join(rs.unescape(t) for t in re.findall(r"<t\b[^>]*>([^<]*)</t>", si))
+
+
+def cell_texts(book: Book, sheet: Sheet) -> set[str]:
+    """Every text a sheet's cells hold (casefolded): what code may read a sheet's name from."""
+    return _cell_texts(book.part_text(sheet.part), book.part_text(book.strings_path) if book.strings_path else "")
+
+
+@functools.lru_cache(maxsize=64)
+def _strings_of(text: str) -> tuple[str, ...]:
+    return tuple(m.group(1) or "" for m in re.finditer(r"<si\b[^>]*?(?:/>|>(.*?)</si>)", text, re.DOTALL))
+
+
+@functools.lru_cache(maxsize=256)
+def _cell_texts(text: str, strings_text: str) -> set[str]:
+    strings = _strings_of(strings_text)
+    found: set[str] = set()
+    for attrs, body in re.findall(r"<c\b([^>]*?)(?<!/)>(.*?)</c>", text, re.DOTALL):
+        kind = _tag_attr(attrs, "t")
+        if kind == "s":
+            value = re.search(r"<v>\s*(\d+)\s*</v>", body)
+            index = int(value.group(1)) if value else -1
+            if 0 <= index < len(strings):
+                found.add(_plain_text(strings[index]).casefold())
+        elif kind == "inlineStr":
+            found.add(_plain_text(body).casefold())
+        elif kind == "str":
+            value = re.search(r"<v>([^<]*)</v>", body)
+            if value:
+                found.add(rs.unescape(value.group(1)).casefold())
+    return found
+
+
+def sheet_digest(book: Book, sheet: Sheet, renames: str = "") -> str:
+    """A short fingerprint of everything a copy of ``sheet`` is made from.
+
+    The same for a file Excel wrote again without changing the sheet: texts and
+    formats count by what they are, not by their number, and where the cursor
+    was does not count. ``renames``: how the copy's formulas are rewritten.
+    """
+    parts: list[tuple[str, str | bytes]] = []
+    for tail, member in sp.related_parts(book.draft, sheet.part):
+        part = book.draft.xml_part_by_path(member)
+        parts.append((tail, (part.text or "") if part is not None else sp.member_bytes(book.draft, member) or b""))
+    return _sheet_digest(
+        book.part_text(sheet.part),
+        book.part_text(book.strings_path) if book.strings_path else "",
+        book.part_text(book.styles_path) if book.styles_path else "",
+        tuple(parts),
+        f"{sheet.state}|{renames}",
+    )
+
+
+@functools.lru_cache(maxsize=256)
+def _sheet_digest(text: str, strings_text: str, styles_text: str, parts: tuple, extra: str) -> str:
+    digest = hashlib.sha256(extra.encode("utf-8", "replace"))
+    strings = _strings_of(strings_text)
+    formats = _format_texts(styles_text)
+
+    def cell(match: re.Match) -> str:
+        body = match.group(3)
+        if body is not None and _tag_attr(match.group(1), "t") == "s":
+            value = re.search(r"<v>\s*(\d+)\s*</v>", body)
+            index = int(value.group(1)) if value else -1
+            if 0 <= index < len(strings):
+                attrs = re.sub(r'\st="s"', "", match.group(1))
+                return f"<c{attrs}><is>{strings[index]}</is></c>"
+        return match.group()
+
+    text = re.sub(r"<c\b([^>]*?)(/>|>(.*?)</c>)", cell, text, flags=re.DOTALL)
+    text = re.sub(
+        r'(<(?:c|row|col)\b[^>]*?\s(?:s|style)=)"(\d+)"',
+        lambda m: f'{m.group(1)}"{formats[int(m.group(2))] if int(m.group(2)) < len(formats) else ""}"',
+        text,
+    )
+    text = re.sub(r"<selection\b[^>]*?/>|<dimension\b[^>]*?/>", "", text)
+    text = re.sub(r'\s(?:tabSelected|topLeftCell|xr\d*:uid|spans|x14ac:dyDescent|r:id)="[^"]*"', "", text)
+    digest.update(text.encode("utf-8", "replace"))
+    for tail, content in parts:
+        digest.update(tail.encode())
+        digest.update(content if isinstance(content, bytes) else content.encode("utf-8", "replace"))
+    return digest.hexdigest()[:12]
+
+
+@functools.lru_cache(maxsize=16)
+def _format_texts(styles_text: str) -> tuple[str, ...]:
+    """What each cell format is, hashed: its font, fill, border and number format written out."""
+    try:
+        styles = _Styles(styles_text)
+    except SheetCopyError:
+        return ()
+    lists = {"fontId": styles.items("fonts"), "fillId": styles.items("fills"), "borderId": styles.items("borders")}
+    codes = {_tag_attr(x, "numFmtId"): _tag_attr(x, "formatCode") or "" for x in styles.items("numFmts")}
+    out: list[str] = []
+    for xf in styles.items("cellXfs"):
+        opening = xf[: xf.index(">") + 1]
+        pieces = [re.sub(r'\s(?:fontId|fillId|borderId|numFmtId|xfId)="\d+"', "", xf)]
+        for attr, items in lists.items():
+            value = _tag_attr(opening, attr)
+            pieces.append(items[int(value)] if value and value.isdigit() and int(value) < len(items) else "")
+        number = _tag_attr(opening, "numFmtId")
+        pieces.append(codes.get(number, number or ""))
+        out.append(hashlib.sha256("|".join(pieces).encode("utf-8", "replace")).hexdigest()[:10])
+    return tuple(out)

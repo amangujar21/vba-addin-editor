@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import NoReturn
 
 from vba_addin_editor.adapters.ooxml_package_adapter import (
-    MAX_ADDED_MEMBER_BYTES,
+    added_member_limit,
     is_removable_member,
     is_safe_member_name,
 )
@@ -520,7 +520,7 @@ class RecoveryService:
                 decoded = base64.b64decode(payload, validate=True)
             except ValueError:
                 _invalid("invalid encoding")
-            if len(decoded) > MAX_ADDED_MEMBER_BYTES:
+            if len(decoded) > added_member_limit(path):
                 _invalid("wrong lengths")
             added_paths.append(path)
         if len(set(added_paths) | set(xml_paths)) != len(added_paths) + len(xml_paths):

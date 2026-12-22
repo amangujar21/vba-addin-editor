@@ -245,7 +245,7 @@ def test_a_second_copy_of_a_tab_gets_a_label_of_its_own(tmp_path: Path):
         tab = next(c for c in ps.portable_controls(source) if c.element == "tab")
         plan = ps.plan_export(
             source, target, [ps.ExportItem.of_control(tab, ps.port_targets(target, tab)[0])],
-            suffix=ps.default_suffix(target), check_references=False,
+            suffix=ps.default_suffix(target), check_references=False, update=False,
         )
         assert plan.ok, plan.describe()
         ps.apply_port(target, plan)

@@ -139,7 +139,7 @@ def test_everything_into_an_add_in_without_a_ribbon(tmp_path: Path):
         assert "customUI/images/btnReport.png" in package.namelist()
 
 
-def test_second_export_reuses_what_the_first_copied(tmp_path: Path):
+def test_second_export_adds_to_what_the_first_copied(tmp_path: Path):
     source = _open(build_port_source(tmp_path / "src" / "Source.xlam"))
     target_path = build_xlam_with_ribbon(tmp_path / "work" / "Ribbon.xlam")
     target = _open(target_path)
@@ -148,8 +148,12 @@ def test_second_export_reuses_what_the_first_copied(tmp_path: Path):
     target = _open(target_path)
     plan = ps.plan_export(source, target, [ps.ExportItem.of_macro("RibbonCode", "RunReport")], suffix="_Two", check_references=False)
     assert plan.ok, plan.describe()
-    # RunReport calls BuildReport and Utility: the copies made by the first export are reused.
-    assert any("Reuses identical code" in line and "Utility" in line for line in plan.summary)
+    # RunReport calls BuildReport and Utility: the first export's copies serve it, under their names.
+    helpers = [m for m in plan.draft.modules if "Utility" in m.body and "Sub BuildReport" in m.body]
+    assert [m.current_name for m in helpers] == [m.current_name for m in target.modules if "Utility" in m.body]
+    assert helpers[0].body == target.find_current(helpers[0].current_name).body  # nothing in it changed
+    assert "BuildReport_R" in next(m.body for m in plan.draft.modules if "RunReport_Two" in m.body)
+    assert plan.outcomes == {"m:RibbonCode.RunReport": ps.NEW}
 
 
 # -- the source ribbon's onLoad ------------------------------------------------------------------
@@ -316,7 +320,10 @@ def test_built_in_places_are_matched_or_added(tmp_path: Path):
     ribbon = plan.draft.xml_part_by_path(PART).text
     assert ribbon.count('idMso="TabHome"') == 1 and ribbon.count("<contextMenus>") == 1
     assert ribbon.count('idMso="FileSave"') == 1 and ribbon.count('idMso="GroupFont"') == 1
-    assert any("already has command FileSave" in w for w in plan.warnings)
+    # Nothing changed in the source, so nothing changes here.
+    assert ribbon == reopened.xml_part_by_path(PART).text
+    assert [m.body for m in plan.draft.modules] == [m.body for m in reopened.modules]
+    assert set(plan.outcomes.values()) == {ps.SAME}, plan.outcomes
 
 
 def test_group_on_a_built_in_tab_the_target_has(tmp_path: Path):
