@@ -96,6 +96,73 @@ def ask_review(
     return dialog.wait()
 
 
+def diff_view(parent: tk.Misc) -> tk.Text:
+    """A read-only code view with scrollbars and the tags ``draw_diff`` uses, packed in ``parent``."""
+    colors = theme.palette()
+    text = tk.Text(
+        parent,
+        wrap="none",
+        font=theme.code_font(parent),
+        background=colors.bg2,
+        foreground=colors.text,
+        padx=0,
+        pady=px(8),
+        cursor="arrow",
+        spacing1=px(1),
+        spacing3=px(1),
+    )
+    vsb = ttk.Scrollbar(parent, orient="vertical", command=text.yview, style="Editor.Vertical.TScrollbar")
+    hsb = ttk.Scrollbar(parent, orient="horizontal", command=text.xview, style="Editor.Horizontal.TScrollbar")
+    text.configure(
+        yscrollcommand=theme.autohide(vsb, manager="place", relx=1, relheight=1, anchor="ne"),
+        xscrollcommand=theme.autohide(hsb, manager="place", rely=1, relwidth=1, anchor="sw"),
+    )
+    text.pack(side="left", fill="both", expand=True)
+    text.tag_configure("add", background=colors.diff_add_bg)
+    text.tag_configure("del", background=colors.diff_del_bg)
+    text.tag_configure("addsign", foreground=colors.ok)
+    text.tag_configure("delsign", foreground=colors.danger)
+    text.tag_configure("num", foreground=colors.gutter)
+    text.tag_configure("hunk", foreground=colors.faint, spacing1=px(10), spacing3=px(4))
+    text.tag_configure("info", foreground=colors.muted, lmargin1=px(18), lmargin2=px(18), spacing1=px(8))
+    return text
+
+
+def draw_diff(text: tk.Text, diff: str) -> None:
+    """Add a unified diff to a ``diff_view``, with line numbers and colours."""
+    old = new = 1
+    for line in diff.splitlines():
+        # review_service joins difflib's header lines without newlines, so
+        # "--- a/X+++ b/X@@ -1,4 +1,5 @@" runs straight into the first diff line.
+        match = _HUNK.search(line) if line.startswith(("---", "@@")) else None
+        if match:
+            old, new = max(int(match.group(1)), 1), max(int(match.group(2)), 1)
+            text.insert("end", f"  Line {new}\n", ("hunk",))
+            line = line[match.end():]
+            if not line:
+                continue
+        elif line.startswith(("---", "+++")):
+            continue
+        sign, body = line[:1], line[1:]
+        if sign == "+":
+            text.insert("end", f"{new:>6}  ", ("num", "add"))
+            text.insert("end", "+ ", ("addsign", "add"))
+            text.insert("end", body + "\n", ("add",))
+            new += 1
+        elif sign == "-":
+            text.insert("end", f"{old:>6}  ", ("num", "del"))
+            text.insert("end", "− ", ("delsign", "del"))
+            text.insert("end", body + "\n", ("del",))
+            old += 1
+        elif sign == "\\":
+            continue  # "\ No newline at end of file"
+        else:
+            text.insert("end", f"{new:>6}  ", ("num",))
+            text.insert("end", "  " + body + "\n")
+            old += 1
+            new += 1
+
+
 class ReviewDialog:
     def __init__(
         self,
@@ -176,32 +243,7 @@ class ReviewDialog:
 
         right = ttk.Frame(body, style="Editor.TFrame")
         right.pack(side="left", fill="both", expand=True)
-        self.diff = tk.Text(
-            right,
-            wrap="none",
-            font=theme.code_font(win),
-            background=colors.bg2,
-            foreground=colors.text,
-            padx=0,
-            pady=px(8),
-            cursor="arrow",
-            spacing1=px(1),
-            spacing3=px(1),
-        )
-        vsb = ttk.Scrollbar(right, orient="vertical", command=self.diff.yview, style="Editor.Vertical.TScrollbar")
-        hsb = ttk.Scrollbar(right, orient="horizontal", command=self.diff.xview, style="Editor.Horizontal.TScrollbar")
-        self.diff.configure(
-            yscrollcommand=theme.autohide(vsb, manager="place", relx=1, relheight=1, anchor="ne"),
-            xscrollcommand=theme.autohide(hsb, manager="place", rely=1, relwidth=1, anchor="sw"),
-        )
-        self.diff.pack(side="left", fill="both", expand=True)
-        self.diff.tag_configure("add", background=colors.diff_add_bg)
-        self.diff.tag_configure("del", background=colors.diff_del_bg)
-        self.diff.tag_configure("addsign", foreground=colors.ok)
-        self.diff.tag_configure("delsign", foreground=colors.danger)
-        self.diff.tag_configure("num", foreground=colors.gutter)
-        self.diff.tag_configure("hunk", foreground=colors.faint, spacing1=px(10), spacing3=px(4))
-        self.diff.tag_configure("info", foreground=colors.muted, lmargin1=px(18), lmargin2=px(18), spacing1=px(8))
+        self.diff = diff_view(right)
 
         for index, entry in enumerate(view.entries):
             stats = "" if not (entry.added or entry.removed) else f"+{entry.added} −{entry.removed}"
@@ -239,37 +281,7 @@ class ReviewDialog:
                 text.insert("end", "No line changes to show.\n", ("info",))
             text.configure(state="disabled")
             return
-        old = new = 1
-        for line in entry.diff.splitlines():
-            # review_service joins difflib's header lines without newlines, so
-            # "--- a/X+++ b/X@@ -1,4 +1,5 @@" runs straight into the first diff line.
-            match = _HUNK.search(line) if line.startswith(("---", "@@")) else None
-            if match:
-                old, new = max(int(match.group(1)), 1), max(int(match.group(2)), 1)
-                text.insert("end", f"  Line {new}\n", ("hunk",))
-                line = line[match.end():]
-                if not line:
-                    continue
-            elif line.startswith(("---", "+++")):
-                continue
-            sign, body = line[:1], line[1:]
-            if sign == "+":
-                text.insert("end", f"{new:>6}  ", ("num", "add"))
-                text.insert("end", "+ ", ("addsign", "add"))
-                text.insert("end", body + "\n", ("add",))
-                new += 1
-            elif sign == "-":
-                text.insert("end", f"{old:>6}  ", ("num", "del"))
-                text.insert("end", "− ", ("delsign", "del"))
-                text.insert("end", body + "\n", ("del",))
-                old += 1
-            elif sign == "\\":
-                continue  # "\ No newline at end of file"
-            else:
-                text.insert("end", f"{new:>6}  ", ("num",))
-                text.insert("end", "  " + body + "\n")
-                old += 1
-                new += 1
+        draw_diff(text, entry.diff)
         text.configure(state="disabled")
 
     def _finish(self, result: str) -> None:

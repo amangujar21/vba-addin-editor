@@ -337,29 +337,24 @@ def _join_continuations(text: str) -> str:
     return "\n".join(out)
 
 
+_STRING_OR_COMMENT_RE = re.compile(
+    r"""(?P<string>"[^"\n]*"?)|'[^\n]*|(?:(?<=\n)|(?<=:)|\A)[ \t]*rem(?![^ \t\n])[^\n]*""",
+    re.IGNORECASE,
+)
+
+
 def _strip_comments_and_strings(text: str) -> str:
-    """Replace string and comment contents with spaces so they cannot match."""
-    out: list[str] = []
-    i = 0
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if ch == '"':
-            out.append('"')
-            i += 1
-            while i < n and text[i] != '"':
-                out.append(" ")
-                i += 1
-            if i < n:
-                out.append('"')
-                i += 1
-            continue
-        if ch == "'":
-            while i < n and text[i] != "\n":
-                out.append(" ")
-                i += 1
-            continue
-        # REM comment at token start of line
-        out.append(ch)
-        i += 1
-    return "".join(out)
+    """Replace string and comment contents with spaces so they cannot match.
+
+    A string ends at the end of its line, closed or not, and ``Rem`` starts a
+    comment: one stray quote must not hide the procedures after it.
+    """
+
+    def blank(match: re.Match) -> str:
+        found = match.group(0)
+        if match.group("string") is None:
+            return " " * len(found)
+        closed = len(found) > 1 and found.endswith('"')
+        return '"' + " " * (len(found) - 1 - closed) + ('"' if closed else "")
+
+    return _STRING_OR_COMMENT_RE.sub(blank, text)

@@ -91,6 +91,42 @@ away without restarting Office (see **Saving while Office is open** below).
    one group for your buttons (**No Ribbon** skips it); the ribbon is an
    unsaved edit until **Save File**. An existing file is never replaced.
 
+## Pasting a macro written elsewhere
+
+Copy the code of a macro (from Notion, a chat, an e-mail) and press **Paste
+macro** at the top right (Ctrl+Shift+V, also in the Module menu). It takes the
+whole module, not a part of it:
+
+- **A new macro** gets a module of its own and, unless you untick it, a ribbon
+  button. A macro without a `(control As IRibbonControl)` callback gets one.
+- **A macro the add-in already has** is updated where it is, whatever its module
+  is called. The window shows the lines that change; its button stays as it is.
+  Differences only in spacing or upper/lower case, which the VBA editor makes on
+  its own, do not count. Procedures only the add-in has are listed and can be kept.
+- **UserForm code** makes the form (empty: its code adds the controls) or goes
+  into the form that has it. A copied page with several code blocks brings the
+  macro and its forms in one go.
+
+Before anything changes it says what looks wrong: code that is cut off (refused),
+an `If` without `End If`, a procedure or form the add-in does not have, a name two
+modules share, a helper other modules use that became Private, characters VBA
+cannot store, and edits made here since the last paste. It does not compile the
+code. The paste is one Undo step and nothing is written until you save.
+
+Comments at the top of the code can fill in the form:
+
+```vba
+' Button: Monthly summary
+' Group: Reports > Build
+' Icon: ChartInsert
+' Size: large
+' Tip: Totals the ledger by month
+' Module: modSummary
+```
+
+A tab or group that does not exist yet is added. `' UserForm: frmOptions` names
+the form a block of form code belongs to.
+
 ## Several add-ins at once (tabs)
 
 Each add-in you open gets a tab in the top row, as in a browser. Opening

@@ -24,6 +24,7 @@ from vba_addin_editor.domain.document import (
     DocumentDraft,
     ModuleDisplayKind,
     ModuleDraft,
+    clone_draft,
     new_module_id,
     revert_all,
 )
@@ -35,6 +36,7 @@ from vba_addin_editor.platform.prescan import READY, Prescan
 from vba_addin_editor.platform.settings import load_settings, save_settings
 from vba_addin_editor.services import form_service as fs
 from vba_addin_editor.services import icon_service, live_patch
+from vba_addin_editor.services import paste_service as pst
 from vba_addin_editor.services import port_service as ps
 from vba_addin_editor.services import removal_service as rms
 from vba_addin_editor.services import ribbon_service as rs
@@ -80,6 +82,7 @@ from vba_addin_editor.ui.conflict_dialog import ConflictDialog
 from vba_addin_editor.ui.document_tabs import TabsMixin
 from vba_addin_editor.ui.export_dialog import ExportDialog
 from vba_addin_editor.ui.form_designer import FormDesigner
+from vba_addin_editor.ui.paste_dialog import ask_paste
 from vba_addin_editor.ui.removal_dialog import RemovalDialog
 from vba_addin_editor.ui.review_dialog import REVERT, SAVE, ReviewView, ask_review, entry_from_item
 from vba_addin_editor.ui.ribbon_designer import RibbonDesigner
@@ -155,7 +158,7 @@ _PROC_DECL = re.compile(
     re.IGNORECASE,
 )
 CURSOR_FOLLOW_MS = 150
-HEADER_REST_WIDTH = 400  # the menu button, search in full and Save, beside the open files
+HEADER_REST_WIDTH = 510  # the menu button, search in full, Paste macro and Save, beside the open files
 # In notebook page order: (name on the view switch, its tooltip).
 VIEWS = (
     ("Code", "Modules and macros   Ctrl+1"),
@@ -416,6 +419,8 @@ class MainWindow(TabsMixin):
         edit_menu.add_command(label="Revert All Changes…", command=self.confirm_revert_all)
 
         module_menu = self._header_menu("Module")
+        module_menu.add_command(label="Paste Macro…", accelerator="Ctrl+Shift+V", command=self.paste_macro)
+        module_menu.add_separator()
         module_menu.add_command(label="Add Standard Module…", command=lambda: self.add_module(standard=True))
         module_menu.add_command(label="Add Class Module…", command=lambda: self.add_module(standard=False))
         module_menu.add_command(label="Add UserForm…", command=self.new_userform)
@@ -524,6 +529,10 @@ class MainWindow(TabsMixin):
             self.header, text="Save", style="Flat.TButton", command=self.save, state="disabled", takefocus=False
         )
         self.save_tip = Tooltip(self.save_btn, "")
+        self.paste_btn = ttk.Button(
+            self.header, text="Paste macro", style="Flat.TButton", command=self.paste_macro, takefocus=False
+        )
+        Tooltip(self.paste_btn, "Add or update a macro from the copied code   Ctrl+Shift+V")
         self.command_btn = CommandBox(self.header, "Search", "Ctrl+K", lambda: self.open_command_palette())
         self.command_btn.pack(side="right", padx=px(8, 0))
         self.header.bind("<Configure>", lambda _e: self._fit_header(), add=True)
@@ -534,11 +543,13 @@ class MainWindow(TabsMixin):
         self.command_btn.set_compact(self.header.winfo_width() - tabs < px(HEADER_REST_WIDTH))
 
     def _show_header_actions(self, show: bool) -> None:
-        """Save appears once a file is open."""
+        """Save and Paste macro appear once a file is open."""
         if not show:
             self.save_btn.pack_forget()
+            self.paste_btn.pack_forget()
         elif not self.save_btn.winfo_manager():
             self.save_btn.pack(side="right", padx=px(8, 0), before=self.command_btn)
+            self.paste_btn.pack(side="right", padx=px(8, 0), before=self.command_btn)
 
     def _build_panes(self) -> None:
         self._build_tab_strip()  # in the top row, once a file is open
@@ -1375,6 +1386,11 @@ class MainWindow(TabsMixin):
         for editor in (self.editor, self.xml_editor):
             # Tk's Text binds Ctrl+K to "delete to end of line"; here it opens the palette.
             editor.text.bind("<Control-k>", lambda _e: self.open_command_palette() or "break")
+            # Before the text's own paste, which Caps Lock would trigger too.
+            for sequence in ("<Control-Shift-V>", "<Control-Shift-v>"):
+                editor.text.bind(sequence, lambda _e: self.paste_macro() or "break")
+        for sequence in ("<Control-Shift-V>", "<Control-Shift-v>"):
+            self.root.bind(sequence, lambda _e: self.paste_macro())
         for sequence, step in (("<Control-equal>", 1), ("<Control-plus>", 1), ("<Control-minus>", -1), ("<Control-0>", 0)):
             self.root.bind(sequence, lambda _e, step=step: self.zoom(step))
         for index in range(4):
@@ -3016,6 +3032,71 @@ class MainWindow(TabsMixin):
         theme.present(win)
         self.root.wait_window(win)
         return result[0]
+
+    # -- paste macro ----------------------------------------------------------------
+
+    def paste_macro(self) -> None:
+        """Add the macro on the clipboard, or update the module that holds its earlier version."""
+        draft = self.draft
+        if draft is None or self._saving:
+            return
+        self._flush_all_editors()
+        try:
+            text = str(self.root.clipboard_get())
+        except tk.TclError:
+            text = ""
+        try:
+            plan = pst.plan_paste(draft, text)
+        except pst.PasteError as exc:
+            messagebox.showinfo(APP_NAME, str(exc))
+            return
+        path = draft.baseline.path
+        request = ask_paste(self.root, draft, plan, lambda module: pst.changed_since_paste(path, module))
+        if request is not None:
+            self.apply_paste(request)
+
+    def apply_paste(self, request) -> bool:
+        """Do what the Paste Macro dialog asked for, as one undoable edit."""
+        draft = self.draft
+        if draft is None or self._saving:
+            return False
+        self._flush_all_editors()
+        try:  # on a copy first: a refusal halfway must leave nothing behind
+            pst.apply_paste(clone_draft(draft), request.choices, request.button)
+        except (ValueError, AdapterError) as exc:
+            messagebox.showerror(APP_NAME, str(exc))
+            return False
+        before = {m.id: m.body for m in draft.modules}
+        done: list[pst.Applied] = []
+        self._batch_edit(lambda: done.append(pst.apply_paste(draft, request.choices, request.button)))
+        applied = done[0]
+        modules = [m for m in map(draft.module_by_id, applied.module_ids) if m is not None]
+        pst.remember(
+            draft.baseline.path,
+            [(m.current_name, [before[m.id], m.body] if m.id in before else [m.body]) for m in modules],
+        )
+        self._refresh_tree()
+        self._refresh_state()
+        title = request.choices[0].piece.title
+        if applied.icon_problem:
+            messagebox.showwarning(APP_NAME, "The button was added without its icon:\n\n" + applied.icon_problem)
+        if applied.part_path:
+            self._reveal_ribbon(applied.part_path, applied.offset, applied.length)
+        else:
+            self._open_module_at(modules[0].id, self._line_of(modules[0], title))
+        if all(before.get(m.id) == m.body for m in modules) and not applied.part_path:
+            text = f"{title} is already up to date."
+        else:
+            verb = "Updated" if modules[0].id in before else "Added"
+            extra = " and its button" if applied.part_path else ""
+            text = f"{verb} {title}{extra}. Save to use it in Office."
+        self.status.config(text=text)
+        return True
+
+    @staticmethod
+    def _line_of(module: ModuleDraft, name: str) -> int:
+        found = [p.line for p in parse_procedures(module.body, module.id) if p.name.casefold() == name.casefold()]
+        return found[0] if found else 1
 
     # -- import / export ------------------------------------------------------------
 

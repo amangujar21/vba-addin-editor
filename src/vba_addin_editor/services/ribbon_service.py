@@ -413,8 +413,13 @@ def unique_control_id(existing: set[str], base: str, prefix: str = "btn") -> str
     return f"{candidate}{n}"
 
 
+def used_images(text: str) -> set[str]:
+    """Names of the built-in icons (imageMso) a ribbon shows."""
+    return set(re.findall(r'imageMso="([^"]+)"', text))
+
+
 def suggested_label(proc_name: str) -> str:
-    name = re.sub(r"Callback$", "", proc_name) or proc_name
+    name = re.sub(r"(_Ribbon)?Callback$", "", proc_name) or proc_name
     words = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", name.replace("_", " "))
     return re.sub(r"\s+", " ", words).strip()
 
