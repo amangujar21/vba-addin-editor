@@ -49,6 +49,9 @@ from vba_addin_editor.services.history_service import (
     snapshot_xml,
 )
 from vba_addin_editor.services.import_export_service import ImportExportService
+from vba_addin_editor.services.live_primer import FAILED as PRIME_FAILED
+from vba_addin_editor.services.live_primer import READY as PRIMED
+from vba_addin_editor.services.live_primer import LivePrimer
 from vba_addin_editor.services.recovery_service import (
     IDLE_MS,
     MAX_INTERVAL_MS,
@@ -225,6 +228,9 @@ class MainWindow(TabsMixin):
         self._prescan_after = None
         self._prescan_holds_gc = False
         self._stager = SpeculativeStager()
+        self._primer = LivePrimer()
+        self._primer_after = None
+        self._primer_holds_gc = False
         self._gc_holds = 0
         self._gc_was_enabled = False
         self._last_vba_text = ""
@@ -1461,6 +1467,7 @@ class MainWindow(TabsMixin):
                     self._progress_stage = "waiting for the antivirus scan of the last save"
                     self._prescan.settle()
                     self._progress_stage = None
+                self._primer.settle()  # the file and Excel are in its hands until it is done
                 outcome["result"] = work()
             except BaseException as exc:  # noqa: BLE001 - re-raised on the UI thread
                 outcome["error"] = exc
@@ -1542,6 +1549,40 @@ class MainWindow(TabsMixin):
     def _release_prescan_gc(self) -> None:
         if self._prescan_holds_gc:
             self._prescan_holds_gc = False
+            self._release_gc()
+
+    def _maybe_prime_live(self) -> None:
+        """Get Excel ready while the user edits, so that Save needs no reload."""
+        if (
+            self.draft is None
+            or self._saving
+            or self._queued_save is not None
+            or not self._live_enabled()
+            or os.environ.get("PYTEST_CURRENT_TEST")
+            or not wp.probe_host_process(self.draft.baseline.path).corresponding_host_running
+        ):
+            return
+        if self._primer.start(self.draft, self.save_service):
+            if not self._primer_holds_gc:
+                self._hold_gc()
+                self._primer_holds_gc = True
+            self._poll_primer()
+
+    def _poll_primer(self) -> None:
+        self._primer_after = None
+        if self._primer.busy:
+            self._primer_after = self.root.after(200, self._poll_primer)
+            return
+        self._release_primer_gc()
+        name = self._primer.path.name if self._primer.path is not None else ""
+        if self._primer.state == PRIMED:
+            self.status.config(text=f"{name} is ready in Excel: Save updates it there without a reload.")
+        elif self._primer.state == PRIME_FAILED:
+            self.status.config(text=f"{name} may no longer be loaded in Excel: {self._primer.error}")
+
+    def _release_primer_gc(self) -> None:
+        if self._primer_holds_gc:
+            self._primer_holds_gc = False
             self._release_gc()
 
     def _hold_ui(self) -> list[str]:
@@ -1886,6 +1927,7 @@ class MainWindow(TabsMixin):
             return True
 
         def work():
+            office_live.recover_held(path)
             try:
                 session = self.session_service.open(path, written=written)
             except (AdapterError, OSError, ValueError):
@@ -2445,7 +2487,12 @@ class MainWindow(TabsMixin):
         if kind == "success":
             if (
                 self.draft is not None
-                and not result.details.get("live_reloaded")
+                and (
+                    not result.details.get("live_reloaded")
+                    # Excel has not read the saved file itself: only its change, or a copy.
+                    or result.details.get("live_in_place")
+                    or result.details.get("live_primed")
+                )
                 and not result.details.get("staged_hit")
             ):
                 # A reloaded or pre-staged add-in was already scanned: the scan is spent.
@@ -2507,7 +2554,13 @@ class MainWindow(TabsMixin):
                     if result.backup_path
                     else "No backup was made: automatic backup is off."
                 )
-                if live_host:
+                in_place = bool(result.details.get("live_in_place"))
+                if live_host and in_place:
+                    self.toast.show(
+                        f"Saved {name} and updated it in {live_host}",
+                        kept + f" Nothing was reloaded: new buttons and macros are ready in {live_host}.",
+                    )
+                elif live_host:
                     self.toast.show(
                         f"Saved {name} and reloaded it in {live_host}",
                         # Office rebuilds the add-in's ribbon when its window is next active.
@@ -2521,7 +2574,7 @@ class MainWindow(TabsMixin):
                 self.status.config(
                     text=f"Saved {name}{elapsed} · "
                     + ("backup kept" if result.backup_path else "no backup")
-                    + (f" · reloaded in {live_host}" if live_host else "")
+                    + (f" · {'updated' if in_place else 'reloaded'} in {live_host}" if live_host else "")
                 )
         elif kind == "no_changes":
             messagebox.showinfo(APP_NAME, result.message or "No changes to save.")
@@ -3078,6 +3131,7 @@ class MainWindow(TabsMixin):
         if self.draft is None:
             messagebox.showinfo(APP_NAME, "Open an add-in first.")
             return
+        self._primer.settle()
         try:
             backup = self.backup_service.create_manual_backup(self.draft.baseline)
         except OSError as exc:
@@ -3121,6 +3175,7 @@ class MainWindow(TabsMixin):
         if not messagebox.askokcancel(APP_NAME, "Restore this backup?\n\n" + summary[:4000]):
             return
         self._prescan.settle()  # restore needs the file free of other handles
+        self._primer.settle()
         result = self.backup_service.restore_transaction(
             self.draft.baseline.path,
             backup,
@@ -3287,9 +3342,9 @@ class MainWindow(TabsMixin):
                 self.root.after_cancel(self._idle_after)
             except tk.TclError:
                 pass
-        self._idle_after = self.root.after(IDLE_MS, self._checkpoint_now)
+        self._idle_after = self.root.after(IDLE_MS, self._on_idle)
         if self._max_after is None:
-            self._max_after = self.root.after(MAX_INTERVAL_MS, self._checkpoint_now)
+            self._max_after = self.root.after(MAX_INTERVAL_MS, self._on_idle)
 
     def _cancel_autosave(self) -> None:
         for attr in ("_idle_after", "_max_after"):
@@ -3300,6 +3355,11 @@ class MainWindow(TabsMixin):
                 except tk.TclError:
                     pass
                 setattr(self, attr, None)
+
+    def _on_idle(self) -> None:
+        """A pause in editing (never a Save, which would only wait for the priming)."""
+        self._checkpoint_now()
+        self._maybe_prime_live()
 
     def _checkpoint_now(self, _event=None) -> None:
         self._idle_after = None
@@ -4819,6 +4879,7 @@ class MainWindow(TabsMixin):
     def compare_external_changes(self) -> None:
         if self.session is None or self.draft is None:
             return
+        self._primer.settle()
         snapshot, _digest, error = self.conflict_service.snapshot_external(self.draft.baseline.path)
         if snapshot is None:
             messagebox.showerror(
@@ -4900,8 +4961,10 @@ class MainWindow(TabsMixin):
     def _cancel_afters(self) -> None:
         self._stager.discard()
         self._release_prescan_gc()
+        self._primer.settle()  # it puts the saved file back before the window goes
+        self._release_primer_gc()
         for attr in (
-            "_idle_after", "_max_after", "_poll_after", "_recovery_after", "_prescan_after",
+            "_idle_after", "_max_after", "_poll_after", "_recovery_after", "_prescan_after", "_primer_after",
             "_queue_after", "_outline_after", "_outline_idle",
         ):
             handle = getattr(self, attr, None)

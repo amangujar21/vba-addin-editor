@@ -10,7 +10,12 @@ then asked directly:
   Automation (``scripts/ribbon_click.ps1``) and clicked, which runs its macro.
 
 A second round adds another macro and button to the same group the same way,
-the "keep adding things while Office is open" workflow.
+the "keep adding things while Office is open" workflow, but puts the button
+*before* the first one: Office must show them in that order.
+
+In Excel both rounds are applied in place (``services/live_patch.py``): the
+add-in is got ready while the user "edits", no save closes it, and the file on
+disk is still exactly the saved one. PowerPoint reloads it, which is quick there.
 
 Needs ``VBAAE_LIVE_OFFICE=1`` and the fixtures from
 ``scripts/make_office_fixtures.py``. Office is started visibly (a ribbon is
@@ -21,19 +26,29 @@ runs one instance, so its test skips when PowerPoint is already open.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import tkinter as tk
+import zipfile
 from pathlib import Path
 
 import pytest
 
-from vba_addin_editor.domain.document import ModuleDisplayKind, ModuleDraft, new_module_id
+from vba_addin_editor.domain.document import (
+    LibraryReference,
+    ModuleDisplayKind,
+    ModuleDraft,
+    new_module_id,
+)
 from vba_addin_editor.platform import office_live
+from vba_addin_editor.services import form_service, icon_service
 from vba_addin_editor.services import ribbon_service as rs
 from vba_addin_editor.services import starter_service as ss
+from vba_addin_editor.services.document_service import DocumentService
 from vba_addin_editor.ui import main_window as mw
 from vba_addin_editor.ui.ribbon_dialogs import ButtonSpec
 
@@ -137,9 +152,9 @@ def _switch_to(hwnd: int) -> None:
     assert win32gui.GetForegroundWindow() == hwnd, "could not bring Office to the front"
 
 
-def _ribbon_button(pid: int, label: str, *, click: bool) -> str:
+def _ribbon_button(pid: int, label: str, *, click: bool, tab: str = TAB) -> str:
     args = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(CLICKER),
-            "-ProcessId", str(pid), "-Tab", TAB, "-Button", label]
+            "-ProcessId", str(pid), "-Tab", tab, "-Button", label]
     if click:
         args.append("-Click")
     run = subprocess.run(args, capture_output=True, text=True, timeout=90, check=False)
@@ -176,7 +191,38 @@ def _add_button(window: mw.MainWindow, module: ModuleDraft, control_id: str, lab
     assert rs.check_ribbon(draft) == []
 
 
-def _save_live(window: mw.MainWindow, root, shown: list[str], host: str) -> float:
+def _prime(window: mw.MainWindow) -> None:
+    """What a pause in editing does: Excel loads the add-in ready for in-place updates."""
+    import ctypes
+
+    draft = window.draft
+    assert draft is not None
+    on_disk = draft.baseline.path.read_bytes()
+    _switch_to(ctypes.windll.user32.GetShellWindow())  # it keeps out of the way while the user is in Excel
+    assert window._primer.start(draft, window.save_service)
+    window._primer.settle()
+    assert window._primer.state == "ready", window._primer.error
+    assert draft.baseline.path.read_bytes() == on_disk and draft.is_dirty()
+
+
+def _put_first(window: mw.MainWindow, control_id: str) -> None:
+    """Move a control to the start of its group, as dragging it there does."""
+    draft = window.draft
+    assert draft is not None
+    part = draft.xml_part_by_path(PART)
+    assert part is not None and part.text is not None
+    text = part.text
+    tree = rs.element_tree(text)
+    button = next(e for e in tree if e.attr("id") == control_id)
+    first = next(e for e in tree if e.parent == button.parent)
+    markup = text[button.start : button.end]
+    moved = text[: first.start] + markup + text[first.start : button.start] + text[button.end :]
+    window._batch_edit(lambda: setattr(part, "text", moved))
+
+
+def _save_live(
+    window: mw.MainWindow, root, shown: list[str], host: str, *, in_place: bool = False
+) -> float:
     started = time.perf_counter()
     window.save()
     root.update()
@@ -185,7 +231,8 @@ def _save_live(window: mw.MainWindow, root, shown: list[str], host: str) -> floa
     assert result is not None and result.kind == "success", (result, shown)
     assert result.details.get("live_host") == host, result.details
     assert result.details.get("live_reloaded") is True, result.details
-    assert f"reloaded in {host}" in window.status.cget("text")
+    assert bool(result.details.get("live_in_place")) is in_place, result.details
+    assert f"{'updated' if in_place else 'reloaded'} in {host}" in window.status.cget("text")
     assert window.draft is not None and not window.draft.is_dirty()
     return elapsed
 
@@ -210,7 +257,9 @@ def _rounds(window, root, ui, host, *, run, hwnd, work) -> list[float]:
     assert window.load_path(work)
     module = _add_macros(window, CODE_V1)
     _add_button(window, module, "btnLiveHello", "Live Hello", "LiveHello")
-    times.append(_save_live(window, root, ui, host))
+    if host == "Excel":
+        _prime(window)
+    times.append(_save_live(window, root, ui, host, in_place=host == "Excel"))
 
     pid = _pid(hwnd)
     assert _run_until(lambda: run("LiveProbe"), "v1") == "v1"
@@ -222,13 +271,18 @@ def _rounds(window, root, ui, host, *, run, hwnd, work) -> list[float]:
     # Round two: more macros and a second button while the add-in stays loaded.
     module = _add_macros(window, CODE_V2_EXTRA)
     _add_button(window, module, "btnLiveSecond", "Live Second", "LiveSecond")
-    times.append(_save_live(window, root, ui, host))
+    _put_first(window, "btnLiveSecond")
+    times.append(_save_live(window, root, ui, host, in_place=host == "Excel"))
 
     assert _run_until(lambda: run("LiveProbe2"), "v2") == "v2"
     _switch_to(hwnd)
-    assert "FOUND" in _ribbon_button(pid, "Live Hello", click=False)
+    out = _ribbon_button(pid, "Live Hello", click=False)
+    assert "FOUND" in out, out
+    if host == "Excel":  # updated in place: the new tab the user was on is still selected
+        assert "WAS SELECTED" in out, out
     out = _ribbon_button(pid, "Live Second", click=True)
     assert "CLICKED" in out, out
+    assert "ORDER: Live Second | Live Hello" in out, out
     assert _run_until(lambda: run("LiveClicks"), 100) == 100  # fresh project: only the new click
     return times
 
@@ -269,6 +323,11 @@ def test_excel_add_macros_and_buttons_while_loaded(root, ui, tmp_path: Path):
         window = mw.MainWindow(root)
         window.settings.live_reload = True  # GUI tests share a settings file
         times = _rounds(window, root, ui, "Excel", run=run, hwnd=hwnd, work=work)
+        # The ribbon Excel shows has shared ids; the saved file must not.
+        with zipfile.ZipFile(work) as saved:
+            ribbon = saved.read(PART).decode("utf-8")
+        assert "vbaaelive" not in ribbon and "btnLiveSecond" in ribbon
+        assert not [p.name for p in tmp_path.iterdir() if ".vbaae-live" in p.name]
         # The add-in is still the one loaded from the same path.
         assert any(Path(str(b.FullName)) == work for b in app.Workbooks) or app.Workbooks(work.name)
         print(f"\nExcel live saves: {times[0]:.2f}s, {times[1]:.2f}s")
@@ -278,6 +337,204 @@ def test_excel_add_macros_and_buttons_while_loaded(root, ui, tmp_path: Path):
             b.Close(False)
         app.Quit()
         app = None
+        pythoncom.CoUninitialize()
+        stop_new("EXCEL.EXE", before)
+
+
+PROBE = """Option Explicit
+Public gRibbon As IRibbonUI
+Public gLog As String
+Public Sub Loaded(ribbon As IRibbonUI)
+    Set gRibbon = ribbon
+End Sub
+Public Sub Go(control As IRibbonControl)
+    gLog = gLog & control.ID & ";"
+End Sub
+Public Sub LabelOf(control As IRibbonControl, ByRef v)
+    v = "Dyn " & control.ID
+End Sub
+Public Function Log() As String
+    Log = gLog & (gRibbon Is Nothing)
+End Function
+Public Function FormInfo(name As String) As String
+    Dim form As Object
+    Set form = VBA.UserForms.Add(name)
+    FormInfo = form.Caption & "/" & form.Controls.Count
+    Unload form
+End Function
+"""
+CLASS = """Option Explicit
+Public Function Value() As Long
+Attribute Value.VB_UserMemId = 0
+    Value = 77
+End Function
+"""
+
+
+def test_excel_every_kind_of_change_in_place(ui, tmp_path: Path):
+    """No save after the first may close the add-in, whatever it changes."""
+    from conftest import PORT_ICON_PNG
+    from helpers import make_service
+
+    source = FIXTURES / "xlam" / "FormSource.xlam"
+    if not source.exists():
+        pytest.skip("run scripts/make_office_fixtures.py")
+    import pythoncom
+    import win32com.client as com
+
+    live_pids, stop_new = _procs()
+    work = tmp_path / "Every Change's.xlam"
+    shutil.copy2(source, work)
+    service = make_service(process_probe=lambda p: True)
+    draft = DocumentService().open(work)
+    times: dict[str, float] = {}
+
+    def module(name: str, body: str, kind: str = ModuleDisplayKind.STANDARD, header: str = "") -> ModuleDraft:
+        standard = kind == ModuleDisplayKind.STANDARD
+        draft.modules.append(ModuleDraft(
+            id=new_module_id(), origin_name=None, current_name=name, body=body, kind=kind,
+            pyopenvba_kind="standard" if standard else "other", is_new=True, is_deleted=False,
+            destructive_ops_safe=True, can_delete=True, can_rename=True, hidden_header=header,
+            project_item_kind="standard" if standard else "class"))
+        return draft.modules[-1]
+
+    def find(name: str) -> ModuleDraft:
+        found = draft.find_current(name)
+        assert found is not None, name
+        return found
+
+    def ribbon(buttons: str, tab: str = TAB) -> None:
+        part = draft.xml_part_by_path(PART)
+        if part is None:
+            part = ss.add_starter_ribbon(draft, ss.StarterRibbonSpec(TAB, "Tools"))
+        part.text = (
+            '<customUI xmlns="http://schemas.microsoft.com/office/2009/07/customui" onLoad="Loaded"><ribbon><tabs>'
+            f'<tab id="tabLive" label="{tab}"><group id="grpLive" label="Tools">{buttons}</group></tab>'
+            "</tabs></ribbon></customUI>"
+        )
+
+    def save(what: str, *, in_place: bool = True) -> None:
+        results = []
+
+        def work_() -> None:  # COM for the swap lives on the save's own thread, as in the editor
+            with office_live.HostSwap(work) as swap:
+                results.append(service.save_addin(draft, swap=swap))
+
+        started = time.perf_counter()
+        thread = threading.Thread(target=work_)
+        thread.start()
+        while thread.is_alive():  # this thread's Excel objects need their messages pumped
+            pythoncom.PumpWaitingMessages()
+            thread.join(0.005)
+        times[what] = time.perf_counter() - started
+        assert results and results[0].kind == "success", (what, results)
+        details = results[0].details
+        assert details.get("live_reloaded") is True, (what, details)
+        assert bool(details.get("live_in_place")) is in_place, (what, details)
+        in_file = {m.current_name: m.body for m in DocumentService().open(work).modules}
+        for component in app.Workbooks(work.name).VBProject.VBComponents:
+            code = component.CodeModule
+            count = int(code.CountOfLines)
+            held = str(code.Lines(1, count)).splitlines() if count else []
+            body = re.sub(r"(?m)^Attribute .*\n?", "", in_file.pop(str(component.Name)))
+            assert office_live._same_code(office_live._lines("\n".join(held)), office_live._lines(body)), component.Name
+        assert not in_file, (what, in_file)
+
+    def run(macro: str, *args):
+        return app.Run(f"'{work.name.replace(chr(39), chr(39) * 2)}'!{macro}", *args)
+
+    def seen(label: str, *, click: bool = False) -> str:
+        _switch_to(hwnd)
+        out = _ribbon_button(_pid(hwnd), label, click=click)
+        assert "FOUND" in out, out
+        return out
+
+    before = live_pids("EXCEL.EXE")
+    pythoncom.CoInitialize()
+    app = com.DispatchEx("Excel.Application")
+    try:
+        app.Visible = True
+        app.Workbooks.Add()
+        app.Workbooks.Open(str(work))
+        hwnd = int(app.Hwnd)
+        b1 = '<button id="b1" label="One" imageMso="HappyFace" onAction="Go"/>'
+        b2 = '<button id="b2" label="Two" imageMso="Copy" onAction="Probe.Go"/>'
+
+        module("Probe", PROBE)
+        module("Spare", "Public Function Spare1() As Long\n    Spare1 = 1\nEnd Function\n")
+        ribbon(b1 + b2)
+        save("first save", in_place=False)
+        assert "ORDER: One | Two" in seen("One", click=True)
+        assert _run_until(lambda: run("Log"), "b1;False") == "b1;False"
+
+        ribbon(b2 + b1.replace("One", "Uno") + '<button id="b3" getLabel="LabelOf"/>')
+        save("move, relabel and add buttons")
+        out = seen("Uno")
+        assert "ORDER: Two | Uno | Dyn b3" in out and "WAS SELECTED" in out, out
+        assert run("Log") == "b1;False"  # only the ribbon changed: the add-in's variables are as they were
+
+        ribbon(b2)
+        start = next(e.start for e in rs.element_tree(draft.xml_part_by_path(PART).text or "") if e.attr("id") == "b2")
+        icon_service.set_custom_icon(draft, PART, start, icon_service.IconImage(PORT_ICON_PNG, 16, ""))
+        save("custom icon, buttons deleted")
+        out = seen("Two")
+        assert re.search(r"ORDER: Two\s*$", out) and "WAS SELECTED" in out, out
+
+        find("Spare").current_name = "Renamed"
+        save("rename a module")
+        assert run("Renamed.Spare1") == 1
+        seen("Two", click=True)  # the ribbon object survived the code change
+        assert _run_until(lambda: str(run("Log"))[-8:], "b2;False") == "b2;False"
+
+        find("Renamed").is_deleted = True
+        module("Tool", CLASS, ModuleDisplayKind.CLASS, 'Attribute VB_Name = "Tool"\nAttribute VB_PredeclaredId = True')
+        module("Uses", "Public Function Uses1() As Long\n    Uses1 = Tool\nEnd Function\n")
+        save("delete a module, add a class")
+        assert run("Uses1") == 77
+
+        form_service.edit_layout(draft, find("frmDemo"), lambda e: e.set_form_caption("Edited"))
+        blank = form_service.add_blank_form(draft, "frmNew", "Fresh")
+        form_service.edit_layout(draft, blank, lambda e: e.add_control("CommandButton", "cmdGo"))
+        save("edit a form, add a form")
+        assert run("FormInfo", "frmDemo") == "Edited/13" and run("FormInfo", "frmNew") == "Fresh/1"
+        find("frmNew").is_deleted = True
+        find("frmDemo").body += "\nPrivate Sub Extra()\nEnd Sub\n"
+        save("delete a form, edit a form's code")
+        assert run("FormInfo", "frmDemo") == "Edited/13"
+
+        draft.added_references.append(LibraryReference("Scripting", "{420B2830-E718-11CF-893D-00A0C9054228}"))
+        module("Refs", "Public Function Refs1() As String\n    Dim d As New Scripting.Dictionary\n"
+                       '    d("k") = 5: Refs1 = d("k")\nEnd Function\n')
+        save("add a reference")
+        assert run("Refs1") == "5"
+
+        log = tmp_path / "log.txt"
+        write = f'    Open "{log}" For Append As #1: Print #1, "%s": Close #1\n'
+        book = next(m for m in draft.modules if m.current_name == "ThisWorkbook")
+        book.body = book.body.rstrip() + ("\n" if book.body.strip() else "") + (
+            "Private Sub Workbook_Open()\n" + write % "open" + "End Sub\n"
+            "Private Sub Workbook_BeforeClose(Cancel As Boolean)\n" + write % "before close" + "End Sub\n"
+        )
+        module("Auto", "Sub Auto_Open()\n" + write % "auto open" + "End Sub\nSub Auto_Close()\n"
+               + write % "auto close" + "End Sub\n")
+        save("add load-time code")
+        find("Uses").body += "' changed\n"
+        save("edit code of an add-in with load-time code")
+        assert log.read_text().split("\n")[:-1] == ["open", "auto open", "auto close", "before close", "open", "auto open"]
+
+        ribbon(b1, "Live Renamed")
+        save("rename the tab")
+        _switch_to(hwnd)
+        tabs = _ribbon_button(_pid(hwnd), "One", click=False, tab="Live Renamed")
+        assert "WAS SELECTED" in tabs and re.search(r"ORDER: One\s*$", tabs), tabs
+        assert not [p.name for p in tmp_path.iterdir() if ".vbaae-live" in p.name]
+        print("\n" + "\n".join(f"{seconds:6.2f}s  {what}" for what, seconds in times.items()))
+    finally:
+        app.DisplayAlerts = False
+        for b in list(app.Workbooks):
+            b.Close(False)
+        app.Quit()
+        app = b = None
         pythoncom.CoUninitialize()
         stop_new("EXCEL.EXE", before)
 

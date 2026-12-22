@@ -518,6 +518,39 @@ afterwards: it rebuilds the add-in's ribbon when its window becomes active,
 so new tabs, groups and buttons appear then. Quick Access Toolbar entries for
 the add-in's buttons come back as long as their control ids are unchanged.
 
+**Updating in place (Excel).** A save changes the add-in Excel has loaded,
+without closing it: macros, modules, classes and UserForms added, edited,
+renamed or deleted, library references, and anything on the ribbon (controls
+added, changed, moved or removed, custom icons, callbacks). It takes about half
+a second or less, and the tab you are on stays selected. PowerPoint reloads the
+add-in, which takes it a fraction of a second.
+
+For this Excel has to load the add-in once in a special way. The editor does
+that at a pause after your first edit, in the background (three to five seconds
+for a large add-in). The file is not changed by it. It waits while you are in
+Excel, a form or dialog is open there, Excel is busy, or Excel holds unsaved
+changes to the add-in; if you save before it could, the save does it and takes
+that much longer.
+
+- It needs **Trust access to the VBA project object model** (Excel: File →
+  Options → Trust Center → Macro Settings) and an unlocked, unsigned project.
+- Changed code clears the add-in's variables, as a reload does. Code that runs
+  when it closes and loads (`Auto_Close`, `Workbook_BeforeClose`,
+  `Workbook_Open`, `Auto_Open`, the ribbon's `onLoad`) runs again then.
+- Until Excel restarts or the add-in is reloaded plainly, Excel has it open
+  read-only: code changed in Excel's own VBA editor cannot be saved to the file
+  from there. Edit in this editor. Its ribbon comes from a small helper add-in
+  (`vbaae-live-….xlam`, never saved in your folders) for as long.
+- These still reload the add-in: worksheets copied into it, edits to package
+  XML other than the ribbon, an add-in whose code saves its own file, and hidden
+  `Attribute` lines in a sheet's or the workbook's module.
+- Buttons and macros pinned to Excel's Quick Access Toolbar keep working. A
+  pinned button you change yourself looks and acts as before on the toolbar
+  until your next pause in editing, and one with `get…` callbacks is not
+  refreshed there by `Invalidate`. Pin new buttons after restarting Excel:
+  until then Excel ties the pin to the helper add-in, and it is lost.
+- If the add-in calls `ActivateTab`, Excel may go to Home after a ribbon change.
+
 - If Office holds unsaved changes to the add-in (edits in its VBA editor),
   Save asks first: reloading discards them. After a reload the editor marks
   the add-in saved in Office (loading it recompiles its VBA, which Office

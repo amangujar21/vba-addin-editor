@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import threading
 import tkinter as tk
 from pathlib import Path
 from typing import ClassVar
@@ -17,6 +18,7 @@ import pytest
 from vba_addin_editor.platform import office_live
 from vba_addin_editor.platform import windows_processes as wp
 from vba_addin_editor.services.document_service import DocumentService
+from vba_addin_editor.services.live_primer import LivePrimer
 from vba_addin_editor.ui import main_window as mw
 
 
@@ -183,3 +185,40 @@ def test_live_reload_setting_persists(work_xlam: Path, root, office, dialogs):
     window._on_live_reload_toggled()
     again = mw.MainWindow(root)
     assert again.settings.live_reload is False
+
+
+def test_save_waits_for_the_add_in_to_be_ready_in_excel(work_xlam: Path, root, office, dialogs):
+    """A save pressed while Excel is being prepared in the background lets that finish first."""
+    order: list[str] = []
+    release = threading.Event()
+
+    class Priming(FakeSwap):
+        primed = False
+
+        def prime_refusal(self):
+            return None
+
+        def reload(self, token=None, package=None, overlay=None) -> None:
+            assert release.wait(10)
+            self.primed = token is not None
+            order.append("primed")
+
+    class Patching(FakeSwap):
+        def can_patch(self, token: str) -> bool:
+            order.append("save")
+            return True
+
+        def apply_patch(self, patch) -> None:
+            order.append("patch")
+
+    window = _window(root, work_xlam)
+    window._primer = LivePrimer(swap_factory=Priming)
+    assert window._primer.start(window.draft, window.save_service)
+    office_live.HostSwap = Patching  # restored by the office fixture
+    threading.Timer(0.3, release.set).start()
+    window.save()
+    root.update()
+    assert window._last_result.kind == "success", window._last_result
+    assert order == ["primed", "save", "patch"]
+    assert "updated in Excel" in window.status.cget("text")
+    assert "live edit" in _body(work_xlam)

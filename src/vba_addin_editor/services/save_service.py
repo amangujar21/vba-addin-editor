@@ -35,11 +35,12 @@ from vba_addin_editor.adapters.source_codec import CodePageError, validate_code_
 from vba_addin_editor.domain.changes import ChangeSet, compute_changes
 from vba_addin_editor.domain.document import DocumentDraft, DocumentSnapshot, draft_from_snapshot
 from vba_addin_editor.domain.results import SaveResult
-from vba_addin_editor.platform import paths
+from vba_addin_editor.platform import office_live, paths
 from vba_addin_editor.platform import prescan as prescan_mod
 from vba_addin_editor.platform import windows_file_ops as wfo
 from vba_addin_editor.platform import windows_processes as wp
 from vba_addin_editor.platform.session_store import sessions_root
+from vba_addin_editor.services import live_patch
 
 if TYPE_CHECKING:
     from vba_addin_editor.services.speculative_stager import StagedCandidate
@@ -53,6 +54,8 @@ class HostSwap(Protocol):
     ``platform.office_live.HostSwap`` is the real one. ``unload`` returns True
     when it closed the file and raises an exception carrying a user message
     when Office refused; ``reload`` runs after the commit whatever its outcome.
+    A swap that can also update the add-in in place has ``can_patch``,
+    ``apply_patch``, ``primed`` and the arguments of ``reload`` (see there).
     """
 
     label: str
@@ -74,6 +77,8 @@ class SaveService:
     # Seconds a save waits for a file another program holds briefly (antivirus,
     # indexing, cloud sync) before reporting it in use. Only off the Tk thread.
     lock_wait_seconds: float = 3.0
+    # Add-ins Excel has loaded so that the next save can update them in place.
+    live_sessions: dict[Path, live_patch.LiveSession] = field(default_factory=dict)
 
     def _report(self, stage: str) -> None:
         if self.progress is not None:
@@ -538,15 +543,28 @@ class SaveService:
                     result.details["staged_hit"] = True
             return result
 
+        patched = self._save_in_place(
+            draft, original, candidate, built, reference, changes, swap, staged, timings
+        )
+        if patched is not None:
+            timings["total"] = round((time.perf_counter() - t_total) * 1000.0, 1)
+            if patched.kind == "success":
+                patched.details["timings_ms"] = timings
+                if staged_hit:
+                    patched.details["staged_hit"] = True
+            return patched
+        self.live_sessions.pop(original, None)
+        prime, shared = self._prepare_prime(draft, original, built, changes, swap)
+
         # Overlap antivirus's first-read scan of the newly written candidate
         # with Office unloading the add-in: on NTFS the rename commit preserves
         # the file identity, so Defender's scan is already done (or well
         # underway) by the time Office calls Workbooks.Open.
         prescan_thread: threading.Thread | None = None
-        if staged is None:
+        if staged is None or shared is not None:
             prescan_thread = threading.Thread(
                 target=prescan_mod.open_for_read,
-                args=(candidate,),
+                args=(shared or candidate,),  # the one Office is about to open
                 name="vbaae-live-prescan",
                 daemon=True,
             )
@@ -562,6 +580,8 @@ class SaveService:
             elif prescan_thread is not None:
                 prescan_thread.join()
             _discard(candidate)
+            if shared is not None:
+                _discard(shared)
             return SaveResult.blocked(
                 "live_unload_failed",
                 f"{exc}\n\nNothing was saved; {original.name} is still loaded.",
@@ -573,11 +593,12 @@ class SaveService:
         t0 = time.perf_counter()
         if staged is not None:
             staged.prescan_done.wait()
-        elif prescan_thread is not None:
+        if prescan_thread is not None:
             prescan_thread.join()
         timings["prescan_wait"] = round((time.perf_counter() - t0) * 1000.0, 1)
 
         reload_error = None
+        committed = False
         try:
             # Refresh the baseline *after* Office reloads so the add-in is
             # unloaded for as short a time as possible.
@@ -593,15 +614,21 @@ class SaveService:
                 changes=changes,
                 timings=timings,
             )
+            committed = result.kind == "success"
         finally:
             if unloaded:
                 self._report(f"Reloading {original.name} in {swap.label}")
                 t0 = time.perf_counter()
                 try:
-                    swap.reload()
+                    if prime is not None and committed:
+                        swap.reload(prime.token, shared, prime.overlay)  # type: ignore[call-arg]
+                    else:
+                        swap.reload()
                 except Exception as exc:  # noqa: BLE001 - reported with the result
                     reload_error = str(exc) or type(exc).__name__
                 timings["reload"] = round((time.perf_counter() - t0) * 1000.0, 1)
+            if shared is not None:
+                _discard(shared)  # still there only when it was not used
         if result.kind == "success":
             t0 = time.perf_counter()
             self._refresh_baseline(
@@ -609,6 +636,14 @@ class SaveService:
             )
             timings["refresh"] = round((time.perf_counter() - t0) * 1000.0, 1)
             result.details["hash_candidate"] = draft.baseline.file_fingerprint.sha256
+            if prime is not None and reload_error is None and getattr(swap, "primed", False):
+                self.live_sessions[original] = live_patch.LiveSession(
+                    prime.token,
+                    draft.baseline.file_fingerprint.sha256,
+                    1 if prime.overlay is not None else 0,
+                    prime.own_ribbon,
+                )
+                result.details["live_primed"] = True
         if unloaded:
             result.details["live_host"] = swap.label
             result.details["live_reloaded"] = reload_error is None
@@ -619,6 +654,100 @@ class SaveService:
             result.details["timings_ms"] = timings
             if staged_hit:
                 result.details["staged_hit"] = True
+        return result
+
+    def _prepare_prime(
+        self,
+        draft: DocumentDraft,
+        original: Path,
+        built: bytes,
+        changes: ChangeSet,
+        swap: HostSwap,
+    ) -> tuple[live_patch.PrimePlan | None, Path | None]:
+        """How Excel should load the saved file so later saves need no reload.
+
+        The second value is the written copy it loads instead of the file, if any.
+        """
+        if not hasattr(swap, "apply_patch"):
+            return None, None
+        plan = live_patch.plan_prime(
+            draft, changes, built, self.package_adapter, pins=office_live.pinned_controls(original)
+        )
+        if plan is None or plan.package is None:
+            return plan, None
+        shared = paths.sibling_temp_path(original, kind="live")
+        try:
+            wfo.write_verified(shared, plan.package)
+        except OSError:
+            _discard(shared)
+            return None, None
+        return plan, shared
+
+    def _save_in_place(
+        self,
+        draft: DocumentDraft,
+        original: Path,
+        candidate: Path,
+        built: bytes,
+        reference: bytes,
+        changes: ChangeSet,
+        swap: HostSwap,
+        staged: StagedCandidate | None,
+        timings: dict[str, float],
+    ) -> SaveResult | None:
+        """Commit while the add-in stays loaded, then update it there.
+
+        None when that cannot be done (nothing was touched): the caller closes
+        and reloads the add-in instead.
+        """
+        session = self.live_sessions.get(original)
+        patch = live_patch.plan_patch(
+            draft, changes, session, built, office_live.pinned_controls(original)
+        )
+        if session is None or patch is None or not swap.can_patch(session.token):  # type: ignore[attr-defined]
+            return None
+        if staged is not None:
+            staged.prescan_done.wait()
+        result = self._commit_stage(
+            draft, original, candidate, built, reference,
+            live=True, refresh=False, vba_unchanged=not changes.has_vba_changes,
+            changes=changes, timings=timings,
+        )
+        if result.kind != "success":
+            return result  # Excel still has what the file still holds
+        self._report(f"Updating {original.name} in {swap.label}")
+        t0 = time.perf_counter()
+        error = None
+        try:
+            swap.apply_patch(patch)  # type: ignore[attr-defined]
+        except Exception:  # noqa: BLE001 - Excel refused part of it: load the saved file
+            self.live_sessions.pop(original, None)
+            self._report(f"Reloading {original.name} in {swap.label}")
+            try:
+                # can_patch saw nothing unsaved: what is unsaved now is this patch.
+                swap.discard_unsaved = True  # type: ignore[attr-defined]
+                swap.unload()
+                swap.reload()
+            except Exception as exc:  # noqa: BLE001 - reported with the result
+                error = str(exc) or type(exc).__name__
+        else:
+            result.details["live_in_place"] = True
+        timings["patch"] = round((time.perf_counter() - t0) * 1000.0, 1)
+        t0 = time.perf_counter()
+        self._refresh_baseline(
+            draft, original, built, vba_unchanged=not changes.has_vba_changes, changes=changes
+        )
+        timings["refresh"] = round((time.perf_counter() - t0) * 1000.0, 1)
+        sha = draft.baseline.file_fingerprint.sha256
+        if result.details.get("live_in_place"):
+            self.live_sessions[original] = replace(
+                session, sha256=sha, overlay=patch.overlay_number, stale_pins=patch.stale_pins
+            )
+        result.details["hash_candidate"] = sha
+        result.details["live_host"] = swap.label
+        result.details["live_reloaded"] = error is None
+        if error is not None:
+            result.details["live_reload_error"] = error
         return result
 
     def _commit_stage(

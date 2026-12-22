@@ -9,7 +9,8 @@
 .PARAMETER Button     Label of the button to look for.
 .PARAMETER Click      Invoke the button once found.
 
-Prints FOUND / CLICKED, or MISSING: <what>; exit code 0 only when found
+FOUND is followed by the labels of the button's group in the order Office shows
+them. WAS SELECTED: the tab was showing already. Prints FOUND / CLICKED, or MISSING: <what>; exit code 0 only when found
 (and clicked, with -Click).
 #>
 param(
@@ -29,7 +30,8 @@ function Find-Named($root, [string]$name, $controlType) {
     $byName = New-Object System.Windows.Automation.PropertyCondition($ae::NameProperty, $name)
     $byType = New-Object System.Windows.Automation.PropertyCondition($ae::ControlTypeProperty, $controlType)
     $both = New-Object System.Windows.Automation.AndCondition($byName, $byType)
-    return $root.FindFirst($tree::Descendants, $both)
+    # Office redraws its ribbon when its window becomes active: what goes meanwhile is not found yet.
+    try { return $root.FindFirst($tree::Descendants, $both) } catch { return $null }
 }
 
 function Wait-For([scriptblock]$probe) {
@@ -64,14 +66,23 @@ function Describe-Windows {
     }
 }
 
+# A button found while Office is still redrawing is one it is about to drop.
+Start-Sleep -Milliseconds 700
 $found = Wait-For { Find-InWindows $Tab ([System.Windows.Automation.ControlType]::TabItem) }
 if (-not $found) { Write-Output "MISSING: tab $Tab"; Describe-Windows; exit 1 }
 $window = $found[0]
+$selection = $found[1].GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
+if ($selection.Current.IsSelected) { Write-Output "WAS SELECTED" }
 $found[1].GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
 
 $target = Wait-For { Find-Named $window $Button ([System.Windows.Automation.ControlType]::Button) }
 if (-not $target) { Write-Output "MISSING: button $Button"; Describe-Windows; exit 1 }
 Write-Output "FOUND"
+$walk = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+$labels = @()
+$item = $walk.GetFirstChild($walk.GetParent($target))
+while ($item) { $labels += $item.Current.Name; $item = $walk.GetNextSibling($item) }
+Write-Output ("ORDER: " + ($labels -join " | "))
 if ($Click) {
     # A toggleButton is pressed through its Toggle pattern; Invoke does not change it.
     $toggle = $null

@@ -24,17 +24,39 @@ saves behave as before: close Office first).
 
 COM objects belong to the thread that made them: create, use and drop a
 ``HostSwap`` on one thread (the save worker); ``locate`` is self-contained.
+An Excel add-in can also be updated in place (``services.live_patch`` plans it).
+``reload`` then loads it *primed*: read-only, which leaves its file unlocked,
+and from a copy whose ribbon is hidden, which is at the add-in's path only
+while Excel opens it. A small overlay add-in shows the ribbon instead.
+``apply_patch`` later changes the code through the VBA object model and the
+ribbon by opening the next overlay.
+
 Never call ``GetObject(path)`` with a path that might not be open: it would
 start Office and open the file. The ROT is searched instead.
 """
 
 from __future__ import annotations
 
+import contextlib
+import glob
+import os
+import re
+import tempfile
 import time
-from collections.abc import Callable
+import zipfile
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+from xml.sax.saxutils import quoteattr, unescape
+
+from vba_addin_editor.platform import paths
+from vba_addin_editor.platform import windows_file_ops as wfo
+
+if TYPE_CHECKING:
+    from vba_addin_editor.domain.document import LibraryReference
+    from vba_addin_editor.services.live_patch import LivePatch, ModulePatch
 
 EXCEL = "excel"
 POWERPOINT = "powerpoint"
@@ -51,6 +73,15 @@ BUSY_WAIT_SECONDS = 15.0
 _XL_AUTO_OPEN = 1
 _XL_AUTO_CLOSE = 2
 _XL_CALCULATION_MANUAL = -4135
+
+# A custom XML part marks the workbook a primed load made (in memory only).
+_MARKER_NS = "urn:vbaae:live-marker"
+
+# Why the loaded add-in is not primed now (``HostSwap.prime_refusal``).
+NOT_NOW = "not now"
+NEVER = "never"  # Excel does not let the editor change this add-in's code
+_HOLD_KIND = "live-hold"
+_HOLD_MIN_AGE_SECONDS = 120.0
 
 
 class LiveHostError(Exception):
@@ -254,6 +285,265 @@ def locate(path: Path) -> LiveState:
     return _with_com(work, host)
 
 
+def _marker(book: Any) -> str | None:
+    """The token of the primed load that made ``book``, or None."""
+    try:
+        parts = book.CustomXMLParts.SelectByNamespace(_MARKER_NS)
+        if int(parts.Count) < 1:
+            return None
+        return str(parts.Item(1).DocumentElement.Text) or None
+    except Exception:  # noqa: BLE001 - then it is not known to be ours
+        return None
+
+
+def _user_is_busy_in(app: Any) -> bool:
+    """Is the user in this Excel now, or one of its VBA forms or a dialog open there?"""
+    import win32gui
+    import win32process
+
+    pid = win32process.GetWindowThreadProcessId(int(app.Hwnd))[1]
+
+    def ours(hwnd: int) -> bool:
+        return win32process.GetWindowThreadProcessId(hwnd)[1] == pid
+
+    front = win32gui.GetForegroundWindow()
+    if (front and ours(front)) or not bool(app.Ready) or not bool(app.Interactive):
+        return True
+    found: list[int] = []
+
+    def look(hwnd: int, _extra: Any) -> bool:
+        name = win32gui.GetClassName(hwnd) or ""
+        if win32gui.IsWindowVisible(hwnd) and ours(hwnd) and (name.startswith("Thunder") or name == "#32770"):
+            found.append(hwnd)
+        return True
+
+    win32gui.EnumWindows(look, None)
+    return bool(found)
+
+
+def recover_held(path: Path) -> bool:
+    """Undo a primed load that was cut short (the editor was killed, the PC lost power).
+
+    While Excel opened its copy, the saved file was kept beside the add-in
+    under a ``live-hold`` name. True when it was put back. A recent one may
+    belong to another editor window at work and is left alone.
+    """
+    restored = False
+    for hold in sorted(path.parent.glob(f".{glob.escape(path.stem)}.vbaae-{_HOLD_KIND}-*{path.suffix}")):
+        try:
+            stamp = hold.name.split(f"{_HOLD_KIND}-", 1)[1].split("-", 1)[0]
+            made = datetime.strptime(stamp, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+            if (datetime.now(timezone.utc) - made).total_seconds() < _HOLD_MIN_AGE_SECONDS:
+                continue
+            if os.path.samefile(hold, path):
+                hold.unlink()  # cut short before the copy took its place
+            elif _is_primed_copy(path, hold):
+                os.replace(hold, path)
+                restored = True
+        except (OSError, ValueError):
+            continue  # locked, or not ours: the file stays as it is
+    return restored
+
+
+def _is_primed_copy(path: Path, saved: Path) -> bool:
+    """Is ``path`` the copy of ``saved`` Excel was given: the same but for its ribbon being hidden?"""
+    try:
+        with zipfile.ZipFile(path) as copy, zipfile.ZipFile(saved) as original:
+            a, b = ({i.filename: i.CRC for i in package.infolist()} for package in (copy, original))
+            differs = [name for name in {*a, *b} if a.get(name) != b.get(name)]
+            if len(differs) != 1:
+                return False
+            changed = copy.read(differs[0])
+            if differs[0] == "_rels/.rels":
+                return b"ui/extensibility" not in changed
+            return differs[0].lower().startswith("customui/") and b"urn:vbaae:live:hidden" in changed
+    except (OSError, KeyError, zipfile.BadZipFile):
+        return False
+
+
+def pinned_controls(path: Path) -> frozenset[str]:
+    """Ids of this add-in's ribbon controls the user pinned to Excel's own toolbar or tabs.
+
+    Excel names such a control by a namespace that is the add-in's full path. A
+    pinned *macro* also names the add-in, but in what it runs: it needs no
+    ribbon, so it does not count.
+    """
+    file = Path(os.environ.get("LOCALAPPDATA", ""), "Microsoft", "Office", "Excel.officeUI")
+    try:
+        text = file.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return frozenset()
+
+    def attributes(name: str) -> list[tuple[str, str]]:
+        found = re.findall(rf"""\s{name}\s*=\s*(?:"([^"]*)"|'([^']*)')""", text)
+        return [(prefix, unescape(a or b, {"&quot;": '"', "&apos;": "'"})) for prefix, a, b in found]
+
+    ours = {
+        prefix
+        for prefix, space in attributes(r"xmlns:([\w.-]+)")
+        if re.split(r"[\\/]", space)[-1].casefold() == path.name.casefold()
+    }
+    pins = (value.partition(":") for _none, value in attributes("()idQ"))
+    return frozenset(control for prefix, _colon, control in pins if prefix in ours)
+
+
+def _open_overlays(app: Any, token: str) -> list[str]:
+    """Names of the overlay add-ins of a primed load that are open."""
+    from vba_addin_editor.services.live_patch import overlay_name
+
+    prefix = overlay_name(token, 0).rsplit("-", 1)[0]
+    # Add-ins are not in Workbooks' enumeration, but every one has a VBA project.
+    names = []
+    for project in app.VBE.VBProjects:
+        try:
+            names.append(Path(str(project.FileName)).name)
+        except Exception:  # noqa: BLE001, S112 - a workbook never saved has no file name
+            continue
+    return [name for name in names if name.startswith(prefix)]
+
+
+def _close_overlays(app: Any, names: list[str]) -> None:
+    for name in names:
+        app.Workbooks(name).Close(False)
+
+
+def _lines(body: str) -> list[str]:
+    """Module text as the VBA editor holds it: lines, without the blank ones at the end."""
+    lines = body.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return lines
+
+
+def _same_code(a: list[str], b: list[str]) -> bool:
+    """Equal but for what the VBA editor changes itself: letter case and spacing."""
+
+    def plain(line: str) -> str:
+        return "".join(line.split()).casefold()
+
+    return len(a) == len(b) and all(plain(x) == plain(y) for x, y in zip(a, b))
+
+
+@contextlib.contextmanager
+def _setting(app: Any, name: str, value: Any) -> Iterator[None]:
+    """An Application property at ``value`` for a while; best effort."""
+    try:
+        before = getattr(app, name)
+        setattr(app, name, value)
+    except Exception:  # noqa: BLE001 - only spares repaints and other add-ins' events
+        yield
+        return
+    try:
+        yield
+    finally:
+        try:
+            setattr(app, name, before)
+        except Exception:  # noqa: BLE001, S110
+            pass
+
+
+def _held_lines(code: Any) -> list[str]:
+    count = int(code.CountOfLines)
+    return str(code.Lines(1, count)).replace("\r\n", "\n").split("\n") if count else []
+
+
+def _blank_lead(held: list[str], body: list[str]) -> int:
+    """How many blank lines ``held`` has before the code that ``body`` starts with.
+
+    The editor reads a module without the blank line after its hidden header,
+    and importing a form puts one there.
+    """
+    lead = 0
+    while len(_lines("\n".join(held))) - lead > len(body) and not held[lead].strip():
+        lead += 1
+    return lead
+
+
+def _remove_modules(project: Any, names: tuple[str, ...]) -> None:
+    for name in names:
+        component = project.VBComponents.Item(name)
+        # VBA may let go of a component late: its name has to be free at once.
+        component.Name = f"vbaaeOld{os.urandom(4).hex()}"
+        project.VBComponents.Remove(component)
+
+
+def _rename_modules(project: Any, renamed: tuple[tuple[str, str], ...]) -> None:
+    components = [(project.VBComponents.Item(old), new) for old, new in renamed]
+    for component, _new in components:  # two modules may swap names
+        component.Name = f"vbaaeTmp{os.urandom(4).hex()}"
+    for component, new in components:
+        component.Name = new
+
+
+def _import_module(project: Any, patch: ModulePatch) -> None:
+    if patch.old is not None:
+        _remove_modules(project, (patch.name,))
+    folder = Path(tempfile.mkdtemp(prefix="vbaae-live-"))
+    files = [(folder / f"{patch.name}{patch.suffix}", patch.source or b"")]
+    if patch.binary is not None:
+        files.append((folder / f"{patch.name}.frx", patch.binary))
+    try:
+        for file, data in files:
+            file.write_bytes(data)
+        component = project.VBComponents.Import(str(files[0][0]))
+    finally:
+        for file, _data in files:
+            with contextlib.suppress(OSError):
+                file.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            folder.rmdir()
+    code = component.CodeModule
+    new = _lines(patch.new)
+    held = _held_lines(code)
+    extra = _blank_lead(held, new)
+    if extra:
+        code.DeleteLines(1, extra)
+    if str(component.Name).casefold() != patch.name.casefold() or not _same_code(_lines("\n".join(held[extra:])), new):
+        raise LiveHostError(f"Excel did not take {patch.name} as it is in the file.")
+
+
+def _patch_module(project: Any, patch: ModulePatch) -> None:
+    if patch.source is not None:
+        _import_module(project, patch)
+        return
+    new = _lines(patch.new)
+    code = project.VBComponents.Item(patch.name).CodeModule
+    count = int(code.CountOfLines)
+    old = _lines(patch.old or "")
+    held = _held_lines(code)
+    lead = _blank_lead(held, old)
+    if _same_code(_lines("\n".join(held[lead:])), old):
+        # Only the lines that differ, so a large module costs no more than a small one.
+        first = 0
+        while first < min(len(old), len(new)) and old[first] == new[first]:
+            first += 1
+        last = 0
+        while last < min(len(old), len(new)) - first and old[-1 - last] == new[-1 - last]:
+            last += 1
+        removed = len(old) - first - last
+        added = new[first : len(new) - last]
+        if removed:
+            code.DeleteLines(lead + first + 1, removed)
+        if added:
+            code.InsertLines(lead + first + 1, "\r\n".join(added))
+        expected = count - removed + len(added)
+    else:
+        if count:
+            code.DeleteLines(1, count)
+        if new:
+            code.InsertLines(1, "\r\n".join(new))
+        expected = len(new)
+    if int(code.CountOfLines) != expected:
+        raise LiveHostError(f"Excel did not take the new code of {patch.name}.")
+
+
+def _add_reference(project: Any, reference: LibraryReference) -> None:
+    for existing in project.References:
+        if str(existing.Guid).casefold() == reference.guid.casefold():
+            return
+    project.References.AddFromGuid(reference.guid, reference.major, reference.minor)
+
+
 class HostSwap:
     """Close ``path`` in the Office that has it loaded, then load it again.
 
@@ -275,6 +565,9 @@ class HostSwap:
         self._excel_ui_state: tuple[bool | None, int | None] | None = None
         self._started = 0.0
         self._com = False
+        self._book: Any = None  # the workbook can_patch found, for apply_patch
+        self.can_prime = False  # Excel lets the editor change the add-in's code
+        self.primed = False  # reload() left it ready for apply_patch
 
     # -- COM lifetime -----------------------------------------------------
 
@@ -287,6 +580,7 @@ class HostSwap:
 
     def __exit__(self, *_exc) -> None:
         self._restore_excel_ui()
+        self._book = None
         self._app = None
         if self._com:
             import pythoncom
@@ -309,12 +603,22 @@ class HostSwap:
             self._started = time.monotonic()
         return done
 
-    def reload(self) -> None:
-        """Load the add-in again; raises LiveHostError when Office refuses."""
+    def reload(
+        self, token: str | None = None, package: Path | None = None, overlay: bytes | None = None
+    ) -> None:
+        """Load the add-in again; raises LiveHostError when Office refuses.
+
+        ``token``: load it primed, so ``apply_patch`` can update it later, from
+        the file ``package`` when given (used up), with ``overlay`` for its
+        ribbon. Excel only; when that does not work out the add-in is loaded
+        plainly and ``primed`` stays False.
+        """
         if not self.unloaded or self.reloaded:
             return
         try:
-            if self.host == EXCEL:
+            if self.host == EXCEL and token is not None and self.can_prime:
+                self._reload_excel_primed(token, package, overlay)
+            elif self.host == EXCEL:
                 self._reload_excel()
             else:
                 self._reload_powerpoint()
@@ -382,8 +686,18 @@ class HostSwap:
                 "editor?). Save or discard them in Excel first."
             )
         self._app = _retry(lambda: book.Application, what="report on the add-in", label=label)
+        try:
+            self.can_prime = int(book.VBProject.Protection) == 0
+        except Exception:  # noqa: BLE001 - access to the VBA project not trusted
+            self.can_prime = False
         self._suspend_excel_ui(self._app)
         try:
+            token = _marker(book)
+            if token is not None:
+                try:
+                    _close_overlays(self._app, _open_overlays(self._app, token))
+                except Exception:  # noqa: BLE001, S110 - spare buttons left behind stop no save
+                    pass
             # Auto_Close runs when Excel unloads an add-in, not on Workbook.Close from COM.
             _retry(lambda: book.RunAutoMacros(_XL_AUTO_CLOSE), what="run Auto_Close", label=label)
             _retry(lambda: book.Close(False), what=f"close {self.path.name}", label=label)
@@ -396,24 +710,190 @@ class HostSwap:
             raise
         return True
 
-    def _reload_excel(self) -> None:
+    def _reload_excel_primed(self, token: str, package: Path | None, overlay: bytes | None) -> None:
+        """Load the add-in read-only, from ``package`` when given.
+
+        ``package`` takes the add-in's path only while Excel opens it: a hard
+        link keeps the saved file, which goes back (the same file, not a copy)
+        once Excel is done. The path always holds a complete add-in.
+        """
+        hold: Path | None = None
+        try:
+            if package is not None:
+                hold = paths.sibling_temp_path(self.path, kind=_HOLD_KIND)
+                try:
+                    os.link(self.path, hold)
+                    os.replace(package, self.path)
+                except OSError:  # no hard links here (FAT, some network drives)
+                    hold.unlink(missing_ok=True)
+                    hold = None
+                    self._reload_excel()
+                    return
+            try:
+                self._reload_excel(read_only=True, token=token, overlay=overlay)
+            except LiveHostError:
+                if hold is None:
+                    raise
+                self._put_back(hold)
+                hold = None
+                self.primed = False
+                self._reload_excel()
+        finally:
+            if hold is not None:
+                self._put_back(hold)
+
+    def _put_back(self, hold: Path) -> None:
+        deadline = time.monotonic() + BUSY_WAIT_SECONDS
+        while True:
+            try:
+                os.replace(hold, self.path)
+                return
+            except OSError as exc:
+                if time.monotonic() >= deadline:
+                    self.primed = False
+                    raise LiveHostError(
+                        f"the saved file could not be put back in place ({exc}). It is "
+                        f"complete, next to the add-in, as {hold.name}"
+                    ) from exc
+                time.sleep(0.05)
+
+    def _reload_excel(
+        self, *, read_only: bool = False, token: str | None = None, overlay: bytes | None = None
+    ) -> None:
         app = self._app
         label = self.label
         if app is None:
             raise LiveHostError("Excel is no longer running.")
+        extra = {"ReadOnly": True} if read_only else {}
         try:
             book = _retry(
-                lambda: app.Workbooks.Open(str(self.path), UpdateLinks=0, AddToMru=False),
+                lambda: app.Workbooks.Open(str(self.path), UpdateLinks=0, AddToMru=False, **extra),
                 what=f"reopen {self.path.name}",
                 label=label,
             )
+            if token is not None and overlay is not None:
+                from vba_addin_editor.services.live_patch import overlay_name
+
+                try:
+                    self._open_overlay(app, overlay_name(token, 1), overlay)
+                except LiveHostError:
+                    book.Close(False)  # without a ribbon it is no use
+                    raise
             _retry(lambda: book.RunAutoMacros(_XL_AUTO_OPEN), what="run Auto_Open", label=label)
             # Opening it recompiled the VBA (the save invalidated the compiled cache)
             # and Auto_Open may have written to it: Excel now calls it changed, and
             # the next save would ask to discard "unsaved changes" nobody made.
+            if token is not None:
+                try:
+                    book.CustomXMLParts.Add(f"<live xmlns={quoteattr(_MARKER_NS)}>{token}</live>")
+                    self.primed = bool(book.ReadOnly)
+                except Exception:  # noqa: BLE001 - loaded; later saves reload it
+                    self.primed = False
             _mark_clean(book, True)
         finally:
             self._restore_excel_ui()
+
+    # Excel, in place
+
+    def prime_refusal(self) -> str | None:
+        """Why the add-in should not be closed and loaded primed right now; None when it may be."""
+        try:
+            book = _excel_workbook(self.path)
+            if book is None:
+                return NOT_NOW
+            app = book.Application
+            if _user_is_busy_in(app) or _holds_unsaved(book):
+                return NOT_NOW
+        except Exception:  # noqa: BLE001 - Excel is busy
+            return NOT_NOW
+        try:
+            return None if int(book.VBProject.Protection) == 0 else NEVER
+        except Exception:  # noqa: BLE001 - access to the VBA project not trusted
+            return NEVER
+
+    def can_patch(self, token: str) -> bool:
+        """Is the primed add-in of ``token`` still what Excel has loaded, unchanged and open to us?"""
+        if self.host != EXCEL or self.discard_unsaved:
+            return False
+        try:
+            book = _excel_workbook(self.path)
+            if (
+                book is None
+                or not bool(book.ReadOnly)
+                or _marker(book) != token
+                or int(book.VBProject.Protection) != 0
+                or _holds_unsaved(book)
+            ):
+                return False
+            self._app = book.Application
+        except Exception:  # noqa: BLE001 - busy or not trusted: the reload path says why
+            return False
+        self._book = book
+        return True
+
+    def apply_patch(self, patch: LivePatch) -> None:
+        """Bring the loaded add-in up to the saved file; raises when Excel refuses any of it."""
+        app, book = self._app, self._book
+        label = self.label
+        with _setting(app, "ScreenUpdating", False):
+            if patch.changes_code:
+                self._patch_code(app, book, patch)
+            if not patch.keep_overlay:
+                self._patch_ribbon(app, patch)
+            if patch.changes_code:
+                _retry(lambda: book.RunAutoMacros(_XL_AUTO_OPEN), what="run Auto_Open", label=label)
+            _mark_clean(book, True)
+
+    def _patch_code(self, app: Any, book: Any, patch: LivePatch) -> None:
+        """Change the loaded project, running what a reload runs before and after.
+
+        Changed code loses the project's variables, so code that sets the
+        add-in up when it loads has to do so again.
+        """
+        label = self.label
+        project = _retry(lambda: book.VBProject, what="open its code", label=label)
+        code_name = str(book.CodeName)
+        prefix = "'" + str(book.Name).replace("'", "''") + f"'!{code_name}."
+        _retry(lambda: book.RunAutoMacros(_XL_AUTO_CLOSE), what="run Auto_Close", label=label)
+        if code_name.casefold() in patch.before_close:
+            _retry(lambda: app.Run(prefix + "Workbook_BeforeClose", False), what="run BeforeClose", label=label)
+        for reference in patch.references:
+            _retry(lambda ref=reference: _add_reference(project, ref), what=f"add {reference.name}", label=label)
+        _retry(lambda: _remove_modules(project, patch.removed), what="remove modules", label=label)
+        _retry(lambda: _rename_modules(project, patch.renamed), what="rename modules", label=label)
+        for module in patch.modules:
+            _retry(lambda m=module: _patch_module(project, m), what=f"update {module.name}", label=label)
+        if code_name.casefold() in patch.open:
+            _retry(lambda: app.Run(prefix + "Workbook_Open"), what="run Workbook_Open", label=label)
+
+    def _patch_ribbon(self, app: Any, patch: LivePatch) -> None:
+        from vba_addin_editor.services.live_patch import overlay_name
+
+        last = _retry(lambda: _open_overlays(app, patch.token), what="update its buttons", label=self.label)
+        if patch.overlay is not None:
+            self._open_overlay(app, overlay_name(patch.token, patch.overlay_number), patch.overlay)
+        # Only now: a tab both have stays, and stays selected.
+        with _setting(app, "EnableEvents", False):
+            _retry(lambda: _close_overlays(app, last), what="update its buttons", label=self.label)
+
+    def _open_overlay(self, app: Any, name: str, data: bytes) -> None:
+        folder = Path(tempfile.mkdtemp(prefix="vbaae-live-"))
+        file = folder / name
+        try:
+            wfo.write_verified(file, data)
+            with _setting(app, "EnableEvents", False):  # no event for other add-ins
+                _retry(
+                    lambda: app.Workbooks.Open(str(file), UpdateLinks=0, ReadOnly=True, AddToMru=False),
+                    what="show its buttons",
+                    label=self.label,
+                )
+        finally:
+            # Read-only: Excel keeps no lock on it and needs it no more.
+            try:
+                file.unlink(missing_ok=True)
+                folder.rmdir()
+            except OSError:
+                pass
 
     # PowerPoint
 

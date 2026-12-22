@@ -39,6 +39,7 @@ import hashlib
 import io
 import os
 import re
+import struct
 import threading
 import warnings
 import zipfile
@@ -1381,13 +1382,18 @@ def _write_storage(cfb: CFB, root: list[str], name: str, storage: FormStorage) -
     clsids = dict(storage.storages)
     top = clsids.get("", _NO_CLSID)
     cfb.add_substorage_at(root, name, b"" if top == _NO_CLSID else top)
+    _write_streams(cfb, [*root, name], storage)
+
+
+def _write_streams(cfb: CFB, base: list[str], storage: FormStorage) -> None:
+    clsids = dict(storage.storages)
     for rel in sorted((p for p in clsids if p), key=lambda p: (p.count("/"), p)):
         parts = rel.split("/")
         clsid = clsids[rel]
-        cfb.add_substorage_at([*root, name, *parts[:-1]], parts[-1], b"" if clsid == _NO_CLSID else clsid)
+        cfb.add_substorage_at([*base, *parts[:-1]], parts[-1], b"" if clsid == _NO_CLSID else clsid)
     for rel, data in storage.streams:
         parts = rel.split("/")
-        cfb.add_stream_at([*root, name, *parts[:-1]], parts[-1], data)
+        cfb.add_stream_at([*base, *parts[:-1]], parts[-1], data)
 
 
 _SCRATCH_PROJECT: bytes | None = None
@@ -1562,6 +1568,34 @@ def form_storage_named(storage: FormStorage, name: str, code_page: int) -> FormS
         streams=tuple((p, data if p == _VBFRAME else d) for p, d in storage.streams),
         storages=storage.storages,
     )
+
+
+def export_form_files(storage: FormStorage, name: str, code_page: int) -> tuple[str, bytes]:
+    """The designer text a ``.frm`` file opens with and its ``.frx``, as the VBA editor exports a form.
+
+    The ``.frx`` is a 24-byte header and the form's storage as a compound file
+    of its own. The VBA editor takes the form's size from the ``.frm``; the
+    header's sizes only have to be there.
+    """
+    raw = storage.stream(_VBFRAME)
+    if raw is None:
+        raise AdapterError(f"The layout of {name} has no designer header.")
+    text = form_storage_named(storage, name, code_page).stream(_VBFRAME)
+    assert text is not None
+    header = _TYPEINFO_RE.sub("", text.decode(_encoding_for_codepage(code_page), errors="replace"))
+    header = header.replace("\r\n", "\n")
+    end = header.rfind("\nEnd")
+    if end < 0:
+        raise AdapterError(f"The designer header of {name} is incomplete.")
+    header = f'{header[:end]}\n   OleObjectBlob   =   "{name}.frx":0000{header[end:].rstrip()}\n'
+    cfb = _scratch_cfb()
+    for item in list(cfb.list_storages_at([])):
+        cfb.remove_storage_at([], item)
+    for item in list(cfb.list_streams_at([])):
+        cfb.remove_stream(item)
+    _write_streams(cfb, [], storage)
+    data = cfb.to_bytes()
+    return header, struct.pack("<2sHI8xII", b"LB", 8, len(data), 6396, 5196) + data
 
 
 def same_layout(a: FormStorage | None, b: FormStorage | None) -> bool:
