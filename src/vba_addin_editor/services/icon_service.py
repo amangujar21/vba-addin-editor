@@ -97,6 +97,27 @@ def icon_from_bytes(data: bytes, size: int = DEFAULT_ICON_SIZE, source: str = ""
         raise IconError(f"That file is not an image this editor can read ({exc}).") from exc
 
 
+def shown_picture(data: bytes, edge: int) -> bytes | None:
+    """A ribbon image as Office shows it at ``edge`` pixels: a PNG, scaled smoothly (None: unreadable)."""
+    Image = _pil()
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            if image.width * image.height > MAX_SOURCE_PIXELS:
+                return None
+            picture = image.convert("RGBA")
+    except Exception:  # noqa: BLE001 - PIL raises many types for unreadable input
+        return None
+    scale = edge / max(picture.size)
+    size = (max(round(picture.width * scale), 1), max(round(picture.height * scale), 1))
+    if size != picture.size:
+        picture = picture.resize(size, Image.Resampling.LANCZOS)
+    square = Image.new("RGBA", (edge, edge), (0, 0, 0, 0))
+    square.paste(picture, ((edge - size[0]) // 2, (edge - size[1]) // 2))
+    out = io.BytesIO()
+    square.save(out, format="PNG")
+    return out.getvalue()
+
+
 def icon_from_file(path: Path, size: int = DEFAULT_ICON_SIZE) -> IconImage:
     try:
         data = Path(path).read_bytes()

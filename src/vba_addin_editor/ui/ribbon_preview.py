@@ -1,17 +1,19 @@
 """A drawing of one ribbon tab, laid out roughly as Office does, for the ribbon designer.
 
 It shows what the XML cannot: which controls are large, which stack three to a
-column, where the separators fall and how wide each group gets. Built-in icons
-(imageMso) are not available offline, so they are drawn as a neutral square;
-custom pictures are shown as they are. Clicking a control picks it; the faint
-"+" at the end of a custom group's name adds to that group.
+column, where the separators fall and how wide each group gets. Icons are
+Office's own (``icon_photos``); as in Office, a control without one shows none.
+A neutral square stands for an icon that is not read yet or that a macro
+supplies. A click picks a control, a double click opens its macro, dragging
+moves it (``ribbon_drag``); the faint "+" at the end of a custom group's name
+adds to that group.
 """
 
 from __future__ import annotations
 
 import tkinter as tk
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from tkinter import ttk
 
 from vba_addin_editor.services import ribbon_service as rs
@@ -24,9 +26,8 @@ ROW = 22  # one of the three rows a group body holds
 ROWS = 3
 GROUP_LABEL = 20
 PAD = 18  # the views' left edge (main_window.EDGE)
-LARGE_ICON = 28
-SMALL_ICON = 14
-MAX_LARGE_TEXT = 76  # a large button's label wraps past this width
+LARGE_ICON = 32
+SMALL_ICON = 16
 HEIGHT = TAB_ROW + 8 + ROW * ROWS + GROUP_LABEL + 8
 
 _DROPDOWNS = {"menu", "splitButton", "gallery", "dynamicMenu"}
@@ -43,6 +44,7 @@ class _Cell:
     width: int
     large: bool = False
     separator: bool = False
+    photo: tk.PhotoImage | str | None = None  # "": Office shows no icon; None: not known (a square)
 
 
 @dataclass
@@ -50,6 +52,51 @@ class _Group:
     element: rs.RibbonElement
     columns: list[list[_Cell]] = field(default_factory=list)
     width: int = 0
+
+
+@dataclass(frozen=True)
+class Spot:
+    """What shows where a dragged control lands: a line, or a box around what takes it in."""
+
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+    box: bool = False
+
+
+@dataclass(frozen=True)
+class Place:
+    """What of the drawing a point is on, in the layout's 96-DPI coordinates."""
+
+    kind: str  # "tab" | "cell" | "group" (a group, but none of its controls)
+    index: int  # of the tab, control or group
+    across: float  # how far along the control (0 to 1): sideways, or down for one of a stack
+    box: tuple[int, int, int, int]
+    upright: bool  # the line beside it stands (tabs, large controls)
+    group: int = -1
+    group_across: float = 0.0
+    group_box: tuple[int, int, int, int] = (0, 0, 0, 0)
+    body_right: int = 0  # where the group's controls end
+
+    def side(self, where: str) -> Spot:
+        x1, y1, x2, y2 = self.box
+        if self.upright:
+            x = x1 - 1 if where == "before" else x2 + 1
+            return Spot(x, y1 + 2, x, y2 - 2)
+        y = y1 if where == "before" else y2
+        return Spot(x1, y, x2, y)
+
+    def around(self) -> Spot:
+        return Spot(*self.box, box=True)
+
+    def group_side(self, where: str) -> Spot:
+        x1, y1, x2, y2 = self.group_box
+        x = x1 - 4 if where == "before" else x2 + 4
+        return Spot(x, y1, x, y2)
+
+    def group_end(self) -> Spot:
+        return Spot(self.body_right, self.group_box[1] + 4, self.body_right, self.group_box[3] - GROUP_LABEL)
 
 
 def element_label(element: rs.RibbonElement) -> str:
@@ -70,6 +117,8 @@ class RibbonPreview(ttk.Frame):
         on_add: Callable[[int, int, int], None] | None = None,
         on_context: Callable[[int, int, int], None] | None = None,
         on_scroll: Callable[[], None] | None = None,
+        on_press: Callable[[int, int, int], None] | None = None,
+        dragging: Callable[[], bool] = lambda: False,
     ) -> None:
         super().__init__(master, style="Editor.TFrame")
         self.on_pick = on_pick
@@ -77,6 +126,9 @@ class RibbonPreview(ttk.Frame):
         self.on_add = on_add  # (group index, x_root, y_root)
         self.on_context = on_context  # (element index, x_root, y_root)
         self.on_scroll = on_scroll
+        self.on_press = on_press  # (element index, x_root, y_root): a drag may follow
+        self.dragging = dragging  # the button came up at the end of a drag, not of a click
+        self._pressed: int | None = None
         # Laid out in 96-DPI pixels (the constants above, _measure), then
         # scaled to the screen in one step at the end of show().
         self.canvas = tk.Canvas(self, height=theme.px(HEIGHT), highlightthickness=0, cursor="hand2")
@@ -86,6 +138,7 @@ class RibbonPreview(ttk.Frame):
         self.canvas.configure(xscrollcommand=theme.autohide(self.hsb, side="bottom", fill="x"))
         self.canvas.pack(side="top", fill="x")
         self.canvas.bind("<Button-1>", self._on_click)
+        self.canvas.bind("<ButtonRelease-1>", self._on_release)
         self.canvas.bind("<Double-Button-1>", self._on_double_click)
         self.canvas.bind("<Button-3>", self._on_right_click)
         self.canvas.bind("<MouseWheel>", self._on_wheel)
@@ -94,8 +147,13 @@ class RibbonPreview(ttk.Frame):
         self._adds: list[tuple[int, int, int, int, int]] = []  # the "+" of each group: x1, y1, x2, y2, group index
         self._cells: dict[int, tuple[int, int, int, int]] = {}  # element index -> its box, canvas coordinates
         self._photos: list[tk.PhotoImage] = []
+        self._places: list[Place] = []  # controls and tabs, for a drag
+        self._group_places: list[Place] = []
+        self._spot: Spot | None = None
+        self.shown_tab: int | None = None
         self._focus_box: tuple[int, int] | None = None
         self._state: tuple | None = None
+        self._image_for: Callable[[rs.RibbonElement, int], tk.PhotoImage | str | None] | None = None
         self.apply_palette()
 
     def apply_palette(self) -> None:
@@ -114,10 +172,13 @@ class RibbonPreview(ttk.Frame):
         elements: list[rs.RibbonElement],
         tab: rs.RibbonElement | None,
         selected: frozenset[int] = frozenset(),
-        image_for: Callable[[rs.RibbonElement], tk.PhotoImage | None] | None = None,
+        image_for: Callable[[rs.RibbonElement, int], tk.PhotoImage | str | None] | None = None,
         message: str = "",
     ) -> None:
-        """Draw ``tab`` (one of ``elements``); ``selected`` = indices to outline."""
+        """Draw ``tab`` (one of ``elements``); ``selected`` = indices to outline.
+
+        ``image_for(element, size)`` gives a control's icon ("": it shows none).
+        """
         self._state = (elements, tab, selected, image_for, message)
         colors = theme.palette()
         canvas = self.canvas
@@ -126,6 +187,11 @@ class RibbonPreview(ttk.Frame):
         self._adds.clear()
         self._cells.clear()
         self._photos.clear()
+        self._places.clear()
+        self._group_places.clear()
+        self._spot = None
+        self.shown_tab = tab.index if tab is not None else None
+        self._image_for = image_for
         self._focus_box = None
         tabs = [e for e in elements if rs.local_name(e.name) == "tab"]
         x = PAD
@@ -139,7 +205,9 @@ class RibbonPreview(ttk.Frame):
             )
             if current:
                 canvas.create_line(x, TAB_ROW - 2, x + width, TAB_ROW - 2, fill=colors.accent, width=theme.px(2))
-            self._hits.append((x - 6, 0, x + width + 6, TAB_ROW, item.index))
+            box = (x - 6, 0, x + width + 6, TAB_ROW)
+            self._hits.append((*box, item.index))
+            self._places.append(Place("tab", item.index, 0.0, box, True))
             x += width + 22
         canvas.create_line(0, TAB_ROW, 20000, TAB_ROW, fill=colors.border)
         total = x
@@ -149,14 +217,14 @@ class RibbonPreview(ttk.Frame):
                 text=message or "Select a tab, group or control to see it here.",
             )
         else:
-            total = max(total, self._draw_tab(elements, tab, selected, image_for))
+            total = max(total, self._draw_tab(elements, tab, selected))
         scale = theme.scale()
         if scale != 1:
             canvas.scale("all", 0, 0, scale, scale)
         canvas.configure(scrollregion=(0, 0, theme.px(total + PAD), theme.px(HEIGHT)))
         self._center()
 
-    def _draw_tab(self, elements, tab, selected, image_for) -> int:
+    def _draw_tab(self, elements, tab, selected) -> int:
         colors = theme.palette()
         canvas = self.canvas
         children: dict[int, list[rs.RibbonElement]] = {}
@@ -175,6 +243,7 @@ class RibbonPreview(ttk.Frame):
         x = PAD
         for group in groups:
             left = x
+            cells: list[Place] = []
             if group.element.index in selected:
                 self._box(left - 5, top - 4, left + group.width + 5, bottom + GROUP_LABEL, colors.accent_bg, colors.accent)
                 self._focus_box = (left - 5, left + group.width + 5)
@@ -186,12 +255,21 @@ class RibbonPreview(ttk.Frame):
                     if cell.element.index in ancestors and not cell.separator:
                         self._box(x - 2, y, x + width + 2, y + height, colors.accent_bg, colors.accent)
                         self._focus_box = (x - 2, x + width + 2)
-                    self._draw_cell(cell, x, y, width, image_for, cell.element.index in ancestors)
+                    self._draw_cell(cell, x, y, width, cell.element.index in ancestors)
                     self._hits.append((x - 2, y, x + width + 2, y + height, cell.element.index))
-                    self._cells[cell.element.index] = (x - 2, y, x + width + 2, y + height)
+                    box = self._cells[cell.element.index] = (x - 2, y, x + width + 2, y + height)
+                    cells.append(
+                        Place("cell", cell.element.index, 0.0, box, cell.large or cell.separator, group.element.index)
+                    )
                     y += height
                 x += width + 6
+            body_right = x - 3 if group.columns else left + 2
             x = max(x, left + group.width)
+            whole = (left - 5, top - 4, x + 5, bottom + GROUP_LABEL)
+            self._places += [replace(cell, group_box=whole, body_right=body_right) for cell in cells]
+            self._group_places.append(
+                Place("group", group.element.index, 0.0, whole, True, group.element.index, 0.0, whole, body_right)
+            )
             label = element_label(group.element)
             addable = self.on_add is not None and _addable(group.element)
             canvas.create_text(
@@ -260,30 +338,40 @@ class RibbonPreview(ttk.Frame):
     def _cell(self, element: rs.RibbonElement, name: str, in_group: bool) -> _Cell:
         if name == "separator":
             return _Cell(element, [], 5, separator=True)
-        label = element_label(element)
+        face = rs.face_of(self._state[0], element) if self._state else element
+        label = element_label(face)
         arrow = " ▾" if name in _DROPDOWNS else ""
-        if in_group and name in _SIZED and element.attr("size") == "large":
+        large = in_group and name in _SIZED and element.attr("size") == "large"
+        photo = self._image_for(element, LARGE_ICON if large else SMALL_ICON) if self._image_for else None
+        if name in ("checkBox", "labelControl"):
+            photo = None  # drawn as Office does: a box to tick, and nothing
+        if photo and not rs.attr_is_true(face, "showLabel", True):
+            label = ""  # the icon alone, as in Office
+        if large:
             lines = self._wrap(label)
             lines[-1] += arrow
             width = max([LARGE_ICON] + [self._measure(line) for line in lines]) + 12
-            return _Cell(element, lines, width, large=True)
+            return _Cell(element, lines, width, large=True, photo=photo)
         text = label + arrow
         width = SMALL_ICON + 8 + self._measure(text) + 6
+        if photo == "":
+            width -= SMALL_ICON + 4
         if name in _INPUTS:
             width += 58
         elif name == "labelControl":
             width -= SMALL_ICON + 4
-        return _Cell(element, [text], width)
+        return _Cell(element, [text], width, photo=photo)
 
     def _wrap(self, label: str) -> list[str]:
-        """One or two lines, split at the space nearest the middle, as Office does."""
-        if self._measure(label) <= MAX_LARGE_TEXT or " " not in label.strip():
+        """Two lines, split at the space nearest the middle, as Office does; one word stays on one."""
+        label = label.strip()
+        if " " not in label:
             return [label]
         spaces = [i for i, ch in enumerate(label) if ch == " "]
         split = min(spaces, key=lambda i: abs(i - len(label) / 2))
         return [label[:split], label[split + 1 :]]
 
-    def _draw_cell(self, cell: _Cell, x: int, y: int, width: int, image_for, active: bool) -> None:
+    def _draw_cell(self, cell: _Cell, x: int, y: int, width: int, active: bool) -> None:
         colors = theme.palette()
         canvas = self.canvas
         element = cell.element
@@ -292,7 +380,7 @@ class RibbonPreview(ttk.Frame):
             return
         name = rs.local_name(element.name)
         fill = colors.text if active else colors.muted
-        photo = image_for(element) if image_for is not None else None
+        photo = cell.photo
         if cell.large:
             center = x + width // 2
             self._icon(center - LARGE_ICON // 2, y + 3, LARGE_ICON, photo, name, active)
@@ -301,7 +389,7 @@ class RibbonPreview(ttk.Frame):
             return
         middle = y + ROW // 2
         text_x = x + 2
-        if name != "labelControl":
+        if name != "labelControl" and photo != "":
             self._icon(x + 2, middle - SMALL_ICON // 2, SMALL_ICON, photo, name, active)
             text_x = x + SMALL_ICON + 8
         canvas.create_text(text_x, middle, anchor="w", text=cell.lines[0], font=theme.SMALL_FONT, fill=fill)
@@ -309,16 +397,14 @@ class RibbonPreview(ttk.Frame):
             right = x + width - 2
             self._box(right - 54, middle - 8, right, middle + 8, colors.bg3, colors.border_strong, 3)
 
-    def _icon(self, x: int, y: int, size: int, photo: tk.PhotoImage | None, name: str, active: bool) -> None:
+    def _icon(self, x: int, y: int, size: int, photo: tk.PhotoImage | str | None, name: str, active: bool) -> None:
         colors = theme.palette()
         canvas = self.canvas
+        if photo == "":
+            return
         if photo is not None:
-            shown = photo
-            factor = max(photo.width(), photo.height()) // theme.px(size)
-            if factor > 1:
-                shown = photo.subsample(factor)
-            self._photos.append(shown)
-            canvas.create_image(x + size // 2, y + size // 2, image=shown)
+            self._photos.append(photo)  # type: ignore[arg-type]
+            canvas.create_image(x, y, anchor="nw", image=photo)
             return
         ground = colors.accent_bg if active else colors.bg2
         if name == "checkBox":
@@ -345,6 +431,13 @@ class RibbonPreview(ttk.Frame):
         if left < first + theme.px(PAD) or right > first + view - theme.px(PAD):
             self.canvas.xview_moveto(max(left - view / 3, 0) / total)
 
+    def scroll_by(self, pixels: int) -> None:
+        """Scroll sideways, as far as there is something to see."""
+        total = float(str(self.canvas.cget("scrollregion")).split()[2])
+        most = total - self.canvas.winfo_width()
+        if most > 0:
+            self.canvas.xview_moveto(min(max(self.canvas.canvasx(0) + pixels, 0), most) / total)
+
     def cell_box(self, index: int) -> tuple[int, int, int, int] | None:
         """Where control ``index`` is drawn, in widget coordinates (None: not drawn)."""
         box = self._cells.get(index)
@@ -353,6 +446,50 @@ class RibbonPreview(ttk.Frame):
         shift = int(self.canvas.canvasx(0))
         x1, y1, x2, y2 = (theme.px(edge) for edge in box)
         return x1 - shift, y1, x2 - shift, y2
+
+    # -- where a dragged control lands -------------------------------------------
+
+    def place_at(self, x: int, y: int) -> Place | None:
+        """The tab, control or group at widget coordinates (x, y)."""
+        cx, cy = self._layout_point(x, y)
+
+        def share(value: float, low: int, high: int) -> float:
+            return min(max((value - low) / max(high - low, 1), 0.0), 1.0)
+
+        if cy < TAB_ROW:
+            tab = next((p for p in self._places if p.kind == "tab" and p.box[0] <= cx < p.box[2]), None)
+            return replace(tab, across=share(cx, tab.box[0], tab.box[2])) if tab is not None else None
+        # A group also owns the gap up to the next one, and the last one all that is left.
+        group = next((g for g in self._group_places if cx < g.box[2] + 4), None)
+        if group is None:
+            group = self._group_places[-1] if self._group_places else None
+        if group is None:
+            return None
+        along = share(cx, group.box[0], group.box[2])
+        cells = [p for p in self._places if p.kind == "cell" and p.group == group.index]
+        column = [p for p in cells if p.box[0] - 1 <= cx < p.box[2] + 1]
+        if not column or cy >= TAB_ROW + 8 + ROW * ROWS:
+            return replace(group, group_across=along)
+        cell = next((p for p in column if cy < p.box[3]), column[-1])  # under a short stack: after its last
+        x1, y1, x2, y2 = cell.box
+        across = share(cx, x1, x2) if cell.upright else share(cy, y1, y2)
+        return replace(cell, across=across, group_across=along)
+
+    def show_spot(self, spot: Spot | None) -> None:
+        """Draw (or clear) the mark of where the dragged control lands."""
+        if spot == self._spot:
+            return
+        self._spot = spot
+        canvas = self.canvas
+        canvas.delete("spot")
+        if spot is None:
+            return
+        points = [edge * theme.scale() for edge in (spot.x1, spot.y1, spot.x2, spot.y2)]
+        color = theme.palette().accent
+        if spot.box:
+            canvas.create_rectangle(*points, outline=color, width=theme.px(2), tags="spot")
+        else:
+            canvas.create_line(*points, fill=color, width=theme.px(3), tags="spot")
 
     # -- picking ---------------------------------------------------------------
 
@@ -372,15 +509,23 @@ class RibbonPreview(ttk.Frame):
         return self.canvas.canvasx(x) / scale, self.canvas.canvasy(y) / scale
 
     def _on_click(self, event) -> None:
+        self._pressed = None
         group = self.add_at(event.x, event.y)
         if group is not None and self.on_add is not None:
             self.on_add(group, event.x_root, event.y_root)
             return
-        index = self.element_at(event.x, event.y)
-        if index is not None:
+        self._pressed = self.element_at(event.x, event.y)
+        if self._pressed is not None and self.on_press is not None:
+            self.on_press(self._pressed, event.x_root, event.y_root)
+
+    def _on_release(self, _event) -> None:
+        """A click counts when the button comes up: until then it may become a drag."""
+        index, self._pressed = self._pressed, None
+        if index is not None and not self.dragging():
             self.on_pick(index)
 
     def _on_double_click(self, event) -> None:
+        self._pressed = None
         index = self.element_at(event.x, event.y)
         if index is not None and self.on_open is not None:
             self.on_open(index)

@@ -322,8 +322,9 @@ For files with ribbon XML (`customUI/customUI.xml` or `customUI14.xml`):
     adds a menu, group or separator.
   - Clicking a menu (or split button) in the drawing drops down its list,
     as Office does: each row shows the macro it runs (⚠ when it is
-    missing). Click a row to open its macro in the Code view; a row with no
-    macro asks for one; a submenu opens beside its row. Hover the line
+    missing). A click on a row or button only selects it; a **double click**
+    opens its macro in the Code view (a row with no macro asks for one). A
+    submenu opens beside its row. Hover the line
     between two rows for **+ Macro**, **+ Submenu** and **+ Separator**
     there; the same buttons at the bottom add at the end. **+ Macro** opens a
     list of your Subs to filter; a name that is not a Sub yet becomes a new
@@ -370,8 +371,19 @@ For files with ribbon XML (`customUI/customUI.xml` or `customUI14.xml`):
   - The Ribbon menu commands below that work on "the control under the
     cursor" (move, group into menu, icons, Go to Macro) use the designer's
     selection while the Ribbon view is showing.
-  - Built-in (`imageMso`) icons cannot be drawn offline; the drawing shows a
-    placeholder for them and the real picture for custom icons.
+  - **Drag** a button, menu, submenu, separator, group or tab to move it: in the
+    drawing, in the lists and between them. A line shows where it lands, a box
+    that it goes into a menu. Rest on a menu, submenu or tab for half a second
+    to open it; drop on a group's name to add at its end; Esc cancels. Each
+    move is one undo step. Dropping on another add-in's file tab copies it there.
+  - Icons are the ones Office shows: built-in (`imageMso`) and custom pictures
+    in the drawing, the lists, the tree and the icon box. A control without an
+    icon shows none, as in Office; a neutral square stands for one that a macro
+    supplies (`getImage`). Office gives out its icons only from inside, so the
+    first time a ribbon uses new ones the editor starts a hidden Excel of its
+    own for about ten seconds and keeps them in
+    `%LOCALAPPDATA%\VBAAddinEditor\office-icons`. It needs Excel installed
+    (also for PowerPoint add-ins) and never touches the Excel you work in.
 - **Go to Macro** — in the Package XML view, Ctrl+click (or right-click, or F12) any
   `onAction="…"` or other callback attribute to jump to that Sub. If it does
   not exist, you are offered a stub with the right callback signature,

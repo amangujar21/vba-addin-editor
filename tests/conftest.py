@@ -489,6 +489,23 @@ def _no_live_office(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_icon_reading(request, monkeypatch):
+    """No test starts the hidden Excel that reads Office's icons, except a ``live`` one.
+
+    A store given a ``reader`` of its own uses that.
+    """
+    if request.node.get_closest_marker("live"):
+        return
+    from vba_addin_editor.services.icon_store import IconStore
+
+    request_icons = IconStore.request
+    monkeypatch.setattr(
+        IconStore, "request",
+        lambda self, names, edges: self._reader is not None and request_icons(self, names, edges),
+    )
+
+
+@pytest.fixture(autouse=True)
 def _no_hidden_errors(request, monkeypatch):
     """An error in a click, key or timer fails the test: Tk itself would only print it.
 

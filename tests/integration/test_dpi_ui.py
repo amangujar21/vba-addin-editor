@@ -153,7 +153,7 @@ def test_menu_dropdown_rows_at_the_screen_scale(window: mw.MainWindow, tmp_path:
     first, second = panel.rows
     assert first.bottom - first.top == px(md.ROW_H)
     assert panel.width >= px(md.MIN_W)
-    # A click in the middle of the second row runs it: its macro opens in the code view.
-    panel.press(px(40), (second.top + second.bottom) // 2)
+    # A double click in the middle of the second row opens its macro in the code view.
+    panel.double_click(px(40), (second.top + second.bottom) // 2)
     assert not designer.dropdown.is_open
     assert window.editor_notebook.index("current") == 0

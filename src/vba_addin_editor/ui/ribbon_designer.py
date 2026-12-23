@@ -4,7 +4,8 @@ This is the Ribbon view. The tree on the left is the ribbon (tab > group > menu
 > button); the strip on top draws the tab the selection is in; the form under
 it edits the selected control in place; the bottom shows the macro it runs.
 Clicking a menu in the drawing drops down its list (``menu_dropdown``), where
-macros, submenus and separators are opened, added and rearranged.
+macros, submenus and separators are opened, added and rearranged. Anything in
+the drawing, a list or the tree moves by dragging it (``ribbon_drag``).
 Nothing here parses or writes XML itself: every change is a pure text edit from
 ``ribbon_service`` applied through ``MainWindow._batch_edit``, so it is one
 undo step and the XML view shows exactly what was done.
@@ -12,7 +13,6 @@ undo step and the XML view shows exactly what was done.
 
 from __future__ import annotations
 
-import base64
 import re
 import tkinter as tk
 from pathlib import Path
@@ -22,10 +22,11 @@ from typing import Any
 from vba_addin_editor.services import icon_service
 from vba_addin_editor.services import port_service as ps
 from vba_addin_editor.services import ribbon_service as rs
-from vba_addin_editor.ui import theme
+from vba_addin_editor.ui import icon_photos, theme
 from vba_addin_editor.ui.highlight import TAGS, Highlighter
 from vba_addin_editor.ui.menu_dropdown import MenuDropdown, menu_of
 from vba_addin_editor.ui.ribbon_dialogs import ask_image_file
+from vba_addin_editor.ui.ribbon_drag import RibbonDrag
 from vba_addin_editor.ui.ribbon_preview import RibbonPreview, element_label
 from vba_addin_editor.ui.theme import px
 from vba_addin_editor.ui.widgets import Ground, Sidebar, icon, list_icon
@@ -395,16 +396,17 @@ class _Inspector(ttk.Frame):
         self.size_buttons["normal"].configure(style="Seg.TButton" if large else "SegOn.TButton")
 
     def _show_picture(self, element: rs.RibbonElement | None) -> None:
-        photo = self.designer.photo_for(element) if element is not None else None
+        photo = (self.designer.icon_for(element) or None) if element is not None else None
         custom = element is not None and bool(element.attr("image"))
-        self._photo = photo
-        if custom:
-            self.thumb.config(image=photo if photo is not None else "", text=" Custom picture")
+        self._photo = photo  # type: ignore[assignment]
+        text = " Custom picture" if custom else self.designer.icon_problem(element)
+        self.thumb.pack_forget()
+        self.remove_picture.pack_forget()
+        if photo is not None or text:
+            self.thumb.config(image=photo if photo is not None else "", text=text)
             self.thumb.pack(side="left", padx=px(12, 0))
+        if custom:
             self.remove_picture.pack(side="left", padx=px(4, 0))
-        else:
-            self.thumb.pack_forget()
-            self.remove_picture.pack_forget()
 
     def _show_extra(self, callbacks: list[tuple[str, str]]) -> None:
         names = [attr for attr, _value in callbacks]
@@ -573,7 +575,7 @@ class RibbonDesigner(Ground):
         self._problems_only = False
         self._refreshing = False
         self._images: dict[str, bytes] = {}
-        self._photos: dict[tuple[str, int], tk.PhotoImage | None] = {}
+        self.shown_tab: int | None = None  # drawn instead of the selection's, while a drag looks around
         self._drag: dict | None = None
         self._drop: tuple[str, str] | None = None
 
@@ -609,6 +611,7 @@ class RibbonDesigner(Ground):
         self.preview = RibbonPreview(
             main, self._pick, self._open_index,
             on_add=self._on_group_add, on_context=self._on_preview_context, on_scroll=self._sync_dropdown,
+            on_press=self._on_preview_press, dragging=lambda: self.drag.moving,
         )
         self.preview.pack(fill="x", side="top")
         ttk.Frame(main, style="Line.TFrame", height=1).pack(fill="x", side="top")
@@ -632,6 +635,10 @@ class RibbonDesigner(Ground):
 
         self._build_menus()
         self.dropdown = MenuDropdown(self)
+        self.drag = RibbonDrag(self)
+        self.icons = icon_photos.of(self)
+        if self.icons is not None:
+            self.icons.listen(self._icons_arrived)
         self.bind("<Configure>", lambda _e: self._sync_dropdown(), add=True)
         app.root.bind("<Button-1>", self._on_root_click, add="+")
         self._drop_line = tk.Frame(self.tree, height=2)
@@ -702,7 +709,8 @@ class RibbonDesigner(Ground):
         tree.tag_configure("problem", foreground=colors.warn)
         tree.tag_configure("drop", background=colors.accent_bg)
         self._drop_line.configure(background=colors.accent)
-        self._photos.clear()
+        if self.elements:
+            self._show_tree_icons()
         self.preview.apply_palette()
         self.peek.apply_palette()
         self.sidebar.apply_palette()
@@ -754,6 +762,7 @@ class RibbonDesigner(Ground):
         self.elements = rs.element_tree(self.text)
         self._read_problems()
         self._read_images()
+        self._want_icons()
         self._fill_tree()
         self._restore_selection(keys)
         self._update_health()
@@ -816,19 +825,72 @@ class RibbonDesigner(Ground):
             if data:
                 self._images[rid or ""] = data
 
-    def photo_for(self, element: rs.RibbonElement | None) -> tk.PhotoImage | None:
-        """The control's custom picture, when it has one Tk can show."""
-        rid = element.attr("image") if element is not None else None
-        data = self._images.get(rid) if rid else None
-        if not rid or data is None:
+    # -- icons -------------------------------------------------------------------
+
+    @staticmethod
+    def _office_icon(face: rs.RibbonElement) -> str:
+        """The name of the Office icon a control shows: its own, or that of the command it stands for."""
+        if rs.local_name(face.name) not in _ICON | {"control"} or face.attr("image") or face.attr("getImage"):
+            return ""
+        return rs.unescape(face.attr("imageMso") or face.attr("idMso") or "").strip()
+
+    def shown_label(self, element: rs.RibbonElement) -> str:
+        return element_label(rs.face_of(self.elements, element))
+
+    def icon_for(
+        self, element: rs.RibbonElement, size: int = icon_photos.SMALL, *, gap: float = 0
+    ) -> tk.PhotoImage | str | None:
+        """The icon Office shows on ``element``. "" = it shows none; None = not known (yet)."""
+        face = rs.face_of(self.elements, element)
+        if not rs.attr_is_true(face, "showImage", True):
+            return ""
+        rid = face.attr("image")
+        if rid:
+            data = self._images.get(rid)
+            return self.icons.custom(data, size, gap=gap) if data and self.icons is not None else None
+        if face.attr("getImage"):
+            return None  # a macro decides
+        name = self._office_icon(face)
+        if not name:
+            return ""
+        if self.icons is None:
             return None
-        key = (rid, hash(data))
-        if key not in self._photos:
-            try:
-                self._photos[key] = tk.PhotoImage(master=self, data=base64.b64encode(data).decode("ascii"))
-            except tk.TclError:
-                self._photos[key] = None  # not a PNG or GIF
-        return self._photos[key]
+        return "" if self.icons.store.is_unknown(name) else self.icons.office(name, size, gap=gap)
+
+    def icon_problem(self, element: rs.RibbonElement | None) -> str:
+        """Why the selected control's Office icon does not show, if there is a reason."""
+        name = self._office_icon(element) if element is not None else ""
+        if not name or self.icons is None or not (element and element.attr("imageMso")):
+            return ""
+        if self.icons.store.is_unknown(name):
+            return "Office has no icon with this name"
+        return self.icons.store.error if self.icons.office(name) is None else ""
+
+    def _want_icons(self) -> None:
+        if self.icons is not None:
+            self.icons.want({self._office_icon(e) for e in self.elements})
+
+    def _icons_arrived(self) -> None:
+        """Icons were read: show them, and leave alone what is being typed."""
+        if not self.elements:
+            return
+        self._show_tree_icons()
+        self._draw()
+        self._sync_dropdown()
+        element = self.inspector.element
+        if element is not None and rs.local_name(element.name) in _ICON:
+            self.inspector._show_picture(element)
+
+    def _tree_icon(self, element: rs.RibbonElement) -> Any:
+        """A row's picture: the control's own icon, else the sign of its kind."""
+        photo = self.icon_for(element, gap=6) if rs.local_name(element.name) not in _SEPARATORS else None
+        return photo or list_icon(self.tree, _GLYPHS.get(rs.local_name(element.name), "button"))
+
+    def _show_tree_icons(self) -> None:
+        for element in self.elements:
+            iid = f"e{element.index}"
+            if rs.local_name(element.name) not in _SEPARATORS and self.tree.exists(iid):
+                self.tree.item(iid, image=self._tree_icon(element))
 
     # -- the tree ----------------------------------------------------------------
 
@@ -893,7 +955,7 @@ class RibbonDesigner(Ground):
                     text, tags, image = "Separator", ["separator"], list_icon(tree, "dot", "gutter")
                 else:
                     label = "Ribbon events" if events else element_label(element) or local
-                    text, image = label, list_icon(tree, _GLYPHS.get(local, "button"))
+                    text, image = label, self._tree_icon(element)
                     tags = ["container" if local in _CONTAINERS else "control"]
                 problem = element.index in self._problems
                 if problem:
@@ -1039,20 +1101,32 @@ class RibbonDesigner(Ground):
         elements = self.selected_elements()
         single = elements[0] if len(elements) == 1 else None
         self.inspector.show(single, len(elements))
-        anchor = elements[0] if elements else None
-        tab = self._tab_of(anchor) if anchor is not None else None
-        if tab is None and anchor is None:
-            tab = next((e for e in self.elements if rs.local_name(e.name) == "tab"), None)
-        message = "" if anchor is None else "This part of the ribbon is not drawn here; the list on the left has it."
-        self.preview.show(
-            self.elements, tab, frozenset(e.index for e in elements), self.photo_for,
-            message if self.elements else "",
-        )
+        self._draw()
         self._show_crumb(single)
         self._show_peek(single)
         part = self._part()
         self.note.config(text="Read-only: malformed when opened" if part is not None and not part.editable else "")
         self._sync_dropdown()
+
+    def show_tab(self, tab: rs.RibbonElement) -> None:
+        """Draw ``tab`` for a drag to look around in; the selection stays."""
+        self.shown_tab = tab.index
+        self.dropdown.close()
+        self._draw()
+
+    def _draw(self) -> None:
+        elements = self.selected_elements()
+        anchor = elements[0] if elements else None
+        tab = self._tab_of(anchor) if anchor is not None else None
+        if self.shown_tab is not None and self.shown_tab < len(self.elements):
+            tab = self.elements[self.shown_tab]
+        if tab is None and anchor is None:
+            tab = next((e for e in self.elements if rs.local_name(e.name) == "tab"), None)
+        message = "" if anchor is None else "This part of the ribbon is not drawn here; the list on the left has it."
+        self.preview.show(
+            self.elements, tab, frozenset(e.index for e in elements), self.icon_for,
+            message if self.elements else "",
+        )
 
     def _tab_of(self, element: rs.RibbonElement | None) -> rs.RibbonElement | None:
         while element is not None and rs.local_name(element.name) != "tab":
@@ -1570,6 +1644,10 @@ class RibbonDesigner(Ground):
         if self.sidebar.filter_entry is not None:
             self.sidebar.filter_entry.focus_set()
 
+    def _on_preview_press(self, index: int, x_root: int, y_root: int) -> None:
+        if index < len(self.elements):
+            self.drag.arm(self.elements[index], x_root, y_root)
+
     def _pick(self, index: int) -> None:
         """A click on the drawing: select the control; a menu also drops down (or folds up)."""
         if index >= len(self.elements):
@@ -1638,7 +1716,7 @@ class RibbonDesigner(Ground):
         return self.dropdown.is_open
 
     def open_item(self, element: rs.RibbonElement) -> bool:
-        """A row of a drop-down was clicked: open the macro it runs (or select it, when it runs none)."""
+        """A row of a drop-down was double-clicked: open the macro it runs (or select it, when it runs none)."""
         self.dropdown.close()
         self.select_start(element.start)
         if rs.callback_attrs(element) and self.goto_macro():
@@ -1927,6 +2005,35 @@ class RibbonDesigner(Ground):
         if iid and self._element_of(iid) is not None:
             self._drag = {"iid": iid, "y": event.y, "moving": False}
 
+    def can_hold(self, parent: rs.RibbonElement | None, source: rs.RibbonElement) -> bool:
+        """Whether ``source`` may be put in ``parent`` (Office's own groups and menus take nothing)."""
+        if parent is None or not parent.complete or parent.attr("idMso") or not rs.can_contain(parent, source.name):
+            return False
+        current: rs.RibbonElement | None = parent
+        while current is not None:  # not into itself
+            if current.index == source.index:
+                return False
+            current = self.parent_of(current)
+        return True
+
+    def may_drop(self, source: rs.RibbonElement, target: rs.RibbonElement, where: str) -> bool:
+        """Whether dropping ``source`` "before"/"after"/"into" ``target`` is allowed and moves it."""
+        parent = target if where == "into" else self.parent_of(target)
+        if parent is None or target.index == source.index or not self.can_hold(parent, source):
+            return False
+        order = [
+            e.index for e in self.elements
+            if e.parent == parent.index and e.complete and rs.local_name(e.name) != "dialogBoxLauncher"
+        ]
+        if where != "into" and target.index not in order:
+            return False
+        if source.index not in order:
+            return True
+        at = order.index(source.index)
+        if where == "into":
+            return at != len(order) - 1
+        return order.index(target.index) != (at + 1 if where == "before" else at - 1)
+
     def drop_target(self, source: rs.RibbonElement, iid: str, fraction: float) -> tuple[rs.RibbonElement, str] | None:
         """(element, where) for dropping ``source`` on row ``iid``, or None when it cannot go there."""
         target = self._element_of(iid)
@@ -1960,6 +2067,14 @@ class RibbonDesigner(Ground):
         x_root, y_root = getattr(event, "x_root", None), getattr(event, "y_root", None)
         if x_root is not None and self.app.drag_over_tabs(x_root, y_root):
             self._show_drop(None)  # over another add-in's tab: dropping copies it there
+            return
+        if x_root is not None and y_root is not None and event.x >= self.tree.winfo_width():
+            element = self._element_of(drag["iid"])  # out of the list, to the drawing
+            self._drag = None
+            self._show_drop(None)
+            self.tree.configure(cursor="")
+            if element is not None:
+                self.drag.begin(element, x_root, y_root)
             return
         height = self.tree.winfo_height()
         if event.y < 14:

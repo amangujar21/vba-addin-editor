@@ -52,6 +52,7 @@ from vba_addin_editor.services.history_service import (
     snapshot_package,
     snapshot_xml,
 )
+from vba_addin_editor.services.icon_store import IconStore
 from vba_addin_editor.services.import_export_service import ImportExportService
 from vba_addin_editor.services.live_primer import FAILED as PRIME_FAILED
 from vba_addin_editor.services.live_primer import READY as PRIMED
@@ -82,6 +83,7 @@ from vba_addin_editor.ui.conflict_dialog import ConflictDialog
 from vba_addin_editor.ui.document_tabs import TabsMixin
 from vba_addin_editor.ui.export_dialog import ExportDialog
 from vba_addin_editor.ui.form_designer import FormDesigner
+from vba_addin_editor.ui.icon_photos import IconPhotos
 from vba_addin_editor.ui.paste_dialog import ask_paste
 from vba_addin_editor.ui.removal_dialog import RemovalDialog
 from vba_addin_editor.ui.review_dialog import REVERT, SAVE, ReviewView, ask_review, entry_from_item
@@ -271,6 +273,9 @@ class MainWindow(TabsMixin):
             adapter=self.doc_service.adapter,
             progress=self._on_progress,
             live_sessions=LiveSessions(root_path / "live.json" if root_path is not None else None),
+        )
+        self.office_icons = IconPhotos(
+            self, IconStore(root_path / "office-icons" if root_path is not None else None)
         )
         self.ie_service = ImportExportService(adapter=self.doc_service.adapter)
         self.backup_service = BackupService(adapter=self.doc_service.adapter)
@@ -5124,6 +5129,7 @@ class MainWindow(TabsMixin):
 
     def _cancel_afters(self) -> None:
         self._stager.discard()
+        self.office_icons.close()
         self._release_prescan_gc()
         self._primer.settle()  # it puts the saved file back before the window goes
         self._release_primer_gc()

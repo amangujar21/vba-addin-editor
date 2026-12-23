@@ -12,7 +12,7 @@ from tkinter import filedialog, messagebox, ttk
 from vba_addin_editor.services import icon_service, port_service
 from vba_addin_editor.services import ribbon_service as rs
 from vba_addin_editor.services import starter_service as ss
-from vba_addin_editor.ui import theme
+from vba_addin_editor.ui import icon_photos, theme
 from vba_addin_editor.ui.theme import px
 from vba_addin_editor.version import APP_NAME
 
@@ -85,6 +85,46 @@ class IconPicker:
         self.clear_button = ttk.Button(detail, text="Clear", command=self.clear)
         self.preview = ttk.Label(detail)
         self.info = ttk.Label(detail, style="Muted.TLabel")
+        # The built-in icon named in the box, as Office shows it.
+        self.shown = ttk.Label(line, style="Muted.TLabel", compound="left")
+        self._icons = icon_photos.of(parent)
+        self._look: str | None = None
+        if self._icons is not None:
+            self._icons.listen(self._show_named)
+            self.image_var.trace_add("write", lambda *_a: self._look_soon())
+            outer.bind("<Destroy>", self._on_destroy, add="+")
+
+    def _on_destroy(self, event) -> None:
+        if event.widget is self.frame and self._icons is not None:
+            self._icons.unlisten(self._show_named)
+            if self._look is not None:
+                self.frame.after_cancel(self._look)
+                self._look = None
+
+    def _look_soon(self) -> None:
+        """Look the name up once the typing pauses."""
+        if self._look is not None:
+            self.frame.after_cancel(self._look)
+        self._look = self.frame.after(500, self._look_up)
+        self._show_named()
+
+    def _look_up(self) -> None:
+        self._look = None
+        if self._icons is not None and self.image_mso:
+            self._icons.want({self.image_mso})
+        self._show_named()
+
+    def _show_named(self) -> None:
+        name, icons = self.image_mso, self._icons
+        photo = icons.office(name) if icons is not None and name else None
+        settled = icons is not None and bool(name) and self._look is None
+        unknown = settled and icons is not None and icons.store.is_unknown(name)
+        self._named = photo  # Tk does not keep it
+        if photo is None and not unknown:
+            self.shown.pack_forget()
+            return
+        self.shown.config(image=photo or "", text="No such icon" if unknown else "")
+        self.shown.pack(side="left", padx=px(8, 0), after=self.mso_box)
 
     @property
     def image_mso(self) -> str:
@@ -96,6 +136,7 @@ class IconPicker:
         self.preview.config(image=self._photo)
         self.info.config(text=icon.describe())
         self.mso_box.config(state="disabled")
+        self.shown.pack_forget()
         if self._detail is not None:
             self._detail.pack(side="top", anchor="w", pady=px(8, 0))
         self.preview.pack(side="left", padx=px(8, 0))
@@ -107,6 +148,7 @@ class IconPicker:
         self._photo = None
         self.preview.config(image="")
         self.mso_box.config(state="normal")
+        self._show_named()
         for widget in (self.preview, self.info, self.clear_button):
             widget.pack_forget()
         if self._detail is not None:

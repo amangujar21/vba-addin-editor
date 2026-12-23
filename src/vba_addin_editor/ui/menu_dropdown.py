@@ -1,8 +1,9 @@
 """The drop-down of a ribbon menu, drawn under it in the Ribbon view as Office shows it.
 
 Clicking a menu (or split button) in the ribbon drawing opens this list of what
-the menu holds. Clicking a row opens the macro it runs (a row with no macro
-yet asks for one); a submenu opens beside its row. Hovering the line between
+the menu holds. Clicking a row selects it, a double click opens the macro it
+runs (a row with no macro yet asks for one); a submenu opens beside its row.
+Dragging a row moves it (``ribbon_drag``). Hovering the line between
 two rows offers to add a macro, a submenu or a separator right there, and the
 row at the bottom adds them at the end. Right-click a row for the rest.
 
@@ -22,7 +23,7 @@ from typing import Any
 
 from vba_addin_editor.services import ribbon_service as rs
 from vba_addin_editor.ui import theme
-from vba_addin_editor.ui.ribbon_preview import element_label
+from vba_addin_editor.ui.ribbon_preview import Spot, element_label
 from vba_addin_editor.ui.theme import px
 from vba_addin_editor.ui.widgets import pill
 
@@ -101,13 +102,18 @@ class DropPanel(tk.Frame):
         self.x = self.y = 0
         self.hover: tuple[str, int] | None = None  # ("row", i) | ("slot", k)
         self.chips: list[tuple[int, int, int, int, str, int]] = []  # x1, y1, x2, y2, kind, slot
+        self._pressed: Row | None = None
+        self._spot: Spot | None = None  # where a dragged control lands
         self._after: str | None = None
         self._rename: ttk.Entry | None = None
         self.finish_rename: Callable[[bool], str] | None = None  # Enter (True) / Esc (False) in the rename box
         canvas = self.canvas
         canvas.bind("<Motion>", lambda e: self.hover_at(e.x, e.y))
         canvas.bind("<Leave>", lambda _e: self._set_hover(None))
-        canvas.bind("<Button-1>", lambda e: self.press(e.x, e.y))
+        canvas.bind("<Button-1>", self._on_press)
+        canvas.bind("<ButtonRelease-1>", lambda _e: self.release())
+        canvas.bind("<Double-Button-1>", lambda e: self.double_click(e.x, e.y))
+        canvas.bind("<Return>", lambda _e: self.dropdown.open_selected(self.level))
         canvas.bind("<Button-3>", self._on_right_click)
         canvas.bind("<Escape>", lambda _e: self.dropdown.close())
         self.apply_palette()
@@ -142,7 +148,7 @@ class DropPanel(tk.Frame):
                 rows.append(Row(element, "separator", y, y + sep_h))
                 y += sep_h
                 continue
-            row = Row(element, "submenu" if local in _SUBMENUS else "item", y, y + row_h, element_label(element) or local)
+            row = Row(element, "submenu" if local in _SUBMENUS else "item", y, y + row_h, designer.shown_label(element) or local)
             if row.kind == "item":
                 row.macro = rs.unescape(element.attr("onAction") or "").strip()
                 if row.macro:
@@ -220,23 +226,56 @@ class DropPanel(tk.Frame):
         if self.hover is not None and self.hover[0] == "slot":
             self._draw_slot(self.hover[1])
         self._draw_footer()
+        self._draw_spot()
 
     def _icon(self, element: rs.RibbonElement, x: int, middle: int) -> None:
         colors = theme.palette()
-        photo = self.dropdown.designer.photo_for(element)
-        if photo is not None:
-            factor = max(photo.width(), photo.height()) // px(16)
-            shown = photo.subsample(factor) if factor > 1 else photo
-            self.dropdown.keep(shown)
-            self.canvas.create_image(x + px(7), middle, image=shown)
+        photo = self.dropdown.designer.icon_for(element)
+        if photo:
+            self.canvas.create_image(x + px(7), middle, image=photo)
             return
         local = rs.local_name(element.name)
-        if local in ("checkBox", "toggleButton"):
+        if local != "checkBox" and photo == "":
+            return  # as in Office, a control without an icon shows none
+        if local == "checkBox":
             half = px(6)
             pill(self.canvas, x + 1, middle - half, x + 1 + 2 * half, middle + half, colors.bg3, colors.bg3, colors.faint, radius=3)
             return
         half = px(7)
         pill(self.canvas, x, middle - half, x + 2 * half, middle + half, colors.bg4, colors.bg3, colors.border_strong, radius=3)
+
+    # -- a control dragged over the panel ------------------------------------------
+
+    def quiet(self) -> None:
+        """A drag begins: no hover, no chips, nothing opening by itself."""
+        self._pressed = None
+        self._set_hover(None)
+
+    def row_spot(self, row: Row, where: str) -> Spot:
+        if where == "into":
+            return Spot(px(4), row.top, self.width - px(5), row.bottom, box=True)
+        y = row.top if where == "before" else row.bottom
+        return Spot(px(6), y, self.width - px(6), y)
+
+    def end_spot(self) -> Spot:
+        y = self.rows[-1].bottom if self.rows else px(PAD)
+        return Spot(px(6), y, self.width - px(6), y)
+
+    def show_spot(self, spot: Spot | None) -> None:
+        if spot != self._spot:
+            self._spot = spot
+            self._draw_spot()
+
+    def _draw_spot(self) -> None:
+        self.canvas.delete("spot")
+        spot = self._spot
+        if spot is None:
+            return
+        color = theme.palette().accent
+        if spot.box:
+            self.canvas.create_rectangle(spot.x1, spot.y1, spot.x2, spot.y2, outline=color, width=px(2), tags="spot")
+        else:
+            self.canvas.create_line(spot.x1, spot.y1, spot.x2, spot.y2, fill=color, width=px(3), tags="spot")
 
     def slot_y(self, slot: int) -> int:
         items = self.items()
@@ -296,6 +335,8 @@ class DropPanel(tk.Frame):
         )
 
     def hover_at(self, x: int, y: int) -> None:
+        if self.dropdown.designer.drag.moving:
+            return
         if self.chip_at(x, y) is not None:
             return  # keep the chips of the line being pointed at
         self._set_hover(self.target_at(x, y))
@@ -325,16 +366,36 @@ class DropPanel(tk.Frame):
                 pass
             self._after = None
 
+    def _on_press(self, event) -> None:
+        self.press(event.x, event.y)
+        row = self._pressed
+        if row is not None and row.element is not None:
+            self.dropdown.designer.drag.arm(row.element, event.x_root, event.y_root)
+
     def press(self, x: int, y: int) -> None:
-        """A click at canvas (x, y)."""
+        """The button goes down at canvas (x, y): a chip acts, a row waits for ``release``."""
+        self._pressed = None
         self.canvas.focus_set()
         chip = self.chip_at(x, y)
         if chip is not None:
             self.dropdown.add(self.level, chip[1], chip[0], y)
             return
-        target = self.target_at(x, y)
-        if target is not None and target[0] == "row":
-            self.dropdown.activate(self.level, self.rows[target[1]])
+        self._pressed = self.row_at(y)
+
+    def row_at(self, y: int) -> Row | None:
+        return next((row for row in self.rows if row.top <= y < row.bottom and row.element is not None), None)
+
+    def release(self) -> None:
+        """The button comes up without a drag: that was a click, which selects the row."""
+        row, self._pressed = self._pressed, None
+        if row is not None and not self.dropdown.designer.drag.moving:
+            self.dropdown.pick(self.level, row)
+
+    def double_click(self, x: int, y: int) -> None:
+        self._pressed = None
+        row = self.row_at(y) if self.chip_at(x, y) is None else None
+        if row is not None:
+            self.dropdown.activate(self.level, row)
 
     def _on_right_click(self, event) -> str:
         row = next(
@@ -508,7 +569,6 @@ class MenuDropdown:
         self.chain: list[str] = []  # keys of the controls each open panel drops from
         self.panels: list[DropPanel] = []
         self.picker = MacroPicker(self)
-        self._photos: list[tk.PhotoImage] = []
         self._pending_rename: str | None = None
         self.context_menu = tk.Menu(designer, tearoff=0)
         self._context: tuple[int, rs.RibbonElement] | None = None
@@ -541,9 +601,6 @@ class MenuDropdown:
     @property
     def root_key(self) -> str | None:
         return self.chain[0] if self.chain else None
-
-    def keep(self, photo: tk.PhotoImage) -> None:
-        self._photos.append(photo)
 
     def apply_palette(self) -> None:
         for panel in self.panels:
@@ -595,7 +652,6 @@ class MenuDropdown:
     def sync(self) -> None:
         """Redraw the open panels from the designer's elements (after any edit or redraw)."""
         designer = self.designer
-        self._photos.clear()
         by_key = {designer.key_of(e): e for e in designer.elements}
         placed = 0
         for level, key in enumerate(list(self.chain)):
@@ -670,8 +726,29 @@ class MenuDropdown:
         self.chain = self.chain[: level + 1] + [key]
         self.sync()
 
+    def pick(self, level: int, row: Row) -> None:
+        """A click on a row selects it; a submenu also opens."""
+        element = row.element
+        if element is None:
+            return
+        self.designer.select_start(element.start)
+        if row.kind == "submenu":
+            self.open_submenu(level, element)
+        else:
+            self.close_below(level)
+        if level < len(self.panels) and self.is_open:
+            self.panels[level].canvas.focus_set()
+
+    def open_selected(self, level: int) -> str:
+        """Enter: what a double click on the selected row does."""
+        element = self.designer.selected_element()
+        index = self.panels[level].row_for(element) if element is not None else None
+        if index is not None:
+            self.activate(level, self.panels[level].rows[index])
+        return "break"
+
     def activate(self, level: int, row: Row) -> None:
-        """A click on a row: a submenu opens; anything else runs ``designer.open_item``."""
+        """A double click on a row: a submenu opens; anything else runs ``designer.open_item``."""
         element = row.element
         if element is None or row.kind == "separator":
             return

@@ -108,10 +108,33 @@ def test_clicking_a_menu_drops_down_its_macros(designer):
     assert not d.dropdown.is_open and not panel.winfo_manager()
 
 
-def test_clicking_a_row_opens_its_macro(window, designer):
+def _click(panel: md.DropPanel, row: md.Row, *, double: bool = False) -> None:
+    y = (row.top + row.bottom) // 2
+    panel.press(40, y)
+    panel.release()
+    if double:  # Tk reports the second press as the double click
+        panel.double_click(40, y)
+        panel.release()
+
+
+def test_a_click_selects_a_row_and_a_double_click_opens_its_macro(window, designer):
     d = designer
     panel = _open(d)
-    panel.press(40, (panel.rows[0].top + panel.rows[0].bottom) // 2)
+    _click(panel, panel.rows[0])
+    assert d.selected_element().attr("id") == "btnA"
+    assert d.dropdown.is_open
+    assert window.editor_notebook.index("current") == 1
+
+    # A row without a macro is only selected as well.
+    d.set_attrs(_el(d, "btnA"), d.text, {"onAction": None})
+    _click(panel, panel.rows[0])
+    assert not d.dropdown.picker.shown
+    _click(panel, panel.rows[0], double=True)
+    assert d.dropdown.picker.shown
+    d.dropdown.picker.close()
+    d.set_attrs(_el(d, "btnA"), d.text, {"onAction": "RunA"})
+
+    _click(panel, panel.rows[0], double=True)
     assert not d.dropdown.is_open
     module = window.draft.find_current("Module1")
     assert window.current_module_id == module.id

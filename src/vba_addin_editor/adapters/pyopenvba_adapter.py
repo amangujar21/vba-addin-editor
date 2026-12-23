@@ -173,6 +173,13 @@ def blank_template_bytes(extension: str) -> bytes:
     raise AdapterError("Only .xlam, .ppam, and .pptm files are supported.")
 
 
+def write_code_addin(path: Path, code: str) -> None:
+    """Write a new Excel add-in whose only module holds ``code``."""
+    with ExcelFile.create_new(path) as host:
+        host.set_module("Module1", code)
+        host.save()
+
+
 # A destination save() can never write: its folder does not exist. The
 # in-memory host recognises it and returns the saved parts instead.
 _CAPTURE_ONLY = Path("vbaae-capture-only") / "never-written"

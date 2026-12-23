@@ -1330,6 +1330,23 @@ def is_free(elements: list[RibbonElement], element: RibbonElement) -> bool:
     return _local_name(elements[element.parent].name) not in _FIXED_ORDER_PARENTS
 
 
+def attr_is_true(element: RibbonElement, name: str, default: bool) -> bool:
+    """A true/false attribute of the customUI schema."""
+    value = (element.attr(name) or "").strip().lower()
+    return value in ("true", "1") if value else default
+
+
+def face_of(elements: list[RibbonElement], element: RibbonElement) -> RibbonElement:
+    """The element whose label and icon ``element`` shows: a split button shows its button's."""
+    if _local_name(element.name) != "splitButton":
+        return element
+    inside = [e for e in elements if e.parent == element.index]
+    return next(
+        (e for e in inside if _local_name(e.name) in ("button", "toggleButton")),
+        next((e for e in inside if _local_name(e.name) == "menu"), element),
+    )
+
+
 def callback_attrs(element: RibbonElement) -> list[tuple[str, str]]:
     """(attribute, macro name) for each callback attribute ``element`` carries."""
     return [
