@@ -61,6 +61,7 @@ class IconStore:
         self._dark: dict[tuple[str, int], bytes | None] = {}  # PNG for a dark ground; None: not on disk
         self._light: dict[tuple[str, int], bytes] = {}
         self._unknown: set[str] = set()
+        self._looked: set[str] = set()  # names whose .none file was looked for: a redraw asks for every icon
         self._tried: set[tuple[str, int]] = set()
         self._thread: threading.Thread | None = None
         self._cancel = threading.Event()
@@ -104,11 +105,11 @@ class IconStore:
 
     def is_unknown(self, name: str) -> bool:
         """Whether Office is known to have no such icon (it then shows none)."""
-        if not is_icon_name(name):
-            return True
         key = name.casefold()
-        if key not in self._unknown and (self._dir() / f"{name}.none").is_file():
-            self._unknown.add(key)
+        if key not in self._looked:
+            self._looked.add(key)
+            if not is_icon_name(name) or (self._dir() / f"{name}.none").is_file():
+                self._unknown.add(key)
         return key in self._unknown
 
     # -- reading more ----------------------------------------------------------

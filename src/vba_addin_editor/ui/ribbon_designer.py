@@ -400,13 +400,17 @@ class _Inspector(ttk.Frame):
         custom = element is not None and bool(element.attr("image"))
         self._photo = photo  # type: ignore[assignment]
         text = " Custom picture" if custom else self.designer.icon_problem(element)
-        self.thumb.pack_forget()
-        self.remove_picture.pack_forget()
+        # Laying the row out again costs some ms: only when what is in it changes.
         if photo is not None or text:
             self.thumb.config(image=photo if photo is not None else "", text=text)
-            self.thumb.pack(side="left", padx=px(12, 0))
-        if custom:
+            if not self.thumb.winfo_manager():
+                self.thumb.pack(side="left", padx=px(12, 0))
+        elif self.thumb.winfo_manager():
+            self.thumb.pack_forget()
+        if custom and not self.remove_picture.winfo_manager():
             self.remove_picture.pack(side="left", padx=px(4, 0))
+        elif not custom and self.remove_picture.winfo_manager():
+            self.remove_picture.pack_forget()
 
     def _show_extra(self, callbacks: list[tuple[str, str]]) -> None:
         names = [attr for attr, _value in callbacks]
@@ -575,6 +579,7 @@ class RibbonDesigner(Ground):
         self._problems_only = False
         self._refreshing = False
         self._images: dict[str, bytes] = {}
+        self._faces: dict[int, tuple[rs.RibbonElement, rs.RibbonElement, bool, str]] = {}  # see _face
         self.shown_tab: int | None = None  # drawn instead of the selection's, while a drag looks around
         self._drag: dict | None = None
         self._drop: tuple[str, str] | None = None
@@ -834,6 +839,15 @@ class RibbonDesigner(Ground):
             return ""
         return rs.unescape(face.attr("imageMso") or face.attr("idMso") or "").strip()
 
+    def _face(self, element: rs.RibbonElement) -> tuple[rs.RibbonElement, bool, str]:
+        """(element whose icon shows, whether it shows one, its Office icon), kept: each redraw asks for all."""
+        known = self._faces.get(element.index)
+        if known is None or known[0] is not element:
+            face = rs.face_of(self.elements, element)
+            known = (element, face, rs.attr_is_true(face, "showImage", True), self._office_icon(face))
+            self._faces[element.index] = known
+        return known[1:]
+
     def shown_label(self, element: rs.RibbonElement) -> str:
         return element_label(rs.face_of(self.elements, element))
 
@@ -841,8 +855,8 @@ class RibbonDesigner(Ground):
         self, element: rs.RibbonElement, size: int = icon_photos.SMALL, *, gap: float = 0
     ) -> tk.PhotoImage | str | None:
         """The icon Office shows on ``element``. "" = it shows none; None = not known (yet)."""
-        face = rs.face_of(self.elements, element)
-        if not rs.attr_is_true(face, "showImage", True):
+        face, shown, name = self._face(element)
+        if not shown:
             return ""
         rid = face.attr("image")
         if rid:
@@ -850,7 +864,6 @@ class RibbonDesigner(Ground):
             return self.icons.custom(data, size, gap=gap) if data and self.icons is not None else None
         if face.attr("getImage"):
             return None  # a macro decides
-        name = self._office_icon(face)
         if not name:
             return ""
         if self.icons is None:
@@ -868,7 +881,7 @@ class RibbonDesigner(Ground):
 
     def _want_icons(self) -> None:
         if self.icons is not None:
-            self.icons.want({self._office_icon(e) for e in self.elements})
+            self.icons.want({self._face(e)[2] for e in self.elements})
 
     def _icons_arrived(self) -> None:
         """Icons were read: show them, and leave alone what is being typed."""

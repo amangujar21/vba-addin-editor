@@ -138,7 +138,8 @@ def ribbon_parts(draft: DocumentDraft) -> list[XmlPartDraft]:
 # -- lexical XML scan ----------------------------------------------------------
 
 
-def _scan_tags(text: str) -> list[_Tag]:
+@lru_cache(maxsize=8)  # one edit reads the same text several times
+def _scan_tags(text: str) -> tuple[_Tag, ...]:
     # Blank comments (same length) so offsets still line up.
     masked = _COMMENT_RE.sub(lambda m: " " * len(m.group(0)), text)
     tags: list[_Tag] = []
@@ -158,7 +159,7 @@ def _scan_tags(text: str) -> list[_Tag]:
                 attrs=attrs,
             )
         )
-    return tags
+    return tuple(tags)
 
 
 def _line_col(text: str, offset: int) -> tuple[int, int]:
@@ -730,6 +731,11 @@ IMAGE_ELEMENTS = {
 
 def element_tree(text: str) -> list[RibbonElement]:
     """Every element of ``text`` in document order, with parent links."""
+    return list(_element_tree(text))
+
+
+@lru_cache(maxsize=8)
+def _element_tree(text: str) -> tuple[RibbonElement, ...]:
     raw: list[dict] = []
     stack: list[int] = []
     for tag in _scan_tags(text):
@@ -755,7 +761,7 @@ def element_tree(text: str) -> list[RibbonElement]:
         )
         if not tag.self_closing:
             stack.append(len(raw) - 1)
-    return [RibbonElement(index=i, **item) for i, item in enumerate(raw)]
+    return tuple(RibbonElement(index=i, **item) for i, item in enumerate(raw))
 
 
 def _children(elements: list[RibbonElement], parent: int) -> list[RibbonElement]:
