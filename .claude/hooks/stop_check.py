@@ -2,7 +2,9 @@
 
 Exit 0 lets Claude stop, exit 2 sends it back with what failed (stderr).
 Nothing runs when the code is the same as at the last pass, so a turn that
-only answers a question costs nothing. The full suite and the live Office
+only answers a question costs nothing. Unit tests that already passed on this
+code in a run of the suite are not repeated: `tests/suite_record.py` notes such
+a run. The full suite and the live Office
 tests are not run here: see CLAUDE.md, GitHub's Tests workflow and the
 verify skill.
 """
@@ -45,11 +47,11 @@ def state_path() -> Path:
     return ROOT / out
 
 
-def first_failure() -> str:
+def first_failure(tests_passed: bool) -> str:
     env = {k: v for k, v in os.environ.items() if k != "VBAAE_LIVE_OFFICE"}
     env["PYTHONPATH"] = str(ROOT / "src")
     env["PYTHONIOENCODING"] = "utf-8"
-    for name, args in CHECKS:
+    for name, args in CHECKS[:1] if tests_passed else CHECKS:
         try:
             done = subprocess.run(
                 [sys.executable, "-m", *args], cwd=ROOT, env=env, timeout=LIMIT,
@@ -81,7 +83,7 @@ def main() -> int:
 
     blocks = state.get("blocks", 0) if state.get("session") == session else 0
     known = bool(blocks) and state.get("failed") == digest
-    failure = "" if known else first_failure()
+    failure = "" if known else first_failure(state.get("tests_passed") == digest)
     if not known and not failure:
         path.write_text(json.dumps({"passed": digest}), encoding="utf-8")
         return 0

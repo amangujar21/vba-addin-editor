@@ -11,6 +11,7 @@ import zipfile
 from pathlib import Path
 
 import pytest
+import suite_record
 from pyopenvba import ExcelFile, PowerPointFile
 from pyopenvba.vba import VBAModuleKind
 
@@ -33,6 +34,10 @@ def _tk_init_retrying(self, *args, **kwargs):
 
 
 tk.Tk.__init__ = _tk_init_retrying
+
+
+def pytest_configure(config):
+    suite_record.register(config)
 
 
 def build_xlam(path: Path) -> Path:

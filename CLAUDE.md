@@ -75,7 +75,11 @@ Layers under `src/vba_addin_editor/`: `domain` (state), `adapters` (bytes), `ser
 
 ## Working agreement (the user's own choices)
 
-- Testing: while working, only the tests for what changed; the full suite once at the end. Live Office tests only when code that talks to Office changed; they take over the screen, so ask first. No repeat runs of passing tests, no extra benchmarks unless asked. A Stop hook (`.claude/hooks/stop_check.py`) runs lint and the unit tests by itself when code changed.
+- Testing: while working, only the tests for what changed; the full suite once at the end. Live Office tests only when code that talks to Office changed; they take over the screen, so ask first. No repeat runs of passing tests, no extra benchmarks unless asked. A Stop hook (`.claude/hooks/stop_check.py`) runs lint and the unit tests by itself when code changed, but not again after a full run that passed on the same code.
+- Long jobs: before starting, say in a sentence or two what you plan and roughly how long it will take. Then give a short update at each new part of the work, on a change of plan, and before anything slow or anything that opens Office windows. The user has had to ask what was going on after 10 silent minutes.
+- When a job runs well past that estimate, or the same live test fails twice, stop and say what is known, what is in the way and what the choices are.
+- Do what was asked. List other worthwhile work at the end instead of doing it.
+- For a visible change to the window, look at screenshots, then have one fresh subagent criticise them against the request (this is the user's standing request for that subagent). Fix what holds up; two rounds at most. Skip it for small fixes.
 - When a piece of work is done and its tests pass: commit to the working branch and, if the program changed, build a new `.exe` without asking. Push or release only when the user asks. The `verify` skill says how to try a change on real files, the `release` skill how to release.
 - The user wants the whole goal met, not a subset with a list of exceptions: look for a way round a limit before reporting it as one. Ask early about what would change the design (file sizes, Quick Access Toolbar pins, what is open first), not after building it.
 - End an Office process only by the process id of one you started, also from inside a script. Ending Excel, PowerPoint or Word by name closes the user's own files without saving.
