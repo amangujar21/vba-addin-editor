@@ -86,6 +86,9 @@ away without restarting Office (see **Saving while Office is open** below).
    ribbon control runs; **+** adds a new Sub. With the cursor in a macro,
    **Add to ribbon** (or **Show on ribbon**) is at the top right of the code.
    VBA and XML are syntax-coloured.
+   In every view, the two arrow buttons beside the list's filter are
+   **Expand all** and **Collapse all** (also in the **View** menu); each open
+   file keeps what you closed.
    Every command is in the menu at the top left (F10, or Alt with a menu's
    first letter) and in **Search** (Ctrl+K), which also finds modules and
    procedures by name.

@@ -22,7 +22,7 @@ from vba_addin_editor.domain.document import FormControlSnapshot, FormDesignSnap
 from vba_addin_editor.services import form_service as fs
 from vba_addin_editor.ui import theme
 from vba_addin_editor.ui.theme import px
-from vba_addin_editor.ui.widgets import EmptyState, Ground, Tooltip
+from vba_addin_editor.ui.widgets import EmptyState, Ground, Tooltip, row_shows
 
 if TYPE_CHECKING:
     from vba_addin_editor.ui.main_window import MainWindow
@@ -112,6 +112,7 @@ class FormDesigner(Ground):
         side, self.tree = window._build_sidebar(
             panes, "UserForms", view=2, add=window.new_userform, add_tip="New UserForm"
         )
+        self.folding = side.folding
         self.tree.bind("<<TreeviewSelect>>", self._on_tree_select)
         panes.add(side, weight=0)
 
@@ -289,7 +290,9 @@ class FormDesigner(Ground):
                 badge, tags = "M", ("dirty",)
             if design is not None and design.problem:
                 label += " [unreadable]"
-            tree.insert("", "end", iid=iid, text=label, values=(badge,), tags=tags, open=True)
+            tree.insert(
+                "", "end", iid=iid, text=label, values=(badge,), tags=tags, open=self.folding.is_open(iid)
+            )
             self._items[iid] = (module.id if module is not None else "", None)
             if design is not None:
                 self._insert_controls(iid, module.id if module is not None else "", design.controls)
@@ -313,7 +316,8 @@ class FormDesigner(Ground):
                 self.control_name = None
                 current = f"form::{shown[0][0]}"
             tree.selection_set(current)
-            tree.see(current)
+            if row_shows(tree, current):
+                tree.see(current)
             self._apply_selection(current)
         self.redraw()
 
@@ -322,7 +326,10 @@ class FormDesigner(Ground):
             if not control.name:  # a MultiPage's own TabStrip
                 continue
             iid = f"{parent}/{control.name}"
-            self.tree.insert(parent, "end", iid=iid, text=f"{control.name}  ({control.short_kind})", open=True)
+            self.tree.insert(
+                parent, "end", iid=iid, text=f"{control.name}  ({control.short_kind})",
+                open=self.folding.is_open(iid),
+            )
             self._items[iid] = (module_id, control.name)
             self._insert_controls(iid, module_id, control.children)
 
@@ -394,6 +401,7 @@ class FormDesigner(Ground):
         iid = self._iid(module.id, control)
         if iid is not None:
             self.tree.selection_set(iid)
+            self.folding.reveal(iid)
             self.tree.see(iid)
             self._apply_selection(iid)
         self.redraw()

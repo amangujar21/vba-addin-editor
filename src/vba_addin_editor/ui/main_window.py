@@ -506,6 +506,9 @@ class MainWindow(TabsMixin):
                 label=label, accelerator=f"Ctrl+{index + 1}", command=lambda i=index: self._show_view(i)
             )
         view_menu.add_separator()
+        view_menu.add_command(label="Expand All", command=lambda: self.fold_view(True))
+        view_menu.add_command(label="Collapse All", command=lambda: self.fold_view(False))
+        view_menu.add_separator()
         view_menu.add_command(label="Zoom In", accelerator="Ctrl+=", command=lambda: self.zoom(1))
         view_menu.add_command(label="Zoom Out", accelerator="Ctrl+-", command=lambda: self.zoom(-1))
         view_menu.add_command(label="Reset Zoom", accelerator="Ctrl+0", command=lambda: self.zoom(0))
@@ -620,6 +623,11 @@ class MainWindow(TabsMixin):
             return
         self.editor_notebook.select(index)
         self._on_view_changed()
+
+    def fold_view(self, opened: bool) -> None:
+        """Expand or collapse every row of the list beside the view on screen."""
+        if self.draft is not None:
+            self._view_sidebars()[self.editor_notebook.index("current")].folding.set_all(opened)
 
     def _current_view(self) -> str:
         try:
@@ -896,6 +904,7 @@ class MainWindow(TabsMixin):
             add_tip="Add module",
             filter_var=self.tree_filter,
         )
+        self.tree_folding = modules.folding
         self.tree.bind("<<TreeviewSelect>>", self.on_module_selected)
         self.tree_filter.trace_add("write", lambda *_a: self._refresh_tree())
         lists.add(modules, weight=3)
@@ -993,6 +1002,7 @@ class MainWindow(TabsMixin):
         panes.pack(fill="both", expand=True)
         self.xml_filter = tk.StringVar(master=self.root)
         side, self.xml_tree = self._build_sidebar(panes, "Find a part", view=3, filter_var=self.xml_filter)
+        self.xml_folding = side.folding
         self.xml_tree.bind("<<TreeviewSelect>>", self.on_xml_part_selected)
         self.xml_filter.trace_add("write", lambda *_a: self._refresh_xml_tree())
         panes.add(side, weight=0)
@@ -1793,7 +1803,10 @@ class MainWindow(TabsMixin):
         for group, items in groups.items():
             if not items:
                 continue
-            parent = self.tree.insert("", "end", text=group, open=True, tags=("group",))
+            heading = f"group::{group}"
+            parent = self.tree.insert(
+                "", "end", iid=heading, text=group, open=self.tree_folding.is_open(heading), tags=("group",)
+            )
             for mid, label, badge, tags in items:
                 self.tree.insert(parent, "end", iid=mid, text=label, values=(badge,), tags=tags)
         current = self.current_module_id
@@ -1858,6 +1871,7 @@ class MainWindow(TabsMixin):
         mod = draft.module_by_id(mid)
         if mod is None:
             return  # a group heading
+        self.tree_folding.reveal(mid)  # a new module may land in a closed group
         self._flush_all_editors()
         self.current_module_id = mid
         self.editor.set_text(mod.body)
@@ -1880,6 +1894,7 @@ class MainWindow(TabsMixin):
         path = selection[0][len("xml::"):]
         if path == self.current_xml_part_path:
             return  # already shown (programmatic re-selection)
+        self.xml_folding.reveal(selection[0])
         self._flush_all_editors()
         part = draft.xml_part_by_path(path)
         if part is None:
@@ -1917,7 +1932,10 @@ class MainWindow(TabsMixin):
         for group, items in groups.items():
             if not items:
                 continue
-            parent = self.xml_tree.insert("", "end", iid=f"group::{group}", text=group, open=True, tags=("group",))
+            heading = f"group::{group}"
+            parent = self.xml_tree.insert(
+                "", "end", iid=heading, text=group, open=self.xml_folding.is_open(heading), tags=("group",)
+            )
             for iid, label, badge, tags in items:
                 self.xml_tree.insert(parent, "end", iid=iid, text=label, values=(badge,), tags=tags)
         current = "xml::" + (self.current_xml_part_path or "")
@@ -3718,6 +3736,7 @@ class MainWindow(TabsMixin):
             self.editor.set_text(mod.body)
         try:
             self.tree.selection_set(module_id)
+            self.tree_folding.reveal(module_id)
             see_row(self.tree, module_id)
         except tk.TclError:
             pass
@@ -3746,6 +3765,7 @@ class MainWindow(TabsMixin):
             self._refresh_ribbon_views()
         try:
             self.xml_tree.selection_set("xml::" + part_path)
+            self.xml_folding.reveal("xml::" + part_path)
             see_row(self.xml_tree, "xml::" + part_path)
         except tk.TclError:
             pass

@@ -29,7 +29,7 @@ from vba_addin_editor.ui.ribbon_dialogs import ask_image_file
 from vba_addin_editor.ui.ribbon_drag import RibbonDrag
 from vba_addin_editor.ui.ribbon_preview import RibbonPreview, element_label
 from vba_addin_editor.ui.theme import px
-from vba_addin_editor.ui.widgets import Ground, Sidebar, icon, list_icon
+from vba_addin_editor.ui.widgets import Ground, Sidebar, icon, list_icon, row_shows
 from vba_addin_editor.version import APP_NAME
 
 # Elements that only hold the controls below them: left out of the tree.
@@ -574,7 +574,6 @@ class RibbonDesigner(Ground):
         self.elements: list[rs.RibbonElement] = []
         self._problems: dict[int, list[rs.RibbonEntry]] = {}
         self._linked = 0
-        self._collapsed: set[str] = set()
         self._fresh: set[str] = set()
         self._problems_only = False
         self._refreshing = False
@@ -592,6 +591,9 @@ class RibbonDesigner(Ground):
             add_tip="Add a button, menu or group   Ins = button", filter_var=self.filter_var, footer=True,
         )
         self.tree = side.tree
+        self.folding = side.folding
+        self.folding.key = self._row_key
+        self.folding.paused = self._filtering
         self.tree.configure(selectmode="extended")
         self.part_button = ttk.Menubutton(side.foot, text="", style="Side.TMenubutton", takefocus=False)
         self.part_menu = tk.Menu(self.part_button, tearoff=0)
@@ -649,8 +651,6 @@ class RibbonDesigner(Ground):
         self._drop_line = tk.Frame(self.tree, height=2)
         tree = self.tree
         tree.bind("<<TreeviewSelect>>", self._on_select)
-        tree.bind("<<TreeviewOpen>>", lambda _e: self._note_open(True))
-        tree.bind("<<TreeviewClose>>", lambda _e: self._note_open(False))
         tree.bind("<Double-Button-1>", self._on_double_click)
         tree.bind("<Return>", lambda _e: self._break(self.goto_macro() or self.inspector.focus_label()))
         tree.bind("<F2>", lambda _e: self._break(self.inspector.focus_label()))
@@ -732,7 +732,7 @@ class RibbonDesigner(Ground):
         """Forget the shown file's state (another tab is coming); ``refresh`` shows the new one."""
         self.dropdown.close()
         self.part_path = None
-        self._collapsed.clear()
+        self.folding.closed.clear()
         self._fresh.clear()
         self._refreshing = True
         try:
@@ -746,8 +746,9 @@ class RibbonDesigner(Ground):
         paths = [p.path for p in rs.ribbon_parts(draft)] if draft is not None else []
         if self.part_path not in paths:
             newest = [p for p in paths if p.casefold().endswith("customui14.xml")]
+            if self.part_path is not None:  # None: another file's tab came, with its own closed rows
+                self.folding.closed.clear()
             self.part_path = (newest or paths or [None])[0]
-            self._collapsed.clear()
             self._fresh.clear()
         self._show_part_switcher(paths)
         part = self._part()
@@ -801,7 +802,7 @@ class RibbonDesigner(Ground):
         self.inspector.commit_pending()
         self.dropdown.close()
         self.part_path = path
-        self._collapsed.clear()
+        self.folding.closed.clear()
         self.tree.selection_set(())
         self.refresh()
 
@@ -980,7 +981,7 @@ class RibbonDesigner(Ground):
                     text=text,
                     image=image,
                     values=("⚠" if problem else "",),
-                    open=visible is not None or self._key(element) not in self._collapsed,
+                    open=self.folding.is_open(self._key(element)),
                     tags=tuple(tags),
                 )
                 if not events:
@@ -988,14 +989,9 @@ class RibbonDesigner(Ground):
         finally:
             self._refreshing = False
 
-    def _note_open(self, opened: bool) -> None:
-        element = self._element_of(self.tree.focus())
-        if element is None or self._refreshing or self._filtering():
-            return
-        if opened:
-            self._collapsed.discard(self._key(element))
-        else:
-            self._collapsed.add(self._key(element))
+    def _row_key(self, iid: str) -> str | None:
+        element = self._element_of(iid)
+        return self._key(element) if element is not None else None
 
     def _element_of(self, iid: str) -> rs.RibbonElement | None:
         if not iid.startswith("e"):
@@ -1038,7 +1034,8 @@ class RibbonDesigner(Ground):
             self.tree.selection_set(iids)
             if iids:
                 self.tree.focus(iids[0])
-                self.tree.see(iids[0])
+                if row_shows(self.tree, iids[0]):
+                    self.tree.see(iids[0])
         finally:
             self._refreshing = False
 
@@ -1057,10 +1054,7 @@ class RibbonDesigner(Ground):
         iid = f"e{element.index}"
         if not self.tree.exists(iid):
             return False
-        parent = self.tree.parent(iid)
-        while parent:
-            self.tree.item(parent, open=True)
-            parent = self.tree.parent(parent)
+        self.folding.reveal(iid)
         self._select_iids([iid])
         self._show_selection()
         return True
@@ -1069,7 +1063,7 @@ class RibbonDesigner(Ground):
         """Show ``part_path`` and select the control around ``offset`` of its text."""
         if part_path != self.part_path:
             self.part_path = part_path
-            self._collapsed.clear()
+            self.folding.closed.clear()
         self.refresh()
         around = [e for e in self.elements if e.start <= offset < (e.end if e.complete else e.open_end)]
         target = max(around, key=lambda e: e.start, default=None)
@@ -1106,6 +1100,9 @@ class RibbonDesigner(Ground):
     def _on_select(self, _event=None) -> None:
         if self._refreshing:
             return
+        if self._filtering():  # still in sight once the filter is cleared
+            for iid in self.tree.selection():
+                self.folding.reveal(iid)
         if self.inspector.commit_pending():
             return  # the edit refreshed everything, selection included
         self._show_selection()

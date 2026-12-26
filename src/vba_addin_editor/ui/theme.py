@@ -470,7 +470,11 @@ class _Shapes:
         )
 
     def thumb(self, name: str, ground: str, fill: str, hover: str, *, upright: bool) -> str:
-        """A scroll bar's thumb: a slim pill inside a wider, easier to hit strip."""
+        """A scroll bar's thumb: a slim pill inside a wider, easier to hit strip.
+
+        Tk looks for a part whose name ends in ".thumb" to size it, move it and
+        drag it; under any other name it fills the bar and does nothing.
+        """
         wide, inset = px(12), px(3)
         long = wide + shapes.MIDDLE_WIDE
         size = (wide, long) if upright else (long, wide)
@@ -479,8 +483,8 @@ class _Shapes:
             for key, color in (("rest", fill), ("active", hover))
         )
         return self._element(
-            name, rest, [("active", active), ("pressed", active)], border=wide // 2, padding=0, sticky="nswe",
-            width=wide, height=wide,
+            f"{name}.thumb", rest, [("active", active), ("pressed", active)], border=wide // 2, padding=0,
+            sticky="nswe", width=wide if upright else 2 * wide, height=2 * wide if upright else wide,
         )
 
     def mark(self, name: str, default: bytes, states: dict[str, bytes], **options) -> str:

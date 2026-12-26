@@ -69,6 +69,8 @@ _LIST_ICONS: dict[str, tuple[shapes.Segment, ...]] = {
     "image": (*_outline(0.16, 0.2, 0.84, 0.8), (0.2, 0.74, 0.44, 0.48), (0.44, 0.48, 0.7, 0.76)),
     "bolt": ((0.6, 0.12, 0.3, 0.54), (0.3, 0.54, 0.68, 0.46), (0.68, 0.46, 0.4, 0.88)),
     "dot": ((0.5, 0.5, 0.5, 0.5),),
+    "expand": ((0.25, 0.36, 0.5, 0.11), (0.5, 0.11, 0.75, 0.36), (0.25, 0.64, 0.5, 0.89), (0.5, 0.89, 0.75, 0.64)),
+    "collapse": ((0.25, 0.11, 0.5, 0.36), (0.5, 0.36, 0.75, 0.11), (0.25, 0.89, 0.5, 0.64), (0.5, 0.64, 0.75, 0.89)),
 }
 
 
@@ -454,6 +456,72 @@ class Toast:
         return bool(self.frame.winfo_manager())
 
 
+def rows_above(tree: ttk.Treeview, iid: str) -> list[str]:
+    """The rows ``iid`` is inside of, nearest first."""
+    found = []
+    parent = tree.parent(iid)
+    while parent:
+        found.append(parent)
+        parent = tree.parent(parent)
+    return found
+
+
+def row_shows(tree: ttk.Treeview, iid: str) -> bool:
+    """Whether no closed row hides ``iid``. ``Treeview.see`` would open those."""
+    return all(tree.item(parent, "open") for parent in rows_above(tree, iid))
+
+
+class Folding:
+    """Which rows of a tree the user closed, kept while the tree is filled again.
+
+    A filter shows its matches with every row open: ``paused`` says one is on,
+    and rows closed meanwhile are not remembered.
+    """
+
+    def __init__(self, tree: ttk.Treeview) -> None:
+        self.tree = tree
+        self.closed: set[str] = set()
+        self.key: Callable[[str], str | None] = lambda iid: iid  # what a row is remembered by
+        self.paused: Callable[[], bool] = lambda: False
+        tree.bind("<<TreeviewOpen>>", lambda _e: self._note(tree.focus(), True))
+        tree.bind("<<TreeviewClose>>", lambda _e: self._note(tree.focus(), False))
+
+    def _note(self, iid: str, opened: bool) -> None:
+        key = self.key(iid) if iid else None
+        if key is None or self.paused():
+            return
+        if opened:
+            self.closed.discard(key)
+        else:
+            self.closed.add(key)
+
+    def is_open(self, key: str) -> bool:
+        """Whether the row remembered by ``key`` is to be shown open."""
+        return self.paused() or key not in self.closed
+
+    def set_all(self, opened: bool) -> None:
+        """Open or close every row that has rows under it."""
+        waiting = list(self.tree.get_children())
+        while waiting:
+            iid = waiting.pop()
+            children = self.tree.get_children(iid)
+            if children:
+                self.tree.item(iid, open=opened)
+                self._note(iid, opened)
+                waiting.extend(children)
+        selected = self.tree.selection()
+        if opened and selected:
+            see_row(self.tree, selected[0])
+
+    def reveal(self, iid: str) -> None:
+        """Open what hides ``iid``, for good: the user is being taken there."""
+        for parent in rows_above(self.tree, iid):
+            self.tree.item(parent, open=True)
+            key = self.key(parent)
+            if key is not None:
+                self.closed.discard(key)
+
+
 class Sidebar(ttk.Frame):
     """A view's left column: the view switch, a filter (or a caption) with a + button, a tree, a footer."""
 
@@ -480,6 +548,14 @@ class Sidebar(ttk.Frame):
             plus = ttk.Button(self.head, text=icon("plus"), style="Icon.TButton", command=add, takefocus=False)
             plus.pack(side="right", padx=px(4, 0))
             Tooltip(plus, add_tip)
+        if switch is not None:
+            for name, tip, opened in (("collapse", "Collapse all", False), ("expand", "Expand all", True)):
+                button = ttk.Button(
+                    self.head, image=list_icon(self, name, "muted", gap=0), style="Icon.TButton", takefocus=False,
+                    command=lambda o=opened: self.folding.set_all(o),
+                )
+                button.pack(side="right", padx=px(4 if opened else 0, 0))
+                Tooltip(button, tip)
         self.filter_entry: ttk.Entry | None = None
         self.hint_labels: list[tk.Label] = []
         if filter_var is not None:
@@ -494,6 +570,9 @@ class Sidebar(ttk.Frame):
         self.body = ttk.Frame(self, padding=px(10, 0, 0, 6))
         self.body.pack(fill="both", expand=True, side="top")
         self.tree = ttk.Treeview(self.body, show="tree", columns=("badge",), selectmode="browse")
+        self.folding = Folding(self.tree)
+        if filter_var is not None:
+            self.folding.paused = lambda: bool(filter_var.get().strip())
         self.tree.column("#0", width=px(200), stretch=True)
         self.tree.column("badge", width=px(30), stretch=False, anchor="center")
         gap = ttk.Frame(self.body, width=px(10))  # where the scroll bar goes, so rows keep their width
@@ -540,12 +619,13 @@ def see_row(tree: ttk.Treeview, iid: str) -> None:
     """Scroll ``iid`` into view once the tree has laid out its rows.
 
     Before that, a tree just filled thinks it shows nothing and scrolls the
-    row to its top, past the heading above it.
+    row to its top, past the heading above it. A row inside a closed one stays
+    hidden (``Folding.reveal`` opens it first).
     """
 
     def see() -> None:
         try:
-            if tree.exists(iid):
+            if tree.exists(iid) and row_shows(tree, iid):
                 tree.see(iid)
         except tk.TclError:
             pass  # closed meanwhile

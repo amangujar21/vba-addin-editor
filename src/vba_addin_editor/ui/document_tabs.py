@@ -19,7 +19,7 @@ from __future__ import annotations
 import itertools
 import os
 import tkinter as tk
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from tkinter import messagebox
 from typing import Any
@@ -47,6 +47,7 @@ class DocumentTab:
     view: int = 0
     vba_pos: tuple[str, float] | None = None  # (insert index, first visible fraction)
     xml_pos: tuple[str, float] | None = None
+    closed_rows: list[set[str]] = field(default_factory=list)  # per view, see widgets.Folding
 
     def __post_init__(self) -> None:
         if not self.key:
@@ -287,6 +288,7 @@ class TabsMixin:
             tab.view = 0
         tab.vba_pos = (self.editor.text.index("insert"), self.editor.text.yview()[0])
         tab.xml_pos = (self.xml_editor.text.index("insert"), self.xml_editor.text.yview()[0])
+        tab.closed_rows = [set(side.folding.closed) for side in self._view_sidebars()]
         self._close_document_dialogs()
 
     def _show_tab(self: Any, *, first_open: bool = False) -> None:
@@ -296,6 +298,10 @@ class TabsMixin:
         draft = tab.draft
         self._refresh_host_status()
         self.ribbon_designer.reset()
+        for index, side in enumerate(self._view_sidebars()):
+            side.folding.closed.clear()
+            if tab.closed_rows:
+                side.folding.closed.update(tab.closed_rows[index])
         xml_supported = tab.path.suffix.lower() in XML_EDITABLE_EXTENSIONS
         for page in (self.xml_tab, self.ribbon_tab):
             self.editor_notebook.tab(page, state="normal" if xml_supported else "disabled")
