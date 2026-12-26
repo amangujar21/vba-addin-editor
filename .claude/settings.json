@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "permissions": {
+    "deny": [
+      "Bash(git * --hard*)",
+      "Bash(git clean *)",
+      "Bash(git restore *)",
+      "Bash(git checkout -- *)",
+      "Bash(git checkout .)",
+      "Bash(git stash drop *)",
+      "Bash(git stash clear)",
+      "Bash(taskkill *IM *)",
+      "Bash(taskkill.exe *IM *)",
+      "Bash(taskkill *im *)",
+      "PowerShell(git * --hard*)",
+      "PowerShell(git clean *)",
+      "PowerShell(git restore *)",
+      "PowerShell(git checkout -- *)",
+      "PowerShell(git checkout .)",
+      "PowerShell(git stash drop *)",
+      "PowerShell(git stash clear)",
+      "PowerShell(taskkill *IM *)",
+      "PowerShell(taskkill.exe *IM *)",
+      "PowerShell(Stop-Process -Name *)",
+      "PowerShell(Stop-Process * -Name *)",
+      "Read(.env)",
+      "Read(~/.ssh/**)",
+      "Read(~/.claude/.credentials.json)"
+    ],
+    "ask": [
+      "Bash(git push *--force*)",
+      "Bash(git push -f *)",
+      "Bash(git push * -f)",
+      "Bash(git push *--delete*)",
+      "Bash(gh release delete *)",
+      "Bash(gh pr merge *)",
+      "PowerShell(git push *--force*)",
+      "PowerShell(git push -f *)",
+      "PowerShell(git push * -f)",
+      "PowerShell(git push *--delete*)",
+      "PowerShell(gh release delete *)",
+      "PowerShell(gh pr merge *)",
+      "Edit(/.claude/settings.json)",
+      "Edit(/.claude/hooks/**)"
+    ]
+  },
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python",
+            "args": [
+              "${CLAUDE_PROJECT_DIR}/.claude/hooks/stop_check.py"
+            ],
+            "timeout": 330,
+            "statusMessage": "Checking lint and unit tests"
+          }
+        ]
+      }
+    ]
+  }
+}
