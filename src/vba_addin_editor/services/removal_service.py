@@ -11,7 +11,8 @@ What else keeps using a module decides whether it starts ticked:
 
 * every other ribbon callback (other controls, the ribbon's onLoad/loadImage),
   code that runs by itself (Auto_Open & co., ThisWorkbook and sheet modules,
-  i.e. events), and functions used in worksheet formulas or defined names. These
+  i.e. events), what the document itself runs (a button on a sheet or slide, a
+  Word field or key: ``document_macros``), and functions used in worksheet formulas or defined names. These
   are followed through their own chain of calls, so a module the macro shares
   with another button, three calls away, is found;
 * code that stays (in a module that is not deleted) and refers to the module:
@@ -45,11 +46,10 @@ from dataclasses import dataclass, field
 
 from vba_addin_editor.domain.capabilities import RESTRICTION_MESSAGES
 from vba_addin_editor.domain.document import DocumentDraft, ModuleDraft
-from vba_addin_editor.services import icon_service
+from vba_addin_editor.services import document_macros, icon_service
 from vba_addin_editor.services import ribbon_service as rs
 from vba_addin_editor.services import sheet_copy as sc
 from vba_addin_editor.services.port_service import (
-    _AUTO_MACROS,
     _MACRO_RUNNERS,
     _MACRO_STRING_RE,
     _XML_CALLBACK_RE,
@@ -58,6 +58,7 @@ from vba_addin_editor.services.port_service import (
     _model,
     _Module,
     _Project,
+    auto_macros,
 )
 
 # A node of the reference graph: (module key, item index). The index is None for a
@@ -75,7 +76,7 @@ class RemovalError(ValueError):
 class Use:
     """Something outside the deletion that reaches a module."""
 
-    kind: str  # ribbon | startup | formula
+    kind: str  # ribbon | startup | formula | document
     who: str  # "Tools › Reports › Other (onAction=Unrelated)", "Auto_Open", ...
     chain: tuple[str, ...]  # Module.Proc steps from it into the module, the last one inside
 
@@ -436,6 +437,16 @@ class _Graph:
             self.node_of(m, it) for m, it in self.project.public.get(key, []) if it.names[key].what == "proc"
         ]
 
+    def macro_nodes(self, owner: str | None, proc: str) -> list[Node]:
+        """The procedures the document runs by the name ``proc`` or ``owner.proc``."""
+        if owner:
+            other = self.project.modules.get(owner.casefold())
+            return self.proc_nodes(other, proc) if other is not None and other.kind != "class" else []
+        key = proc.casefold()
+        return [
+            self.node_of(m, it) for m, it in self.project.public.get(key, []) if it.names[key].what == "proc"
+        ]
+
     # walking
 
     def reach(self, roots: list[Node], *, sure_only: bool) -> dict[Node, Node | None]:
@@ -505,14 +516,20 @@ def _ribbon_entries(
 
 
 def _other_entries(graph: _Graph) -> list[_Entry]:
-    """Code that runs without the ribbon: auto macros, events, worksheet functions."""
+    """Code that runs without the ribbon: auto macros, events, worksheet functions, the document's buttons."""
     entries: list[_Entry] = []
+    autos = auto_macros(graph.draft)
     for mod in graph.project.modules.values():
         if mod.kind == "standard":
             for item in mod.items:
-                if item.kind == "proc" and set(item.names) & _AUTO_MACROS:
+                if item.kind == "proc" and set(item.names) & autos:
                     entries.append(
-                        _Entry("startup", f"{_item_name(item)} (runs when the add-in opens or closes)",
+                        _Entry("startup", f"{_item_name(item)} (runs when the file opens or closes)",
+                               (graph.node_of(mod, item),))
+                    )
+                elif item.kind == "proc" and document_macros.replaces_word_command(graph.draft, _item_name(item)):
+                    entries.append(
+                        _Entry("startup", f"{_item_name(item)} (runs instead of Word's command of that name)",
                                (graph.node_of(mod, item),))
                     )
         elif mod.kind == "document":
@@ -520,6 +537,10 @@ def _other_entries(graph: _Graph) -> list[_Entry]:
                 if item.kind == "proc":
                     entries.append(_Entry("startup", f"{mod.name}.{_item_name(item)} (event code)",
                                           (graph.node_of(mod, item),)))
+    for where, macro in document_macros.macro_uses(graph.draft):
+        nodes = graph.macro_nodes(*document_macros.module_and_macro(macro))
+        if nodes:
+            entries.append(_Entry("document", where, tuple(nodes)))
     book = graph.book
     if book is not None:
         uses: list[tuple[str, set[str]]] = [

@@ -49,6 +49,8 @@ from vba_addin_editor.domain.document import (
     clone_draft,
     new_module_id,
 )
+from vba_addin_editor.domain.file_types import HOST_LABELS
+from vba_addin_editor.platform.office_word import AUTO_MACROS as WORD_AUTO_MACROS
 from vba_addin_editor.services import export_links as links
 from vba_addin_editor.services import icon_service
 from vba_addin_editor.services import ribbon_service as rs
@@ -126,6 +128,7 @@ _STANDARD_REFERENCES = frozenset(
 _HOST_LIBRARIES = {
     "excel": "{00020813-0000-0000-c000-000000000046}",
     "powerpoint": "{91493440-5a91-11cf-8700-00aa0060263b}",
+    "word": "{00020905-0000-0000-c000-000000000046}",
 }
 _MSFORMS_GUID = "{0d452ee1-e08f-101a-852e-02608c4d0bb4}"
 _DEF_TYPES = frozenset(
@@ -780,7 +783,7 @@ class PortTarget:
     # the ones the ribbon does not have yet are added when the copy is written.
     path: tuple[tuple[str, str], ...] = ()
     exists: bool = True  # False: the place (path) is added by the copy
-    new_tab: bool = False  # the control goes in a new tab (and group) of this add-in's own
+    new_tab: bool = False  # the control goes in a new tab (and group) of this file's own
 
     @property
     def element(self) -> str:
@@ -794,9 +797,9 @@ class PortTarget:
     def describe(self, show_part: bool = False) -> str:
         where = self.container.display
         if self.new_tab:
-            text = "A new tab of this add-in" + (" (on a new ribbon)" if self.new_ribbon else "")
+            text = "A new tab of this file" + (" (on a new ribbon)" if self.new_ribbon else "")
             if self.new_group:
-                text = "A new group on a new tab of this add-in" + (
+                text = "A new group on a new tab of this file" + (
                     " (on a new ribbon)" if self.new_ribbon else ""
                 )
             return text
@@ -810,7 +813,7 @@ class PortTarget:
         if self.new_group:
             text = f"New group on tab {where}"
         elif self.new_ribbon:
-            text = "New tab on a new ribbon (this add-in has none yet)"
+            text = "New tab on a new ribbon (this file has none yet)"
         elif self.container.element == "tabs":
             text = "New tab on the ribbon"
         elif self.container.element == "tab":
@@ -1118,7 +1121,7 @@ def portable_modules(draft: DocumentDraft) -> list[PortableModule]:
 
 @dataclass(frozen=True)
 class ExportItem:
-    """One thing to copy into another add-in.
+    """One thing to copy into another file.
 
     ``control``: a ribbon control, group or tab (with ``where`` it goes);
     ``macro``: one procedure of ``module`` (``procedure``); ``module``: a whole
@@ -1249,7 +1252,7 @@ class PortPlan:
             lines += [f"  • {s}" for s in self.unchanged]
             lines.append("")
         if self.renames:
-            lines.append("Renamed so nothing clashes with this add-in or the one it came from:")
+            lines.append("Renamed so nothing clashes with this file or the one it came from:")
             lines += [f"  • {what} {old} → {new}" for what, old, new in self.renames]
             lines.append("")
         checks = [w for w in self.warnings if w not in self.minor]
@@ -1370,7 +1373,7 @@ def plan_export(
     worksheets (casefolded) to leave behind although the code uses them.
     """
     if Path(source.baseline.path).resolve() == Path(target.baseline.path).resolve():
-        return _blocked("Choose a different add-in: this is the file that is open.")
+        return _blocked("Choose a different file: this is the file that is open.")
     if not _SUFFIX_RE.match(suffix):
         return _blocked("The name suffix must be 1-24 letters, digits or underscores.")
     if not items:
@@ -1471,6 +1474,7 @@ def portable_forms(draft: DocumentDraft) -> list[PortableForm]:
 def startup_code(draft: DocumentDraft) -> str:
     """What runs when ``draft`` opens or closes, described; "" when nothing does."""
     project = _Project(draft)
+    autos = auto_macros(draft)
     found: list[str] = []
     book = _workbook_module(project)
     if book is not None and any(it.kind != "option" for it in book.items):
@@ -1481,7 +1485,7 @@ def startup_code(draft: DocumentDraft) -> str:
             continue
         for item in mod.items:
             for key, name in item.names.items():
-                if key in _AUTO_MACROS and name.what == "proc":
+                if key in autos and name.what == "proc":
                     found.append(f"{mod.name}.{name.name}")
     return ", ".join(found)
 
@@ -1517,7 +1521,7 @@ def everything(source: DocumentDraft, target: DocumentDraft) -> tuple[list[Expor
         targets = port_targets(target, control)
         index = default_target(control, targets)
         if index < 0:
-            notes.append(f"{control.display} ({control.element}) has no place in this add-in's ribbon.")
+            notes.append(f"{control.display} ({control.element}) has no place in this file's ribbon.")
             continue
         items.append(ExportItem.of_control(control, targets[index]))
     items += [
@@ -1726,7 +1730,7 @@ class _Porter:
         self.new_tab_id = ""
         # Source code vs target code already compared by _same_item / _same_class.
         self._same_cache: dict[tuple[str, str, int, str, int], bool] = {}
-        # Source auto macros (Auto_Open ...) this add-in's own one must call: (module, item, name).
+        # Source auto macros (Auto_Open ...) this file's own one must call: (module, item, name).
         self.auto_chains: list[tuple[str, _Item, str]] = []
         # Text edits besides renames, per source module: (start, end, new text).
         self.extra_edits: dict[str, list[tuple[int, int, str]]] = {}
@@ -1737,6 +1741,7 @@ class _Porter:
         # The source's workbook module (ThisWorkbook), copied as a class when its startup
         # code comes along; and the names its copy is given.
         self.book: _Module | None = None
+        self.host_book = _HOST_BOOKS.get(source.baseline.host_kind, _HOST_BOOKS["excel"])
         self.book_class = ""
         self.book_module = ""
         self.book_holder = ""
@@ -1825,7 +1830,7 @@ class _Porter:
             targets = port_targets(self.target, control)
             index = default_target(control, targets)
             if index < 0:
-                return f"{control.display} ({control.element}) has no place in this add-in's ribbon."
+                return f"{control.display} ({control.element}) has no place in this file's ribbon."
             where = targets[index]
         if where is None:
             return item
@@ -1835,7 +1840,7 @@ class _Porter:
             if problem:
                 return problem
         elif tgt_part is None or tgt_part.text is None or not tgt_part.editable:
-            return f"{where.container.part_path} is not editable in this add-in."
+            return f"{where.container.part_path} is not editable in this file."
         if not _accepts(where.element, control.element):
             return f"A {control.element} cannot go in a {where.element}."
         return dataclasses.replace(item, where=where)
@@ -2019,7 +2024,7 @@ class _Porter:
         draft = clone_draft(self.target)
         if any(p.where.new_ribbon for p in self.placed if p.copy is None):
             part = ss.add_ribbon_part(draft, ss.blank_ribbon_xml())
-            self.plan.summary.append(f"A ribbon for this add-in ({part.path})")
+            self.plan.summary.append(f"A ribbon for this file ({part.path})")
         self._write_modules(draft)
         self._write_startup(draft)
         self._write_sheets(draft)
@@ -2159,7 +2164,7 @@ class _Porter:
         if self.source.baseline.code_page != self.target.baseline.code_page:
             self.plan.problems.append(
                 f"UserForm {mod.name} is stored in code page {self.source.baseline.code_page} "
-                f"and this add-in uses {self.target.baseline.code_page}; its text would not "
+                f"and this file uses {self.target.baseline.code_page}; its text would not "
                 "read the same here."
             )
             return
@@ -2296,7 +2301,7 @@ class _Porter:
             and target.name.casefold() not in self.tgt.modules
         ):
             self.note(
-                f"The code uses {target.name} (a sheet of {self.src_file}), which this add-in "
+                f"The code uses {target.name} (a sheet of {self.src_file}), which this file "
                 "does not have."
             )
 
@@ -2453,7 +2458,7 @@ class _Porter:
         that sheet or name comes along, and the string follows it if it is renamed.
 
         ThisWorkbook.Worksheets(1) picks a sheet by its place, which is not the same
-        here (the copied sheets come after this add-in's own): the number becomes
+        here (the copied sheets come after this file's own): the number becomes
         the copied sheet's name.
         """
         word = _word(mod.toks[k])
@@ -3377,7 +3382,7 @@ class _Porter:
             mine = any(key in _shortcuts_of(mod) for mod in self.tgt.modules.values())
             self.note(
                 f'The copied code sets the keyboard shortcut "{key}", as {self.src_file} does'
-                + (" and this add-in already does" if mine else "")
+                + (" and this file already does" if mine else "")
                 + ": with both loaded, the add-in loaded last gets it."
             )
 
@@ -3419,7 +3424,7 @@ class _Porter:
             if self.earlier.book_class is not None and self.earlier.book_module is not None:
                 self.book_module = self.earlier.book_module.name
         if self.book is not None and not self.book_class:
-            self.book_class = modules.fresh(stem + "Workbook", limit=MAX_MODULE_NAME)
+            self.book_class = modules.fresh(stem + self.host_book.class_end, limit=MAX_MODULE_NAME)
         if self.book is not None and not self.book_module:
             self.book_module = modules.fresh(stem + "Startup", limit=MAX_MODULE_NAME)
         if self.book is not None and self.earlier.book_class is None:
@@ -3442,12 +3447,14 @@ class _Porter:
                 symbols.take(taken)
         source_names = set(self.src.public) | set(self.src.modules)
         # Auto_Open & co. run by name when the add-in opens or closes: a copy keeps the
-        # name unless this add-in has its own, which then calls the renamed copy.
+        # name unless this file has its own, which then calls the renamed copy.
+        # Only what both programs run by itself: Auto_Open means nothing to Word.
+        autos = auto_macros(self.source) & auto_macros(self.target)
         tgt_autos = {
             key
             for mod in self.tgt.modules.values()
             if mod.kind == "standard"
-            for key in _AUTO_MACROS
+            for key in autos
             if any(it.names[key].what == "proc" for it in mod.by_name.get(key, []))
         }
         rows: list[tuple[str, _Item, str, _Name, bool]] = []
@@ -3463,13 +3470,13 @@ class _Porter:
                         name.what == "proc" and name.public and _is_routine(item)
                     )
                     if (key, name_key) in self.earlier.names:
-                        if name.what == "proc" and name_key in _AUTO_MACROS:
+                        if name.what == "proc" and name_key in autos:
                             if self.symbol_names[(key, name_key)].casefold() == name_key:
                                 kept_autos.add(name_key)
                             else:
                                 self.auto_chains.append((key, item, name_key))
                         continue
-                    if name.what == "proc" and name_key in _AUTO_MACROS:
+                    if name.what == "proc" and name_key in autos:
                         if name_key in tgt_autos or name_key in kept_autos:
                             force = True
                             self.auto_chains.append((key, item, name_key))
@@ -3493,11 +3500,11 @@ class _Porter:
             self.book_holder = self.earlier.book_holder
         elif self.book is not None:
             self.book_holder = symbols.fresh(
-                self.book_class.removesuffix("Workbook") + "Book",
+                self.book_class.removesuffix(self.host_book.class_end) + self.host_book.holder_end,
                 avoid=copied | source_names | {self.book_class.casefold(), self.book_module.casefold()},
             )
         for key, item, _name_key in self.auto_chains:
-            # Called from this add-in's own Auto_Open, in another module: it must be Public.
+            # Called from this file's own Auto_Open, in another module: it must be Public.
             mod = self.src.modules[key]
             first = mod.toks[mod.token_range(item.code_start, item.end)[0]]
             if _word(first) == "private":
@@ -3721,7 +3728,7 @@ class _Porter:
         return None
 
     def _module_body(self, mod: _Module, chosen: set[int], kept: list[tuple[str, str]] | tuple = ()) -> str:
-        """The copy of ``mod``'s ``chosen`` items; ``kept``: (kind, code) this add-in added to the copy."""
+        """The copy of ``mod``'s ``chosen`` items; ``kept``: (kind, code) this file added to the copy."""
         items = [mod.items[i] for i in sorted(chosen)]
         options = [it for it in items if it.kind == "option"]
         decls = [it for it in items if it.kind == "decl"]
@@ -3742,7 +3749,7 @@ class _Porter:
         return "\n\n".join(blocks) + "\n"
 
     def _update_module(self, draft: DocumentDraft, mod: _Module, chosen: set[int], here: _Module) -> None:
-        """Bring the copy ``here`` of ``mod`` up to date. Code this add-in's author added to it
+        """Bring the copy ``here`` of ``mod`` up to date. Code this file's author added to it
         stays, and so do the calls another export added to the copied procedures."""
         key = mod.name.casefold()
         module = draft.module_by_id(here.draft.id)
@@ -4007,7 +4014,7 @@ class _Porter:
 
     def _update_control(self, draft: DocumentDraft, placed: _Placed, callback_refs, part_path: str, find) -> bool:
         """Replace the control ``find(text)`` gives, the earlier copy, with the source's as it is
-        now; True when that changes the ribbon. What this add-in added inside it stays."""
+        now; True when that changes the ribbon. What this file added inside it stays."""
         part = draft.xml_part_by_path(part_path)
         assert part is not None and part.text is not None
         text = part.text
@@ -4044,7 +4051,7 @@ class _Porter:
 
     def _with_own_children(self, text: str, elements: list[rs.RibbonElement], old: rs.RibbonElement, xml: str,
                            placed: _Placed) -> str:
-        """``xml`` with the controls inside ``old`` that it does not have: they are this add-in's own."""
+        """``xml`` with the controls inside ``old`` that it does not have: they are this file's own."""
 
         def name(e: rs.RibbonElement) -> str:
             return rs.unescape(e.attr("id") or e.attr("idQ") or e.attr("idMso") or "").rsplit(":", 1)[-1]
@@ -4113,7 +4120,7 @@ class _Porter:
         part = draft.xml_part_by_path(where.container.part_path)
         assert part is not None and part.text is not None
         if where.path:
-            # The same built-in place as in the source (added when this add-in lacks it).
+            # The same built-in place as in the source (added when this file lacks it).
             part.text, container = _ensure_path(part.text, where.path, part.path)
         else:
             # Earlier controls of this export moved the offsets: find the container again.
@@ -4133,7 +4140,7 @@ class _Porter:
             if not runs and part.text[existing.start : existing.end].split() == text[top.start : top.end].split():
                 return
             self.note(
-                f"This add-in already has {control.element} {control.control_id} in "
+                f"This file already has {control.element} {control.control_id} in "
                 f"{where.describe()}; the copy of it was left out."
             )
             return
@@ -4347,11 +4354,11 @@ class _Porter:
         return None
 
     def _hook_ribbon_vars(self, draft: DocumentDraft) -> None:
-        """This add-in's ribbon onLoad runs the copied source onLoad, and sets copied IRibbonUI variables.
+        """This file's ribbon onLoad runs the copied source onLoad, and sets copied IRibbonUI variables.
 
         The source's onLoad may set more than the ribbon variable (a flag its
         buttons check, settings it loads): when it was copied, the copy is run
-        from this add-in's onLoad. Ribbon variables it does not set get a small
+        from this file's onLoad. Ribbon variables it does not set get a small
         hook of their own.
         """
         hooks: list[tuple[ModuleDraft, str]] = []
@@ -4414,7 +4421,7 @@ class _Porter:
                 names = ", ".join(v for _key, vs in holders for v in vs)
                 self.note(
                     f"The copied code keeps the ribbon in {names}, which only a ribbon onLoad sets; "
-                    "this add-in has no ribbon to call it from."
+                    "this file has no ribbon to call it from."
                 )
             return
         root = rs.root_element(part.text)
@@ -4535,20 +4542,30 @@ class _Porter:
 
     def _startup_roots(self) -> list[tuple[_Module, _Item]]:
         """Auto_Open & co. of the source; its workbook module is copied whole (as a class)."""
+        autos = auto_macros(self.source)
         roots = [
             (mod, item)
             for mod in self.src.modules.values()
             if mod.kind == "standard"
             for item in mod.items
-            if item.kind == "proc" and set(item.names) & _AUTO_MACROS
+            if item.kind == "proc" and set(item.names) & autos
         ]
+        src_host, tgt_host = self.source.baseline.host_kind, self.target.baseline.host_kind
+        idle = sorted({
+            name.name for _mod, item in roots for key, name in item.names.items()
+            if key in autos - auto_macros(self.target)
+        })
+        if idle:
+            self.note(
+                f"{HOST_LABELS[tgt_host]} does not run {', '.join(idle)} by itself, as {HOST_LABELS[src_host]} does."
+            )
         book = _workbook_module(self.src)
         if book is None or not any(it.kind != "option" for it in book.items):
             return roots
-        if self.target.baseline.host_kind != "excel":
+        if src_host != tgt_host:
             events = ", ".join(_event_names(book)) or "its code"
             self.note(
-                f"{self.src_file}'s {book.name} ({events}) only runs in Excel; it was not copied."
+                f"{self.src_file}'s {book.name} ({events}) only runs in {HOST_LABELS[src_host]}; it was not copied."
             )
             return roots
         self.book = book
@@ -4556,14 +4573,14 @@ class _Porter:
         return roots
 
     def _prepare_book(self, book: _Module) -> None:
-        """Edits that turn the workbook module's code into a class that runs in this add-in."""
+        """Edits that turn the workbook module's code into a class that runs in this file."""
         edits = self.extra_edits.setdefault(book.name.casefold(), [])
         toks = book.toks
         for item in book.items:
-            if item.kind != "proc" or not any(n.startswith("workbook_") for n in item.names):
+            if item.kind != "proc" or not any(n.startswith(self.host_book.events) for n in item.names):
                 continue
             first = toks[book.token_range(item.code_start, item.end)[0]]
-            if _word(first) == "private":  # called from this add-in's ThisWorkbook
+            if _word(first) == "private":  # called from this file's ThisWorkbook
                 edits.append((first.start, first.end, "Public"))
         locals_by_item = {item.index: _local_names(book, item) for item in book.items if item.kind == "proc"}
         for k, tok in enumerate(toks):
@@ -4578,24 +4595,24 @@ class _Porter:
                 member = toks[k + 2] if _is_op(nxt, ".") and k + 2 < len(toks) else None
                 if member is not None and member.text.casefold() in book.by_name:
                     continue  # Me.OwnMember: the class's own member
-                edits.append((tok.start, tok.end, "ThisWorkbook"))
-            elif word in _WORKBOOK_MEMBERS and word not in book.by_name:
+                edits.append((tok.start, tok.end, self.host_book.name))
+            elif word in self.host_book.members and word not in book.by_name:
                 item = next((it for it in book.items if it.code_start <= tok.start < it.end), None)
                 if item is not None and word in locals_by_item.get(item.index, set()):
                     continue
                 if item is not None and item.kind != "proc":
                     continue  # a declaration (a variable named like the member)
-                edits.append((tok.start, tok.start, "ThisWorkbook."))
+                edits.append((tok.start, tok.start, f"{self.host_book.name}."))
 
     def _write_startup(self, draft: DocumentDraft) -> None:
-        """The workbook module's copy, its holder, and calls from this add-in's ThisWorkbook."""
+        """The workbook module's copy, its holder, and calls from this file's ThisWorkbook."""
         book = self.book
         if book is None:
             return
         body = self._rewrite(book, 0, len(book.body)).strip("\n")
         head = (
             f"' Imported from {self.src_file} ({book.name}) by VBA Add-in Editor.\n"
-            f"' {self.tgt_file}'s {book.name} runs its workbook events through {self.book_holder}."
+            f"' {self.tgt_file}'s {book.name} runs its {self.host_book.noun} events through {self.book_holder}."
         )
         old_class = draft.module_by_id(self.earlier.book_class.draft.id) if self.earlier.book_class is not None else None
         self.pieces[("startup",)] = NEW
@@ -4610,7 +4627,7 @@ class _Porter:
             draft.modules.append(klass)
             self.plan.new_module_ids.append(klass.id)
             self.plan.summary.append(
-                f"Class module {self.book_class}: {self.src_file}'s {book.name} code (its workbook events)"
+                f"Class module {self.book_class}: {self.src_file}'s {book.name} code (its {self.host_book.noun} events)"
             )
         if old_class is None or self.earlier.book_module is None:
             holder = _new_module(
@@ -4629,12 +4646,12 @@ class _Porter:
         if target is None:
             if events:
                 self.note(
-                    f"This add-in has no ThisWorkbook module, so {', '.join(_event_names(book))} "
+                    f"This file has no {self.host_book.name} module, so {', '.join(_event_names(book))} "
                     f"of {self.src_file} will not run; call {self.book_holder}'s procedures yourself."
                 )
             return
         changed = False
-        for line in re.findall(rf"^[ \t]*{re.escape(self.book_holder)}\.(Workbook_\w+)\b", target.body, re.MULTILINE):
+        for line in re.findall(rf"^[ \t]*{re.escape(self.book_holder)}\.({self.host_book.events}\w+)\b", target.body, re.MULTILINE | re.IGNORECASE):
             if line.casefold() not in book.by_name:  # the source has no such event any more
                 target.body = re.sub(
                     rf"^[ \t]*{re.escape(self.book_holder)}\.{line}\b.*\n?", "", target.body, flags=re.MULTILINE
@@ -4669,7 +4686,7 @@ class _Porter:
             self.plan.changed_module_ids.append(target.id)
 
     def _chain_auto_macros(self, draft: DocumentDraft) -> None:
-        """This add-in's own Auto_Open (Auto_Close ...) calls the renamed copy of the source's."""
+        """This file's own Auto_Open (Auto_Close ...) calls the renamed copy of the source's."""
         for key, item, name_key in self.auto_chains:
             new_name = self.symbol_names.get((key, name_key), item.names[name_key].name)
             found = None
@@ -4738,22 +4755,22 @@ class _Porter:
         )
         if shared:
             self.note(
-                f"This add-in's ribbon and {self.src_file}'s both call {', '.join(shared)}. Office finds a "
+                f"This file's ribbon and {self.src_file}'s both call {', '.join(shared)}. Office finds a "
                 "ribbon callback by name in every open file, so with both loaded one ribbon can run the "
-                "other add-in's procedure: give this add-in's its own name.", minor=True
+                "other add-in's procedure: give this file's its own name.", minor=True
             )
         src_host, tgt_host = self.source.baseline.host_kind, self.target.baseline.host_kind
         if src_host != tgt_host:
             self.note(
-                f"{self.src_file} is a {src_host.title()} file and this one is {tgt_host.title()}: "
-                f"code that uses {src_host.title()} objects will not run here."
+                f"{self.src_file} is a {HOST_LABELS[src_host]} file and this one is {HOST_LABELS[tgt_host]}: "
+                f"code that uses {HOST_LABELS[src_host]} objects will not run here."
             )
         part_path = self.placed[0].where.container.part_path if self.placed else ""
         if part_path.lower().endswith("/customui.xml") and any(
             p.path.lower().endswith("customui14.xml") for p in rs.ribbon_parts(self.target)
         ):
             self.note(
-                "This add-in also has customUI14.xml, which Office 2010 and later use instead of "
+                "This file also has customUI14.xml, which Office 2010 and later use instead of "
                 "customUI.xml; the control will only show in Office 2007."
             )
         for mod in [m for m in draft.modules if m.id in self.plan.new_module_ids]:
@@ -4766,7 +4783,7 @@ class _Porter:
         self.plan.minor.extend(self.minor)
 
     def _bring_references(self, draft: DocumentDraft) -> None:
-        """Add the libraries the source declares and this add-in does not (Tools → References).
+        """Add the libraries the source declares and this file does not (Tools → References).
 
         The copied code compiles against the source's references, so each
         registered library the target lacks goes on the plan's draft and the
@@ -4794,14 +4811,14 @@ class _Porter:
             if guid == _MSFORMS_GUID:
                 if not self.forms:  # a copied UserForm brings it
                     self.note(
-                        f"{self.src_file} references Microsoft Forms 2.0 and this add-in does not. If the "
+                        f"{self.src_file} references Microsoft Forms 2.0 and this file does not. If the "
                         "copied code uses it, add it in the VBA editor (Tools → References)."
                     )
                 continue
             same_name = names.get(ref.name.casefold())
             if same_name is not None:
                 self.note(
-                    f"{self.src_file} references {ref.name} ({ref.description or ref.libid}) and this add-in "
+                    f"{self.src_file} references {ref.name} ({ref.description or ref.libid}) and this file "
                     f"has a different library of that name ({same_name.description or same_name.libid}): "
                     "check the copied code compiles (Debug → Compile)."
                 )
@@ -4810,7 +4827,7 @@ class _Porter:
             if library is None:
                 what = "the VBA project" if ref.kind == "project" else "the control library"
                 self.note(
-                    f"{self.src_file} references {what} {ref.name} and this add-in does not. If the copied "
+                    f"{self.src_file} references {what} {ref.name} and this file does not. If the copied "
                     "code uses it, add it in the VBA editor (Tools → References)."
                 )
                 continue
@@ -4994,7 +5011,7 @@ def _current_container(target: DocumentDraft, text: str, where: PortTarget) -> r
     nth = next((i for i, c in enumerate(same) if c.open_start == where.container.open_start), 0)
     now = [c for c in _containers_like(text, where) if c.control_id == where.container.control_id]
     if nth >= len(now):
-        raise PortError(f"{where.describe()} is no longer in this add-in's ribbon.")
+        raise PortError(f"{where.describe()} is no longer in this file's ribbon.")
     return now[nth]
 
 
@@ -5006,7 +5023,13 @@ def _is_macro(item: _Item) -> bool:
 
 
 _AUTO_MACROS = frozenset({"auto_open", "auto_close", "auto_activate", "auto_deactivate"})
-_WORKBOOK_CLSID = "00020819-0000-0000-c000-000000000046"
+
+
+def auto_macros(draft: DocumentDraft) -> frozenset[str]:
+    """The Subs (casefolded) this file's program runs by their name."""
+    return WORD_AUTO_MACROS if draft.baseline.host_kind == "word" else _AUTO_MACROS
+
+
 # Workbook members code in ThisWorkbook may use without "Me.": the class copy says ThisWorkbook.
 _WORKBOOK_MEMBERS = frozenset(
     {
@@ -5018,15 +5041,55 @@ _WORKBOOK_MEMBERS = frozenset(
 )
 
 
+# The same for ThisDocument. Without Name and Close, which are also statements of VBA.
+_DOCUMENT_MEMBERS = frozenset(
+    {
+        "activewindow", "attachedtemplate", "bookmarks", "builtindocumentproperties", "characters", "codename",
+        "comments", "content", "contentcontrols", "customdocumentproperties", "customxmlparts", "endnotes",
+        "exportasfixedformat", "fields", "footnotes", "formfields", "fullname", "hyperlinks", "inlineshapes",
+        "mailmerge", "pagesetup", "paragraphs", "path", "printout", "protect", "protectiontype", "range",
+        "readonly", "revisions", "save", "saveas", "saveas2", "saved", "sections", "sentences", "shapes",
+        "storyranges", "styles", "tables", "tablesofcontents", "trackrevisions", "undo", "unprotect", "variables",
+        "vbproject", "windows", "words",
+    }
+)
+
+
+@dataclass(frozen=True)
+class _HostBook:
+    """The module that holds a file's own events, and what an export calls its copy."""
+
+    name: str  # what code calls it in any file, whatever its code name
+    clsid: str
+    events: str  # how its event procedures start
+    noun: str
+    members: frozenset[str]
+    class_end: str
+    holder_end: str
+
+
+_HOST_BOOKS = {
+    "excel": _HostBook("ThisWorkbook", "00020819-0000-0000-c000-000000000046", "workbook_", "workbook",
+                       _WORKBOOK_MEMBERS, "Workbook", "Book"),
+    "word": _HostBook("ThisDocument", "00020906-0000-0000-c000-000000000046", "document_", "document",
+                      _DOCUMENT_MEMBERS, "Document", "Doc"),
+}
+_BOOK_EVENTS = tuple(b.events for b in _HOST_BOOKS.values())
+
+
 def _is_workbook_draft(module: ModuleDraft) -> bool:
-    return module.project_item_kind == "document" and (
-        _WORKBOOK_CLSID in (module.hidden_header or "").casefold()
-        or module.current_name.casefold() == "thisworkbook"
+    """Is it ThisWorkbook or ThisDocument (whatever its code name)?"""
+    if module.project_item_kind != "document":
+        return False
+    header = (module.hidden_header or "").casefold()
+    # Word names the template a document's module is based on: "1Normal.ThisDocument".
+    return '.thisdocument"' in header or any(
+        b.clsid in header or module.current_name.casefold() == b.name.casefold() for b in _HOST_BOOKS.values()
     )
 
 
 def _workbook_module(project: _Project) -> _Module | None:
-    """The source's ThisWorkbook (whatever its code name)."""
+    """The source's ThisWorkbook or ThisDocument (whatever its code name)."""
     found = [m for m in project.modules.values() if m.kind == "document" and _is_workbook_draft(m.draft)]
     return found[0] if found else None
 
@@ -5037,7 +5100,7 @@ def _target_workbook_module(draft: DocumentDraft) -> ModuleDraft | None:
 
 
 def _event_names_of(item: _Item) -> list[str]:
-    return [n.name for key, n in item.names.items() if key.startswith("workbook_") and n.what == "proc"]
+    return [n.name for key, n in item.names.items() if key.startswith(_BOOK_EVENTS) and n.what == "proc"]
 
 
 def _event_names(book: _Module) -> list[str]:

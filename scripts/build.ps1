@@ -51,12 +51,15 @@ $demo = Join-Path $root "tests\fixtures\xlam\Demo.xlam"
 $realXlam = Join-Path $root "tests\fixtures\xlam\RealAddin.xlam"
 $realPpam = Join-Path $root "tests\fixtures\ppam\RealAddin.ppam"
 $realPptm = Join-Path $root "tests\fixtures\pptm\RealPresentation.pptm"
+$realDocuments = @("xlsm\RealWorkbook.xlsm", "docm\RealDocument.docm", "dotm\RealTemplate.dotm") |
+    ForEach-Object { Join-Path $root "tests\fixtures\$_" }
 $missing = @()
 if (-not (Test-Path $demo)) { $missing += $demo }
 if ($Release) {
     if (-not (Test-Path $realXlam)) { $missing += $realXlam }
     if (-not (Test-Path $realPpam)) { $missing += $realPpam }
     if (-not (Test-Path $realPptm)) { $missing += $realPptm }
+    $missing += @($realDocuments | Where-Object { -not (Test-Path $_) })
 }
 if ($missing.Count -gt 0) {
     $list = $missing -join "; "

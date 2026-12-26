@@ -1,8 +1,8 @@
 """Start from nothing: a new blank add-in file, and a first ribbon for a file without one.
 
-A new file is the Office-authored empty package pyOpenVBA ships (Excel's
-add-in for .xlam, PowerPoint's macro-enabled presentation for .pptm, and the
-same presentation with the add-in main content type for .ppam). It holds no
+A new file is the Office-authored empty package pyOpenVBA ships; a .ppam and a
+.dotm are the empty presentation and document with an add-in's main content
+type. It holds no
 ribbon: ``add_starter_ribbon`` adds one to any draft as ordinary unsaved
 changes (a new customUI part, its root relationship and, when needed, a
 content type), so the next save writes and verifies it like any other edit.
@@ -20,8 +20,9 @@ from vba_addin_editor.adapters.ooxml_package_adapter import (
     open_package,
     package_member_names,
 )
-from vba_addin_editor.adapters.pyopenvba_adapter import SUPPORTED_EXTENSIONS, blank_template_bytes
+from vba_addin_editor.adapters.pyopenvba_adapter import blank_template_bytes
 from vba_addin_editor.domain.document import DocumentDraft, FileFingerprint, XmlPartDraft
+from vba_addin_editor.domain.file_types import FILE_TYPES, UNSUPPORTED_MESSAGE, file_type
 from vba_addin_editor.platform import paths
 from vba_addin_editor.platform.windows_file_ops import write_verified
 from vba_addin_editor.services import ribbon_service as rs
@@ -39,10 +40,6 @@ UI_EXTENSIBILITY_REL_TYPES = frozenset(
 )
 CUSTOMUI_NAMESPACE = "http://schemas.microsoft.com/office/2009/07/customui"
 _XML_CONTENT_TYPE = "application/xml"
-
-_PRESENTATION_PART = "/ppt/presentation.xml"
-_PPTM_MAIN_TYPE = "application/vnd.ms-powerpoint.presentation.macroEnabled.main+xml"
-_PPAM_MAIN_TYPE = "application/vnd.ms-powerpoint.addin.macroEnabled.main+xml"
 
 DEFAULT_TAB_LABEL = "My Add-in"
 DEFAULT_GROUP_LABEL = "Macros"
@@ -88,7 +85,7 @@ def starter_ribbon_xml(spec: StarterRibbonSpec) -> str:
 
 
 def blank_ribbon_xml() -> str:
-    """customUI with an empty tab list, for a whole tab copied from another add-in."""
+    """customUI with an empty tab list, for a whole tab copied from another file."""
     return (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
         f'<customUI xmlns="{CUSTOMUI_NAMESPACE}">\n'
@@ -208,22 +205,21 @@ def add_ribbon_part(draft: DocumentDraft, text: str) -> XmlPartDraft:
 
 
 def blank_package(extension: str) -> bytes:
-    """The bytes of a new, empty macro file of ``extension`` (.xlam, .ppam, .pptm)."""
-    suffix = extension.lower()
-    if suffix not in SUPPORTED_EXTENSIONS:
-        raise StarterError("Only .xlam, .ppam, and .pptm files can be created.")
-    data = blank_template_bytes(suffix)
-    if suffix != ".ppam":
-        return data
-    # A PowerPoint add-in is a macro-enabled presentation whose main part is
-    # typed as an add-in; nothing else in the package differs.
+    """The bytes of a new, empty macro file of ``extension`` (.xlsm, .dotm, ...)."""
+    kind = file_type(extension)
+    if kind is None:
+        raise StarterError(UNSUPPORTED_MESSAGE)
+    data = blank_template_bytes(kind.extension)
     with open_package(data) as package:
         types = package.read(CONTENT_TYPES_NAME).decode("utf-8")
-    if rs.override_content_type(types, _PRESENTATION_PART) != _PPTM_MAIN_TYPE:
-        raise StarterError("The PowerPoint template is not the one this editor expects.")
-    types = types.replace(
-        f'ContentType="{_PPTM_MAIN_TYPE}"', f'ContentType="{_PPAM_MAIN_TYPE}"', 1
-    )
+    found = rs.override_content_type(types, "/" + kind.main_part)
+    if found == kind.main_type:
+        return data
+    # A PowerPoint or Word add-in is the macro-enabled document whose main part
+    # is typed as an add-in; nothing else in the package differs.
+    if found not in {t.main_type for t in FILE_TYPES if t.host == kind.host}:
+        raise StarterError(f"The {kind.label} template is not the one this editor expects.")
+    types = types.replace(f'ContentType="{found}"', f'ContentType="{kind.main_type}"', 1)
     return OoxmlPackageAdapter().build_package(data, {CONTENT_TYPES_NAME: types.encode("utf-8")})
 
 

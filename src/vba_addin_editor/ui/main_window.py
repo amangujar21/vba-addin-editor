@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import gc
 import hashlib
 import logging
@@ -17,7 +18,11 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import TypeVar
 
-from vba_addin_editor.adapters.pyopenvba_adapter import AdapterError, enable_source_disk_cache
+from vba_addin_editor.adapters.pyopenvba_adapter import (
+    AdapterError,
+    NoProjectError,
+    enable_source_disk_cache,
+)
 from vba_addin_editor.domain.capabilities import RESTRICTION_MESSAGES
 from vba_addin_editor.domain.changes import compute_changes, dirty_count
 from vba_addin_editor.domain.document import (
@@ -27,6 +32,13 @@ from vba_addin_editor.domain.document import (
     clone_draft,
     new_module_id,
     revert_all,
+)
+from vba_addin_editor.domain.file_types import (
+    HOST_LABELS,
+    SUPPORTED_EXTENSIONS,
+    dialog_filetypes,
+    is_document,
+    new_filetypes,
 )
 from vba_addin_editor.domain.history import HistoryCommand
 from vba_addin_editor.platform import office_live
@@ -120,17 +132,8 @@ from vba_addin_editor.ui.widgets import (
 from vba_addin_editor.ui.xml_editor import XmlEditor
 from vba_addin_editor.version import APP_NAME, PYOPENVBA_PIN, VERSION, build_identity
 
-_FILETYPES = [
-    ("Supported Office VBA files", "*.xlam;*.ppam;*.pptm"),
-    ("Excel Add-ins", "*.xlam"),
-    ("PowerPoint Add-ins", "*.ppam"),
-    ("PowerPoint Macro-Enabled Presentations", "*.pptm"),
-]
-_NEW_FILETYPES = [
-    ("Excel Add-in", "*.xlam"),
-    ("PowerPoint Add-in", "*.ppam"),
-    ("PowerPoint Macro-Enabled Presentation", "*.pptm"),
-]
+_FILETYPES = dialog_filetypes()
+_NEW_FILETYPES = new_filetypes()
 
 
 _T = TypeVar("_T")
@@ -146,7 +149,6 @@ NEW_SHEET_MODULE_MESSAGE = (
 )
 MAX_RECENT_FILES = 8
 MIN_CODE_SIZE, MAX_CODE_SIZE = 7, 28
-_FILE_KINDS = {".xlam": "Excel add-in", ".ppam": "PowerPoint add-in", ".pptm": "PowerPoint presentation"}
 # Sidebar groups, in display order.
 GROUP_MODULES, GROUP_CLASSES, GROUP_FORMS = "Modules", "Class modules", "Forms"
 # Start of a procedure, or its end, for the breadcrumb (Tcl regular expression).
@@ -381,7 +383,7 @@ class MainWindow(TabsMixin):
         self.root.bind("<F10>", lambda _e: self._post_header_menu(self.app_menu))
 
         file_menu = self._header_menu("File")
-        file_menu.add_command(label="New Add-in…", accelerator="Ctrl+N", command=self.new_file)
+        file_menu.add_command(label="New File…", accelerator="Ctrl+N", command=self.new_file)
         file_menu.add_command(label="Open Office VBA File…", accelerator="Ctrl+O", command=self.open_file)
         self.recent_menu = tk.Menu(file_menu, tearoff=0, postcommand=self._fill_recent_menu)
         self._menus.append(self.recent_menu)
@@ -397,11 +399,11 @@ class MainWindow(TabsMixin):
         file_menu.add_command(label="Compare External Changes…", command=self.compare_external_changes)
         file_menu.add_command(label="Open File Location", command=self.open_location)
         file_menu.add_separator()
-        file_menu.add_command(label="Copy to Another Add-in…", command=lambda: self.export_to())
+        file_menu.add_command(label="Copy to Another File…", command=lambda: self.export_to())
         file_menu.add_command(
-            label="Export Everything to Another Add-in…", command=lambda: self.export_everything()
+            label="Export Everything to Another File…", command=lambda: self.export_everything()
         )
-        file_menu.add_command(label="Copy from Another Add-in…", command=lambda: self.import_from())
+        file_menu.add_command(label="Copy from Another File…", command=lambda: self.import_from())
         file_menu.add_separator()
         file_menu.add_command(label="Export Source Folder…", command=self.export_source_folder)
         file_menu.add_command(label="Preview Folder Changes…", command=self.preview_folder_changes)
@@ -430,7 +432,7 @@ class MainWindow(TabsMixin):
         module_menu.add_command(label="Add Class Module…", command=lambda: self.add_module(standard=False))
         module_menu.add_command(label="Add UserForm…", command=self.new_userform)
         module_menu.add_command(
-            label="Import UserForm from Another Add-in…", command=self.import_userform
+            label="Import UserForm from Another File…", command=self.import_userform
         )
         module_menu.add_command(
             label="Remove Caption Line from UserForms", command=self.remove_form_caption_lines
@@ -438,7 +440,7 @@ class MainWindow(TabsMixin):
         module_menu.add_command(label="Rename…", command=self.rename_module)
         module_menu.add_command(label="Delete", command=self.delete_module)
         module_menu.add_command(
-            label="Copy Module to Another Add-in…", command=self.export_current_module
+            label="Copy Module to Another File…", command=self.export_current_module
         )
         module_menu.add_separator()
         module_menu.add_command(label="Import .bas/.cls…", command=self.import_file)
@@ -456,13 +458,13 @@ class MainWindow(TabsMixin):
         ribbon_menu.add_command(label="Add Group", command=lambda: self.add_ribbon_control("group"))
         ribbon_menu.add_command(label="Add Separator", command=lambda: self.add_ribbon_control("separator"))
         ribbon_menu.add_command(
-            label="Import Button from Another Add-in…", command=self.import_ribbon_control
+            label="Import Button from Another File…", command=self.import_ribbon_control
         )
         ribbon_menu.add_command(
-            label="Export Macro to Another Add-in…", command=self.export_ribbon_selection
+            label="Export Macro to Another File…", command=self.export_ribbon_selection
         )
         ribbon_menu.add_command(
-            label="Export Everything to Another Add-in…", command=lambda: self.export_everything()
+            label="Export Everything to Another File…", command=lambda: self.export_everything()
         )
         ribbon_menu.add_command(
             label="Delete Control with Its Code…", command=lambda: self.delete_ribbon_with_code()
@@ -518,7 +520,7 @@ class MainWindow(TabsMixin):
         for label, variable, command in (
             ("Review Changes Before Saving", self.review_var, self._on_review_toggled),
             ("Back Up Automatically on Save", self.auto_backup_var, self._on_auto_backup_toggled),
-            ("Save While Office Is Open (Reload the Add-in)", self.live_reload_var, self._on_live_reload_toggled),
+            ("Save While Office Is Open (Reload the File)", self.live_reload_var, self._on_live_reload_toggled),
             ("Reopen Tabs on Start", self.reopen_tabs_var, self._on_reopen_tabs_toggled),
         ):
             settings_menu.add_checkbutton(label=label, variable=variable, command=command)
@@ -682,7 +684,7 @@ class MainWindow(TabsMixin):
         # One left edge for everything: the recent rows need inner padding for their hover fill.
         edge = px(WELCOME_EDGE)
         ttk.Label(inner, image=app_mark(self.root, px(44)), style="EditorInfo.TLabel").pack(anchor="w", padx=(edge, 0))
-        ttk.Label(inner, text="Open an add-in", style="EditorHero.TLabel").pack(anchor="w", padx=(edge, 0), pady=px(20, 0))
+        ttk.Label(inner, text="Open a file", style="EditorHero.TLabel").pack(anchor="w", padx=(edge, 0), pady=px(20, 0))
         # Text set by _show_welcome: it depends on the backup setting.
         self.welcome_note = ttk.Label(
             inner, style="EditorMuted.TLabel", justify="left", wraplength=px(WELCOME_WIDTH) - 2 * edge
@@ -693,7 +695,7 @@ class MainWindow(TabsMixin):
         open_btn = ttk.Button(buttons, text="Open file…", style="EditorAccent.TButton", command=self.open_file)
         open_btn.pack(side="left")
         Tooltip(open_btn, "Ctrl+O")
-        new_btn = ttk.Button(buttons, text="New add-in…", style="EditorGhost.TButton", command=self.new_file)
+        new_btn = ttk.Button(buttons, text="New file…", style="EditorGhost.TButton", command=self.new_file)
         new_btn.pack(side="left", padx=px(8, 0))
         Tooltip(new_btn, "Ctrl+N")
         self.welcome_recent = ttk.Frame(inner, style="Editor.TFrame", width=px(WELCOME_WIDTH))
@@ -706,8 +708,8 @@ class MainWindow(TabsMixin):
             return
         backup_note = " The old file is kept as a backup when you save." if self.settings.auto_backup else ""
         self.welcome_note.config(
-            text="Edit the macros and ribbon inside .xlam, .ppam and .pptm files, right where "
-            "they are installed." + backup_note
+            text="Edit the macros and ribbon inside Excel, Word and PowerPoint files and add-ins "
+            f"({', '.join(SUPPORTED_EXTENSIONS)}), right where they are." + backup_note
         )
         for child in self.welcome_recent.winfo_children():
             child.destroy()
@@ -879,7 +881,7 @@ class MainWindow(TabsMixin):
         self.add_module_menu.add_separator()
         self.add_module_menu.add_command(label="Import .bas/.cls…", command=self.import_file)
         self.add_module_menu.add_command(
-            label="Import UserForm from Another Add-in…", command=self.import_userform
+            label="Import UserForm from Another File…", command=self.import_userform
         )
         # Two lists share the sidebar: the modules, and the procedures of the open one.
         side = Ground(panes, "bg1", width=px(SIDEBAR_WIDTH))
@@ -910,9 +912,9 @@ class MainWindow(TabsMixin):
         self.outline_menu.add_command(label="Show Its Ribbon Button", command=self.show_buttons_for_macro)
         self.outline_menu.add_separator()
         self.outline_menu.add_command(
-            label="Export Macro to Another Add-in…", command=self.export_current_macro
+            label="Export Macro to Another File…", command=self.export_current_macro
         )
-        # A macro or module dragged onto another add-in's tab is copied there.
+        # A macro or module dragged onto another file's tab is copied there.
         self._bind_drag_to_tab(self.outline, self._outline_drag_keys)
         self._bind_drag_to_tab(self.tree, self._module_drag_keys)
         lists.add(outline, weight=2)
@@ -953,7 +955,7 @@ class MainWindow(TabsMixin):
         menu.add_command(label="Delete", accelerator="Del", command=self.delete_module)
         menu.add_separator()
         menu.add_command(label="Export to File…", command=self.export_module)
-        menu.add_command(label="Copy to Another Add-in…", command=self.export_current_module)
+        menu.add_command(label="Copy to Another File…", command=self.export_current_module)
         self.tree.bind("<F2>", lambda _e: self.rename_module())
         self.tree.bind("<Delete>", lambda _e: self.delete_module())
         self.tree.bind("<Button-3>", self._on_tree_right_click)
@@ -1119,8 +1121,9 @@ class MainWindow(TabsMixin):
         return self._document_group()
 
     def _document_group(self) -> str:
-        if self.draft is not None and self.draft.baseline.path.suffix.lower() == ".xlam":
-            return "Excel objects"
+        host = self.draft.baseline.host_kind if self.draft is not None else ""
+        if host in ("excel", "word"):
+            return f"{HOST_LABELS[host]} objects"
         return "Document modules"
 
     def _update_crumbs(self) -> None:
@@ -1715,7 +1718,7 @@ class MainWindow(TabsMixin):
         self.save_btn.config(state="normal" if inplace_ok else "disabled")
         if self.session is not None and not self.session.original_exists:
             self._set_banner(
-                "The original add-in is missing. In-place Save is disabled. "
+                "The original file is missing. In-place Save is disabled. "
                 "Use Save a Copy to write a recovered draft to a new path."
             )
         elif self.session is not None and self.session.conflicts_pending:
@@ -1732,7 +1735,7 @@ class MainWindow(TabsMixin):
             )
         elif self._live_host_running and self._queued_save is None and not self._live_enabled():
             self._set_banner(
-                f"Close {self._host_label} before saving this add-in."
+                f"Close {self._host_label} before saving this file."
             )
         else:
             self._set_banner("")
@@ -1990,6 +1993,8 @@ class MainWindow(TabsMixin):
             office_live.recover_held(path)
             try:
                 session = self.session_service.open(path, written=written)
+            except NoProjectError:
+                raise
             except (AdapterError, OSError, ValueError):
                 return None, self.doc_service.open(path)
             return session, session.draft
@@ -1997,6 +2002,10 @@ class MainWindow(TabsMixin):
         self._saving = True  # keeps autosave and close away while the worker runs
         try:
             session, draft = self._run_in_background(work, f"Opening {path.name}…")
+        except NoProjectError:
+            self._saving = False
+            self._refresh_state()
+            return self._offer_first_macro(path, remember=remember)
         except (AdapterError, OSError) as exc:
             self._saving = False
             messagebox.showerror(
@@ -2021,6 +2030,35 @@ class MainWindow(TabsMixin):
         self._offer_form_caption_repair()
         return True
 
+    def _offer_first_macro(self, path: Path, *, remember: bool = True) -> bool:
+        """``path`` holds no macros yet, so there is nothing to edit: offer to give it a place for them."""
+        kept = " A backup of the file is kept." if self.save_service.auto_backup else ""
+        if not messagebox.askyesno(
+            APP_NAME,
+            f"{path.name} has no macros yet.\n\n"
+            f"Make it ready for them? This adds an empty module (Module1) to the file now.{kept}",
+        ):
+            return False
+        live = self._ask_office(path)
+        if live is not None and live.loaded:
+            messagebox.showinfo(
+                APP_NAME, f"{path.name} is open in {live.label}. Close it there, then open it here again."
+            )
+            return False
+        self._saving = True
+        try:
+            result = self._run_in_background(
+                lambda: self.save_service.add_project(path, host_checked=live is not None),
+                f"Preparing {path.name}…",
+            )
+        finally:
+            self._saving = False
+            self._refresh_state()
+        if result.kind != "success":
+            messagebox.showerror(APP_NAME, dialog_text(result))
+            return False
+        return self.load_path(path, written=result.details["written"], remember=remember)
+
     # -- new file / first ribbon -------------------------------------------------------
 
     def new_file(self) -> None:
@@ -2029,7 +2067,7 @@ class MainWindow(TabsMixin):
             return
         kind = tk.StringVar(master=self.root, value=_NEW_FILETYPES[0][0])
         chosen = filedialog.asksaveasfilename(
-            title="New Add-in",
+            title="New File",
             filetypes=_NEW_FILETYPES,
             typevariable=kind,
             confirmoverwrite=False,
@@ -2037,7 +2075,7 @@ class MainWindow(TabsMixin):
         if not chosen:
             return
         path = Path(chosen)
-        if path.suffix.lower() not in (".xlam", ".ppam", ".pptm"):
+        if path.suffix.lower() not in SUPPORTED_EXTENSIONS:
             # A name typed without an extension takes the chosen file type's.
             pattern = dict(_NEW_FILETYPES).get(kind.get(), "*.xlam")
             path = path.with_name(path.name + pattern.lstrip("*"))
@@ -2048,7 +2086,7 @@ class MainWindow(TabsMixin):
             return
         dialog = StarterRibbonDialog(
             self.root,
-            title="New Add-in",
+            title="New File",
             intro=f"Give {path.name} its own ribbon tab with a group for your macros' buttons?",
             optional=True,
         )
@@ -2058,7 +2096,7 @@ class MainWindow(TabsMixin):
         self.create_new_file(path, spec)
 
     def create_new_file(self, path: Path, ribbon: ss.StarterRibbonSpec | None) -> bool:
-        """Write an empty ``path`` (.xlam/.ppam/.pptm), open it, and add ``ribbon`` as an edit."""
+        """Write an empty ``path`` (any supported type), open it, and add ``ribbon`` as an edit."""
         try:
             written = ss.create_blank_file(path)
         except ss.StarterError as exc:
@@ -2249,7 +2287,7 @@ class MainWindow(TabsMixin):
         if self.session is not None and not self.session.original_exists:
             messagebox.showwarning(
                 APP_NAME,
-                "In-place Save is disabled because the original add-in is missing. "
+                "In-place Save is disabled because the original file is missing. "
                 "Use Save a Copy to write the recovered draft to a different path.",
             )
             return
@@ -2273,6 +2311,19 @@ class MainWindow(TabsMixin):
         path = self.draft.baseline.path
         live = self._ask_office(path)
         if live is not None and live.loaded:
+            if live.at_risk and not messagebox.askyesno(
+                APP_NAME,
+                f"Saving closes {path.name} in {live.label} and opens it again. With the Office Tab add-in "
+                f"{live.label} sometimes crashes at that moment, and these have unsaved changes:\n\n"
+                + "\n".join(live.at_risk)
+                + f"\n\nChoose No to save them in {live.label} first. Go on anyway?",
+                icon="warning",
+                default="no",
+            ):
+                return
+            if live.unsaved and is_document(path):
+                self._save_over_unsaved_document(live)
+                return
             if live.unsaved and not messagebox.askyesno(
                 APP_NAME,
                 f"{live.label} holds unsaved changes to {path.name}, probably edits "
@@ -2293,6 +2344,37 @@ class MainWindow(TabsMixin):
             return
         self._save_confirmed(live=live)
 
+    def _save_over_unsaved_document(self, live: office_live.LiveState) -> None:
+        """The user has unsaved work in the open document: keep it, unless they say otherwise."""
+        assert self.draft is not None
+        path = self.draft.baseline.path
+        keep = messagebox.askyesnocancel(
+            APP_NAME,
+            f"{path.name} is open in {live.label} with changes that are not saved there.\n\n"
+            f"Save them too? {live.label} saves the file first, then your edits here are added to it.\n\n"
+            f"No loses the unsaved changes in {live.label}.",
+            icon="warning",
+        )
+        if keep is None:
+            return
+        if not keep:
+            self._save_confirmed(live=live)
+            return
+        self._saving = True
+        self._refresh_state()
+        try:
+            self._run_in_background(
+                lambda: office_live.save_in_office(path), f"Saving {path.name} in {live.label}…"
+            )
+        except office_live.LiveHostError as exc:
+            messagebox.showwarning(APP_NAME, f"{exc}\n\nNothing was changed here; your edits are kept.")
+            return
+        finally:
+            self._saving = False
+            self._refresh_state()
+        # The save finds the file changed and puts the draft on top of what Office wrote.
+        self._save_confirmed(live=dataclasses.replace(live, unsaved=False), office_saved=True)
+
     def _wait_for_free_file(self, path: Path, *, host_checked: bool = False):
         """Give a briefly held file (antivirus, sync, indexing) a few seconds, off the Tk thread."""
         wait = self.save_service.lock_wait_seconds
@@ -2308,12 +2390,17 @@ class MainWindow(TabsMixin):
             self._refresh_state()
 
     def _save_confirmed(
-        self, *, merged_external: bool = False, live: office_live.LiveState | None = None
+        self,
+        *,
+        merged_external: bool = False,
+        live: office_live.LiveState | None = None,
+        office_saved: bool = False,
     ) -> None:
         """Run the reviewed save; recover from Office holding or rewriting the file.
 
         ``live``: Office was asked about the file (it may have it loaded); the
-        save closes it there for the commit and loads it again.
+        save closes it there for the commit and loads it again. ``office_saved``:
+        Office wrote the file a moment ago because the user said so.
         """
         self._saving = True
         self._refresh_state()
@@ -2347,10 +2434,10 @@ class MainWindow(TabsMixin):
             and self.session is not None
         ):
             if self._adopt_external_changes():
-                self._save_confirmed(merged_external=True, live=live)
+                self._save_confirmed(merged_external=True, live=live, office_saved=office_saved)
             return
         note = ""
-        if merged_external and result.kind == "success" and self.draft is not None:
+        if merged_external and not office_saved and result.kind == "success" and self.draft is not None:
             note = (
                 f"{self.draft.baseline.path.name} had been saved by another program "
                 f"(such as {wp.corresponding_host_label(self.draft.baseline.path)}) "
@@ -2598,8 +2685,11 @@ class MainWindow(TabsMixin):
             if reload_error:
                 note = (note + "\n\n" if note else "") + (
                     f"{live_host} could not load the saved {name} again: {reload_error}\n\n"
-                    f"Load it in {live_host} (Add-ins), or restart {live_host}."
+                    f"Open it in {live_host} again, or restart {live_host}."
                 )
+            for said in result.details.get("live_notes") or ():
+                note = (note + "\n\n" if note else "") + said
+            in_place = bool(result.details.get("live_in_place"))
             if note or warning:
                 msg = "Saved successfully."
                 if note:
@@ -2615,7 +2705,6 @@ class MainWindow(TabsMixin):
                     if result.backup_path
                     else "No backup was made: automatic backup is off."
                 )
-                in_place = bool(result.details.get("live_in_place"))
                 if live_host and in_place:
                     self.toast.show(
                         f"Saved {name} and updated it in {live_host}",
@@ -2629,14 +2718,14 @@ class MainWindow(TabsMixin):
                     )
                 else:
                     self.toast.show(f"Saved {name}", kept + " The antivirus check runs in the status bar.")
-                timings = result.details.get("timings_ms") or {}
-                elapsed_ms = timings.get("total")
-                elapsed = f" ({elapsed_ms / 1000.0:.2f}s)" if isinstance(elapsed_ms, (int, float)) else ""
-                self.status.config(
-                    text=f"Saved {name}{elapsed} · "
-                    + ("backup kept" if result.backup_path else "no backup")
-                    + (f" · {'updated' if in_place else 'reloaded'} in {live_host}" if live_host else "")
-                )
+            timings = result.details.get("timings_ms") or {}
+            elapsed_ms = timings.get("total")
+            elapsed = f" ({elapsed_ms / 1000.0:.2f}s)" if isinstance(elapsed_ms, (int, float)) else ""
+            self.status.config(
+                text=f"Saved {name}{elapsed} · "
+                + ("backup kept" if result.backup_path else "no backup")
+                + (f" · {'updated' if in_place else 'reloaded'} in {live_host}" if live_host and not reload_error else "")
+            )
         elif kind == "no_changes":
             messagebox.showinfo(APP_NAME, result.message or "No changes to save.")
         elif kind == "blocked":
@@ -2654,7 +2743,7 @@ class MainWindow(TabsMixin):
             )
             messagebox.showerror(
                 APP_NAME,
-                "The add-in was replaced but final verification failed."
+                "The file was replaced but final verification failed."
                 + "\n\n"
                 + "\n".join(result.problems)
                 + f"\n\nPrevious version: {previous}"
@@ -2749,7 +2838,7 @@ class MainWindow(TabsMixin):
 
     def _signature_dialog(self) -> None:
         text = (
-            "This add-in's VBA project is digitally signed.\n\n"
+            "This file's VBA project is digitally signed.\n\n"
             "Any code change makes the existing signature invalid; saving will "
             "remove it. Office or your organization's security policy may then "
             "block the add-in.\n\n"
@@ -2982,7 +3071,7 @@ class MainWindow(TabsMixin):
                 "AND its layout (all of its controls) from the VBA project when you save. "
                 + (
                     "To get it back after saving, import it from the pre-save backup "
-                    "(Module → Import UserForm from Another Add-in)."
+                    "(Module → Import UserForm from Another File)."
                     if self.save_service.auto_backup
                     else "Automatic backup is off, so use File → Back Up Now before "
                     "saving if you may want it back."
@@ -3220,7 +3309,7 @@ class MainWindow(TabsMixin):
         self._refresh_state()
         self.status.config(
             text=(
-                "Saving while Office is open is on: the add-in is closed and reloaded there on Save."
+                "Saving while Office is open is on: the file is closed and reloaded there on Save."
                 if enabled
                 else "Saving while Office is open is off: close Office before saving."
             )
@@ -3255,7 +3344,7 @@ class MainWindow(TabsMixin):
     def backup_now(self) -> None:
         """Copy the add-in as it is on disk to a same-folder backup file."""
         if self.draft is None:
-            messagebox.showinfo(APP_NAME, "Open an add-in first.")
+            messagebox.showinfo(APP_NAME, "Open a file first.")
             return
         self._primer.settle()
         try:
@@ -3269,7 +3358,7 @@ class MainWindow(TabsMixin):
 
     def restore_backup(self) -> None:
         if self.draft is None:
-            messagebox.showinfo(APP_NAME, "Open the add-in first, then restore a backup.")
+            messagebox.showinfo(APP_NAME, "Open the file first, then restore a backup.")
             return
         if self.draft.is_dirty():
             choice = messagebox.askyesnocancel(
@@ -3361,10 +3450,11 @@ class MainWindow(TabsMixin):
             f"Commit: {identity.get('source_commit', 'unbuilt')}\n"
             f"Mode: {identity.get('packaged_mode', 'development')}\n"
             f"pyOpenVBA: {identity.get('pyopenvba_installed') or identity.get('pyopenvba_pin')}\n\n"
-            "Edits VBA source inside installed .xlam / .ppam add-ins and .pptm\n"
-            "presentations, in place, with verification and optional backups.\n\n"
+            "Edits VBA source inside Excel, Word and PowerPoint files and add-ins\n"
+            f"({', '.join(SUPPORTED_EXTENSIONS)}),\n"
+            "in place, with verification and optional backups.\n\n"
             "Ordinary class modules can be deleted and renamed when PROJECT/dir\n"
-            "metadata agrees. An add-in Office has loaded is closed there for the\n"
+            "metadata agrees. A file Office has loaded is closed there for the\n"
             "save and loaded again.\n\n"
             "Uses pyOpenVBA (MIT) — see Help → Third-party notices.",
         )
@@ -4145,14 +4235,14 @@ class MainWindow(TabsMixin):
         self.delete_module(module)
 
     def import_userform(self, path: Path | None = None) -> bool:
-        """Copy a UserForm (layout byte for byte, its code and what the code needs) from another add-in."""
+        """Copy a UserForm (layout byte for byte, its code and what the code needs) from another file."""
         draft = self.draft
         if draft is None or self._saving:
             return False
         self._flush_all_editors()
         if path is None:
             chosen = filedialog.askopenfilename(
-                title="Import UserForm from Another Add-in", filetypes=_FILETYPES
+                title="Import UserForm from Another File", filetypes=_FILETYPES
             )
             if not chosen:
                 return False
@@ -4195,10 +4285,10 @@ class MainWindow(TabsMixin):
             )
         return True
 
-    # -- import a button (and its macros) from another add-in ------------------------
+    # -- import a button (and its macros) from another file ------------------------
 
     def import_ribbon_control(self) -> None:
-        """Copy a ribbon control and the VBA it runs from another add-in into this one."""
+        """Copy a ribbon control and the VBA it runs from another file into this one."""
         draft = self.draft
         if draft is None or self._saving:
             return
@@ -4212,7 +4302,7 @@ class MainWindow(TabsMixin):
         if not self._ensure_ribbon("the imported button"):
             return
         path = filedialog.askopenfilename(
-            title="Import Button from Another Add-in", filetypes=_FILETYPES
+            title="Import Button from Another File", filetypes=_FILETYPES
         )
         if not path:
             return
@@ -4224,10 +4314,10 @@ class MainWindow(TabsMixin):
             self.apply_port_plan(plan)
 
     def load_port_source(self, path: Path) -> DocumentDraft | None:
-        """Read another add-in (read-only) to import from; None after an error message."""
+        """Read another file (read-only) to import from; None after an error message."""
         if self.draft is not None and path.resolve() == Path(self.draft.baseline.path).resolve():
             messagebox.showinfo(
-                APP_NAME, "Choose a different add-in: this is the file that is open."
+                APP_NAME, "Choose a different file: this is the file that is open."
             )
             return None
         self._saving = True  # keeps autosave and close away while the worker runs
@@ -4397,14 +4487,14 @@ class MainWindow(TabsMixin):
         self._flush_all_editors()
         what = "everything in " if everything else ""
         target = self.tab_by_key(target_key) if target_key else self._choose_other_addin(
-            "Export to Another Add-in",
-            f"Copy {what}{source.path.name} into which add-in?",
+            "Export to Another File",
+            f"Copy {what}{source.path.name} into which file?",
             open_file=True,
         )
         if target is None:
             return False
         if target is source:
-            messagebox.showinfo(APP_NAME, "Choose a different add-in: this is the file that is open.")
+            messagebox.showinfo(APP_NAME, "Choose a different file: this is the file that is open.")
             return False
         plan = self.ask_export(
             source.draft,
@@ -4428,7 +4518,7 @@ class MainWindow(TabsMixin):
         source_draft = None
         if path is None:
             chosen = self._choose_other_addin(
-                "Copy from Another Add-in", f"Copy into {target.path.name} from which add-in?"
+                "Copy from Another File", f"Copy into {target.path.name} from which file?"
             )
             if chosen is None:
                 return False
@@ -4440,7 +4530,7 @@ class MainWindow(TabsMixin):
             assert path is not None
             open_tab = self.tab_for_path(path)
             if open_tab is target:
-                messagebox.showinfo(APP_NAME, "Choose a different add-in: this is the file that is open.")
+                messagebox.showinfo(APP_NAME, "Choose a different file: this is the file that is open.")
                 return False
             source_draft = open_tab.draft if open_tab is not None else self.load_port_source(path)
             if source_draft is None:
@@ -4456,7 +4546,7 @@ class MainWindow(TabsMixin):
         index = len(others)
         if others:
             options = [f"{t.path.name}   (open, {t.path.parent})" for t in others]
-            options.append("Another add-in file…")
+            options.append("Another file…")
             index = choose(self.root, title, prompt, options)
             if index is None:
                 return None
@@ -4505,7 +4595,7 @@ class MainWindow(TabsMixin):
             suffix=suffix,
             show_part=len([p for p in rs.ribbon_parts(target) if p.editable]) > 1,
             preselect=preselect,
-            title=title or "Copy to Another Add-in",
+            title=title or "Copy to Another File",
             everything=everything,
         )
         return dialog.wait()
@@ -4906,7 +4996,7 @@ class MainWindow(TabsMixin):
 
     def backup_browser(self) -> None:
         if self.draft is None:
-            messagebox.showinfo(APP_NAME, "Open an add-in first.")
+            messagebox.showinfo(APP_NAME, "Open a file first.")
             return
         records = self.backup_service.list_records(self.draft.baseline.path)
         legacy = self.backup_service.discover_legacy(self.draft.baseline.path)
@@ -4921,7 +5011,7 @@ class MainWindow(TabsMixin):
 
     def export_source_folder(self) -> None:
         if self.session is None:
-            messagebox.showinfo(APP_NAME, "Open an add-in first.")
+            messagebox.showinfo(APP_NAME, "Open a file first.")
             return
         folder = filedialog.askdirectory(title="Export Source Folder")
         if not folder:
@@ -4934,7 +5024,7 @@ class MainWindow(TabsMixin):
 
     def preview_folder_changes(self) -> None:
         if self.session is None:
-            messagebox.showinfo(APP_NAME, "Open an add-in first.")
+            messagebox.showinfo(APP_NAME, "Open a file first.")
             return
         folder = filedialog.askdirectory(title="Folder with vbaae-project.json")
         if not folder:
@@ -5030,7 +5120,7 @@ class MainWindow(TabsMixin):
         if opened.status == "missing_source":
             messagebox.showwarning(
                 APP_NAME,
-                "The original add-in is missing. In-place Save is disabled. "
+                "The original file is missing. In-place Save is disabled. "
                 "Use Save a Copy to write the recovered draft to a different path. "
                 "Newer or missing source bytes are not included.",
             )

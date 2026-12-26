@@ -53,7 +53,7 @@ RETRYABLE_REASONS = frozenset(
 
 REASON_EXPLANATIONS: dict[str, tuple[str, str]] = {
     OFFICE_RUNNING: (
-        "The corresponding Office application is running. Close it before saving this add-in.",
+        "The corresponding Office application is running. Close it before saving this file.",
         "Close the host application, then Retry.",
     ),
     PROCESS_PROBE_FAILED: (
@@ -73,7 +73,7 @@ REASON_EXPLANATIONS: dict[str, tuple[str, str]] = {
         "Clear the read-only flag, then Retry.",
     ),
     SOURCE_MISSING: (
-        "The original add-in file is missing.",
+        "The original file is missing.",
         "Use Save a Copy to keep the draft, or restore the original path.",
     ),
     SOURCE_UNSTABLE: (
@@ -117,7 +117,7 @@ REASON_EXPLANATIONS: dict[str, tuple[str, str]] = {
         "Inspect the candidate and original paths. Do not retry blindly.",
     ),
     RECOVERY_REQUIRED: (
-        "The add-in was replaced but final verification failed.",
+        "The file was replaced but final verification failed.",
         "Use Restore Backup or inspect the listed artifacts.",
     ),
     RECOVERY_WRITE_FAILED: (

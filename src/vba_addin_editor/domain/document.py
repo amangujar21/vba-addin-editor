@@ -6,10 +6,8 @@ import copy
 import uuid
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Literal
 
-HostKind = Literal["excel", "powerpoint"]
-Extension = Literal[".xlam", ".ppam", ".pptm"]
+from vba_addin_editor.domain.file_types import Extension, HostKind
 
 
 class ModuleDisplayKind:

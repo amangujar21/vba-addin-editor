@@ -419,7 +419,7 @@ class TabsMixin:
             extra = ""
             if self._live_host_running and not self._live_enabled():
                 extra = (
-                    f"\n\nClose {self._host_label} before saving this add-in. "
+                    f"\n\nClose {self._host_label} before saving this file. "
                     "Saving now will be blocked until that application is closed."
                 )
             choice = messagebox.askyesnocancel(

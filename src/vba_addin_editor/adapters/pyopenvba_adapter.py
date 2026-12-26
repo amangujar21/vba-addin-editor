@@ -31,6 +31,9 @@ Internals used and why (pinned pyopenvba==6.6.0):
 - ``PowerPointFile._read_only_formats``: emptied for ``.ppam`` (6.3.5 made it
   read only in pyOpenVBA; the add-in is the pptm container with another main
   content type).
+- ``VBAHostFile._project_formats`` / ``_project_added`` / ``_serialized_container``:
+  ``with_new_project`` gives an add-in without macros its first project, which
+  pyOpenVBA itself does for documents only.
 """
 
 from __future__ import annotations
@@ -49,7 +52,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from pyopenvba import ExcelFile, PowerPointFile
+from pyopenvba import ExcelFile, PowerPointFile, WordFile
 from pyopenvba._host import VBAHostFile
 from pyopenvba._oforms_records import Size, StoredString
 from pyopenvba._package_signature import without_signature
@@ -98,26 +101,20 @@ from vba_addin_editor.domain.document import (
     FormControlSnapshot,
     FormDesignSnapshot,
     FormStorage,
-    HostKind,
     LibraryReference,
     ModuleDisplayKind,
     ModuleDraft,
     ModuleSnapshot,
     ProjectSafetyInfo,
 )
+from vba_addin_editor.domain.file_types import (
+    SUPPORTED_EXTENSIONS,
+    UNSUPPORTED_MESSAGE,
+    FileType,
+    HostKind,
+    file_type,
+)
 from vba_addin_editor.domain.results import CandidateVerificationResult
-
-SUPPORTED_EXTENSIONS = (".xlam", ".ppam", ".pptm")
-_VBA_ENTRY = {
-    ".xlam": "xl/vbaProject.bin",
-    ".ppam": "ppt/vbaProject.bin",
-    ".pptm": "ppt/vbaProject.bin",
-}
-_HOST_PROCESS = {
-    ".xlam": "EXCEL.EXE",
-    ".ppam": "POWERPNT.EXE",
-    ".pptm": "POWERPNT.EXE",
-}
 
 
 class AdapterError(Exception):
@@ -126,6 +123,10 @@ class AdapterError(Exception):
     def __init__(self, message: str, details: dict[str, Any] | None = None) -> None:
         super().__init__(message)
         self.details = details or {}
+
+
+class NoProjectError(AdapterError):
+    """The file is sound but holds no macros yet: Office writes no VBA project until the first one."""
 
 
 class PPAMPowerPointFile(PowerPointFile):
@@ -144,33 +145,55 @@ class PPAMPowerPointFile(PowerPointFile):
 
 
 def _host_class(path: Path) -> type[VBAHostFile]:
-    suffix = path.suffix.lower()
-    if suffix == ".xlam":
+    host = host_kind_for(path)
+    if host == "excel":
         return ExcelFile
-    if suffix == ".ppam":
-        return PPAMPowerPointFile
-    if suffix == ".pptm":
-        return PowerPointFile
-    raise AdapterError("Only .xlam, .ppam, and .pptm files are supported.")
+    if host == "word":
+        return WordFile
+    return PPAMPowerPointFile if path.suffix.lower() == ".ppam" else PowerPointFile
 
 
 def blank_template_bytes(extension: str) -> bytes:
     """The Office-authored empty package a new file of ``extension`` starts from.
 
-    Excel's add-in template for .xlam; PowerPoint's macro-enabled presentation
-    for .pptm and .ppam (pyOpenVBA ships no .ppam template: the caller turns
-    the presentation into an add-in by its main part content type).
+    pyOpenVBA ships none for .ppam and .dotm: those start from the .pptm and
+    .docm, which the caller turns into an add-in by the main part's content type.
     """
-    suffix = extension.lower()
-    if suffix == ".xlam":
-        from pyopenvba._templates import EMPTY_XLAM_BYTES
+    from pyopenvba import _templates
 
-        return EMPTY_XLAM_BYTES
-    if suffix in (".ppam", ".pptm"):
-        from pyopenvba._templates import EMPTY_PPTM_BYTES
+    templates = {
+        ".xlam": _templates.EMPTY_XLAM_BYTES,
+        ".xlsm": _templates.EMPTY_XLSM_BYTES,
+        ".ppam": _templates.EMPTY_PPTM_BYTES,
+        ".pptm": _templates.EMPTY_PPTM_BYTES,
+        ".dotm": _templates.EMPTY_DOCM_BYTES,
+        ".docm": _templates.EMPTY_DOCM_BYTES,
+    }
+    try:
+        return templates[extension.lower()]
+    except KeyError:
+        raise AdapterError(UNSUPPORTED_MESSAGE) from None
 
-        return EMPTY_PPTM_BYTES
-    raise AdapterError("Only .xlam, .ppam, and .pptm files are supported.")
+
+def with_new_project(path: Path, data: bytes) -> bytes:
+    """The package ``data`` with the VBA project its application gives a first macro, and an empty Module1.
+
+    ``path`` only says what kind of file it is.
+    """
+    base = _host_class(path)
+    # pyOpenVBA does this for documents; an add-in is the same package under another main content type.
+    cls = type(f"FirstMacro{base.__name__}", (_InMemoryHost, base), {"_project_formats": base._zip_formats})
+    try:
+        with cls(path, data) as host:
+            host.add_vba_project().add_module("Module1", 'Attribute VB_Name = "Module1"\r\n')
+            host.save(_CAPTURE_ONLY)
+            assert host.saved_container is not None
+            return host.saved_container
+    except (VBAProjectError, UnsupportedFormatError, ValueError, KeyError) as exc:
+        raise AdapterError(
+            f"A VBA project could not be added to {path.name}. The file has not been changed.",
+            {"exception": repr(exc)},
+        ) from exc
 
 
 def write_code_addin(path: Path, code: str) -> None:
@@ -178,6 +201,23 @@ def write_code_addin(path: Path, code: str) -> None:
     with ExcelFile.create_new(path) as host:
         host.set_module("Module1", code)
         host.save()
+
+
+def has_macro(path: Path, module: str, macro: str) -> bool:
+    """Does the Word file at ``path`` hold a Sub ``macro`` in ``module``? True when it cannot be read.
+
+    Reads a file of the user's that Word has loaded, never one the editor wrote.
+    """
+    try:
+        with WordFile(path) as host:
+            if not host.has_vba_project():
+                return False
+            found = next((m for m in host.vba_project().modules if m.name.casefold() == module.casefold()), None)
+            return found is not None and bool(
+                re.search(rf"(?im)^[ \t]*(?:public[ \t]+)?(?:static[ \t]+)?sub[ \t]+{re.escape(macro)}\b", found.source)
+            )
+    except Exception:  # noqa: BLE001 - then it is not known to be free of it
+        return True
 
 
 # A destination save() can never write: its folder does not exist. The
@@ -192,6 +232,7 @@ class _InMemoryHost:
         self._preloaded = data
         self.saved_project: bytes | None = None
         self.saved_package_edits: dict[str, bytes | None] = {}
+        self.saved_container: bytes | None = None  # only when the save adds a project
         super().__init__(path)  # type: ignore[call-arg]
 
     def _open_zip(self) -> None:
@@ -208,6 +249,8 @@ class _InMemoryHost:
             return
         self.saved_project = new_cfb_bytes
         self.saved_package_edits = dict(package_edits)
+        if self._project_added:  # type: ignore[attr-defined]
+            self.saved_container = self._serialized_container(new_cfb_bytes, package_edits)  # type: ignore[attr-defined]
 
 
 _MEMORY_HOSTS: dict[type, type] = {}
@@ -357,20 +400,22 @@ def _module_source(cfb: CFB, module: Any, encoding: str, *, load: bool = True) -
 
 
 def vba_entry_for(path: Path) -> str:
-    return _VBA_ENTRY[path.suffix.lower()]
+    return _type_of(path).vba_entry
 
 
 def host_process_for(path: Path) -> str:
-    return _HOST_PROCESS[path.suffix.lower()]
+    return _type_of(path).exe
 
 
 def host_kind_for(path: Path) -> HostKind:
-    suffix = path.suffix.lower()
-    if suffix == ".xlam":
-        return "excel"
-    if suffix in {".ppam", ".pptm"}:
-        return "powerpoint"
-    raise AdapterError("Only .xlam, .ppam, and .pptm files are supported.")
+    return _type_of(path).host
+
+
+def _type_of(path: Path) -> FileType:
+    found = file_type(path)
+    if found is None:
+        raise AdapterError(UNSUPPORTED_MESSAGE)
+    return found
 
 
 def make_display_kind(pyopenvba_kind: str, *, is_new_app_class: bool = False) -> str:
@@ -508,29 +553,29 @@ class PyOpenVBAAdapter:
         path = Path(path)
         suffix = path.suffix.lower()
         if suffix not in SUPPORTED_EXTENSIONS:
-            raise AdapterError("Only .xlam, .ppam, and .pptm files are supported.")
+            raise AdapterError(UNSUPPORTED_MESSAGE)
         try:
             host = _open_host(path, data)
         except UnsupportedFormatError as exc:
-            raise AdapterError(
-                "Only .xlam, .ppam, and .pptm files are supported.", {"exception": repr(exc)}
-            ) from exc
+            raise AdapterError(UNSUPPORTED_MESSAGE, {"exception": repr(exc)}) from exc
         except VBAProjectError as exc:
             raise AdapterError(
-                "This add-in does not contain a readable VBA project. The file has not been changed.",
+                "This file does not contain a readable VBA project. The file has not been changed.",
                 {"exception": repr(exc)},
             ) from exc
         except Exception as exc:
             raise AdapterError(
-                "The Office add-in package appears damaged or is not a valid add-in file.",
+                "The Office package appears damaged or is not a valid Office file.",
                 {"exception": repr(exc)},
             ) from exc
         with host:
+            if not host.has_vba_project():
+                raise NoProjectError(f"{path.name} has no macros yet. The file has not been changed.")
             try:
                 project = host.vba_project()
             except Exception as exc:
                 raise AdapterError(
-                    "The VBA project inside this add-in could not be read.",
+                    "The VBA project inside this file could not be read.",
                     {"exception": repr(exc)},
                 ) from exc
             sig_present, sig_kinds = self.inspect_signature(host)
@@ -1435,7 +1480,7 @@ def _scratch_cfb() -> CFB:
     global _SCRATCH_PROJECT
     if _SCRATCH_PROJECT is None:
         with zipfile.ZipFile(io.BytesIO(blank_template_bytes(".xlam"))) as package:
-            _SCRATCH_PROJECT = package.read(_VBA_ENTRY[".xlam"])
+            _SCRATCH_PROJECT = package.read(vba_entry_for(Path("scratch.xlam")))
     return CFB.from_bytes(_SCRATCH_PROJECT)
 
 

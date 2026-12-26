@@ -96,7 +96,7 @@ def test_file_still_locked_after_close_reloads_the_old_file(work_xlam: Path):
     draft = DocumentService().open(work_xlam)
     edit_module1(draft)
     swap = FakeSwap(work_xlam)
-    service = make_service(exclusive_probe=lambda p: "Excel is using this add-in file.")
+    service = make_service(exclusive_probe=lambda p: "Excel is using this file.")
     service.lock_wait_seconds = 0
     result = service.save_addin(draft, swap=swap)
     assert result.kind == "blocked" and result.reason == "file_in_use"
@@ -135,7 +135,9 @@ def test_host_of():
     assert office_live.host_of(Path("a.XLAM")) == office_live.EXCEL
     assert office_live.host_of(Path("a.ppam")) == office_live.POWERPOINT
     assert office_live.host_of(Path("a.pptm")) == office_live.POWERPOINT
-    assert office_live.host_of(Path("a.xlsm")) is None
+    assert office_live.host_of(Path("a.xlsm")) == office_live.EXCEL
+    assert office_live.host_of(Path("a.docm")) == office_live.host_of(Path("a.dotm")) == office_live.WORD
+    assert office_live.host_of(Path("a.xlsx")) is None
 
 
 # -- "unsaved changes" that nobody made (Excel recompiling a reloaded add-in) --

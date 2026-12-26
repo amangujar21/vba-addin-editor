@@ -218,7 +218,7 @@ def test_a_copied_page_with_a_form_makes_both(draft):
 def test_a_form_pasted_on_its_own_takes_the_name_the_macro_uses(draft):
     plan = ps.plan_paste(draft, MACRO.replace("    LastRowOf", "    frmAsk.Show\n    LastRowOf"))
     (problem,) = ps.problems(draft, choose(plan))
-    assert problem == "frmAsk is not in this add-in yet. Paste the UserForm's code next."
+    assert problem == "frmAsk is not in this file yet. Paste the UserForm's code next."
     ps.apply_paste(draft, choose(plan))
     (form,) = ps.plan_paste(draft, FORM_CODE).pieces
     assert (form.kind, form.name, form.target_id) == (ps.FORM, "frmAsk", None)
@@ -448,7 +448,7 @@ def test_a_class_is_known_by_how_the_macro_uses_it(draft, style):
 
     # One after the other: the first paste says what is missing, the second fills it in.
     first = ps.plan_paste(draft, macro)
-    assert any("clsLedger is not in this add-in yet" in p for p in ps.problems(draft, choose(first)))
+    assert any("clsLedger is not in this file yet" in p for p in ps.problems(draft, choose(first)))
     paste(draft, macro)
     (second,) = ps.plan_paste(draft, code).pieces
     assert (second.kind, second.name) == (ps.CLASS, "clsLedger")

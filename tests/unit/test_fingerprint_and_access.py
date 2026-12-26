@@ -95,7 +95,7 @@ def test_in_use_message_names_the_program_holding_the_file(tmp_path: Path):
         probe = wfo.probe_exclusive_access(target)
         assert probe.reason == "file_in_use"
         assert "Another program" not in (probe.message or "")
-        assert "is using this add-in file" in (probe.message or "")
+        assert "is using this file" in (probe.message or "")
     finally:
         child.kill()
         child.wait()

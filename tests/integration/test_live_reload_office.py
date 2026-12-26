@@ -134,7 +134,8 @@ def _switch_to(hwnd: int) -> None:
     Office rebuilds a reloaded add-in's ribbon only once its window is active
     again; while the editor has the foreground the new tab is not there yet.
     Windows lets a process that is not in the foreground take it only after
-    input, hence the Alt tap when the plain call is refused.
+    input, hence the key tap when the plain call is refused: F24, which no program
+    uses (Alt would open the key tips of an Office that came forward after all).
     """
     import win32api
     import win32con
@@ -148,8 +149,8 @@ def _switch_to(hwnd: int) -> None:
             pass
         if win32gui.GetForegroundWindow() == hwnd:
             return
-        win32api.keybd_event(win32con.VK_MENU, 0, 0, 0)
-        win32api.keybd_event(win32con.VK_MENU, 0, win32con.KEYEVENTF_KEYUP, 0)
+        win32api.keybd_event(win32con.VK_F24, 0, 0, 0)
+        win32api.keybd_event(win32con.VK_F24, 0, win32con.KEYEVENTF_KEYUP, 0)
         time.sleep(0.2)
     assert win32gui.GetForegroundWindow() == hwnd, "could not bring Office to the front"
 
@@ -225,6 +226,7 @@ def _put_first(window: mw.MainWindow, control_id: str) -> None:
 def _save_live(
     window: mw.MainWindow, root, shown: list[str], host: str, *, in_place: bool = False
 ) -> float:
+    window._last_result = None  # the last save's must not pass for this one's
     started = time.perf_counter()
     window.save()
     root.update()
@@ -232,7 +234,7 @@ def _save_live(
     result = window._last_result
     assert result is not None and result.kind == "success", (result, shown)
     assert result.details.get("live_host") == host, result.details
-    assert result.details.get("live_reloaded") is True, result.details
+    assert result.details.get("live_reloaded") is True, (result.details.get("live_reload_error"), shown[-1:])
     assert bool(result.details.get("live_in_place")) is in_place, result.details
     assert f"{'updated' if in_place else 'reloaded'} in {host}" in window.status.cget("text")
     assert window.draft is not None and not window.draft.is_dirty()
@@ -253,19 +255,24 @@ def _run_until(call, expect, *, timeout: float = 20.0):
     return value
 
 
-def _rounds(window, root, ui, host, *, run, hwnd, work) -> list[float]:
-    """Both rounds of the live workflow; returns the two save times."""
+def _rounds(window, root, ui, host, *, run, hwnd, work, in_place: bool | None = None) -> list[float]:
+    """Both rounds of the live workflow; returns the two save times.
+
+    ``hwnd`` may be a function: a document that is opened again gets a new window.
+    """
+    in_place = host == "Excel" if in_place is None else in_place
+    front = hwnd if callable(hwnd) else lambda: hwnd
     times = []
     assert window.load_path(work)
     module = _add_macros(window, CODE_V1)
     _add_button(window, module, "btnLiveHello", "Live Hello", "LiveHello")
-    if host == "Excel":
+    if in_place:
         _prime(window)
-    times.append(_save_live(window, root, ui, host, in_place=host == "Excel"))
+    times.append(_save_live(window, root, ui, host, in_place=in_place))
 
-    pid = _pid(hwnd)
+    pid = _pid(front())
     assert _run_until(lambda: run("LiveProbe"), "v1") == "v1"
-    _switch_to(hwnd)
+    _switch_to(front())
     out = _ribbon_button(pid, "Live Hello", click=True)
     assert "CLICKED" in out, out
     assert _run_until(lambda: run("LiveClicks"), 1) == 1  # the click ran the new macro
@@ -274,13 +281,13 @@ def _rounds(window, root, ui, host, *, run, hwnd, work) -> list[float]:
     module = _add_macros(window, CODE_V2_EXTRA)
     _add_button(window, module, "btnLiveSecond", "Live Second", "LiveSecond")
     _put_first(window, "btnLiveSecond")
-    times.append(_save_live(window, root, ui, host, in_place=host == "Excel"))
+    times.append(_save_live(window, root, ui, host, in_place=in_place))
 
     assert _run_until(lambda: run("LiveProbe2"), "v2") == "v2"
-    _switch_to(hwnd)
+    _switch_to(front())
     out = _ribbon_button(pid, "Live Hello", click=False)
     assert "FOUND" in out, out
-    if host == "Excel":  # updated in place: the new tab the user was on is still selected
+    if in_place:  # updated in place: the new tab the user was on is still selected
         assert "WAS SELECTED" in out, out
     out = _ribbon_button(pid, "Live Second", click=True)
     assert "CLICKED" in out, out

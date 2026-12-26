@@ -124,7 +124,7 @@ class BackupService:
 
     def validate_backup(self, backup_path: Path, *, expected_ext: str) -> str | None:
         if backup_path.suffix.lower() != expected_ext.lower():
-            return "The backup file type does not match the open add-in."
+            return "The backup file type does not match the open file."
         try:
             self.adapter.open_snapshot(backup_path, paths.fingerprint(backup_path))
         except AdapterError as exc:
@@ -147,7 +147,7 @@ class BackupService:
             problems.append(f"The backup could not be read: {type(exc).__name__}")
             return BackupInspect(backup_path, "", 0, backup_path.suffix.lower(), problems)
         if current_path is not None and backup_path.suffix.lower() != current_path.suffix.lower():
-            problems.append("The backup file type does not match the open add-in.")
+            problems.append("The backup file type does not match the open file.")
         if paths.paths_are_same_file(backup_path, current_path) if current_path else False:
             problems.append("The selected backup is the current file.")
         catalog_match = next((rec for rec in self.list_records() if rec.sha256 == digest), None)
@@ -435,7 +435,7 @@ class BackupService:
         if current_path.suffix.lower() != backup_path.suffix.lower():
             return SaveResult.blocked(
                 "unsupported_extension",
-                "The backup file type does not match the open add-in.",
+                "The backup file type does not match the open file.",
                 stage=stage,
                 operation_type="restore",
                 details=details,

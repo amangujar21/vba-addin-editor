@@ -257,10 +257,12 @@ def _kind_of(header: str, mod: _Module, heading: str) -> tuple[str, bool]:
     said = {m.group(1).casefold() for m in _HINT_RE.finditer(mod.body) if m.start() < first}
     if "userform" in said or _FORM_HEADING_RE.search(heading) or any(n.startswith("userform_") for n in names):
         return FORM, True
-    if any(n.startswith(("workbook_", "worksheet_")) for n in names):
+    events = ("workbook_", "worksheet_", "document_")
+    if any(n.startswith(events) for n in names):
+        word = any(n.startswith("document_") for n in names)
         raise PasteError(
-            "This is code for ThisWorkbook or for a worksheet (it has "
-            f"{next(n for n, *_ in _procedures(mod) if n.casefold().startswith(('workbook_', 'worksheet_')))}"
+            f"This is code for {'ThisDocument' if word else 'ThisWorkbook or for a worksheet'} (it has "
+            f"{next(n for n, *_ in _procedures(mod) if n.casefold().startswith(events))}"
             "). Open that module in the Code view and paste it there."
         )
     words = {_word(t) for item in mod.items if item.kind != "proc" for t in _tokens(mod, item)}
@@ -1192,18 +1194,18 @@ def _missing(draft: DocumentDraft, project: _Project, module_ids: list[str]) -> 
     if calls:
         names = list(calls.values())
         verb = "is" if len(names) == 1 else "are"
-        out.append(f"{_listed(names)} {verb} used here but not found in this add-in. Check that the code is complete.")
+        out.append(f"{_listed(names)} {verb} used here but not found in this file. Check that the code is complete.")
     classes = [
         name for key, (name, _used) in _class_uses(mods).items()
         if key not in project.modules and key not in _LIBRARY_CLASSES
     ]
     if classes:
         verb, what = ("is", "that class module's") if len(classes) == 1 else ("are", "those class modules'")
-        out.append(f"{_listed(classes)} {verb} not in this add-in yet. Paste {what} code next.")
+        out.append(f"{_listed(classes)} {verb} not in this file yet. Paste {what} code next.")
     forms = _wanted_forms(mods, set(project.modules))
     if forms:
         verb = "is" if len(forms) == 1 else "are"
-        out.append(f"{_listed(forms)} {verb} not in this add-in yet. Paste the UserForm's code next.")
+        out.append(f"{_listed(forms)} {verb} not in this file yet. Paste the UserForm's code next.")
     return out
 
 

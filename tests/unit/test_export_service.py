@@ -217,7 +217,7 @@ def test_whole_tab_into_an_add_in_without_a_ribbon(tmp_path: Path):
     targets = ps.port_targets(target, tab)
     assert len(targets) == 1 and targets[0].new_ribbon
     assert "new ribbon" in targets[0].describe()
-    # A button goes in a new tab and group of this add-in, on a new ribbon.
+    # A button goes in a new tab and group of this file, on a new ribbon.
     button_targets = ps.port_targets(target, _control(source, "btnReport"))
     assert len(button_targets) == 1 and button_targets[0].new_tab and button_targets[0].new_group
     plan = ps.plan_export(source, target, [ps.ExportItem.of_control(tab, targets[0])], suffix="_P", check_references=False)
@@ -226,7 +226,7 @@ def test_whole_tab_into_an_add_in_without_a_ribbon(tmp_path: Path):
     assert ribbon is not None and ribbon.is_new
     assert '<tab id="tabSrc" label="Source (Plain)">' in ribbon.text and 'onAction="RunReport_P"' in ribbon.text
     assert plan.part_path == PART and ribbon.text[plan.element_offset :].startswith("<tab ")
-    assert any("A ribbon for this add-in" in s for s in plan.summary)
+    assert any("A ribbon for this file" in s for s in plan.summary)
     assert 'onLoad="RibbonLoaded_P"' in ribbon.text
     assert target.xml_part_by_path(PART) is None  # the target itself is untouched
     ps.apply_port(target, plan)

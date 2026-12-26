@@ -26,10 +26,12 @@ from vba_addin_editor.adapters.ooxml_package_adapter import (
     XML_EDITABLE_EXTENSIONS,
     OoxmlPackageAdapter,
     PackageError,
+    open_package,
 )
 from vba_addin_editor.adapters.pyopenvba_adapter import (
     AdapterError,
     PyOpenVBAAdapter,
+    with_new_project,
 )
 from vba_addin_editor.adapters.source_codec import CodePageError, validate_code_page
 from vba_addin_editor.domain.changes import ChangeSet, compute_changes
@@ -39,6 +41,7 @@ from vba_addin_editor.platform import office_live, paths
 from vba_addin_editor.platform import prescan as prescan_mod
 from vba_addin_editor.platform import windows_file_ops as wfo
 from vba_addin_editor.platform import windows_processes as wp
+from vba_addin_editor.platform.office_word import AutoMacros
 from vba_addin_editor.platform.session_store import sessions_root
 from vba_addin_editor.services import live_patch
 
@@ -55,7 +58,9 @@ class HostSwap(Protocol):
     when it closed the file and raises an exception carrying a user message
     when Office refused; ``reload`` runs after the commit whatever its outcome.
     A swap that can also update the add-in in place has ``can_patch``,
-    ``apply_patch``, ``primed`` and the arguments of ``reload`` (see there).
+    ``apply_patch``, ``primed`` and the arguments of ``reload`` (see there);
+    one for Word is told what the file runs by itself (``auto_macros``) and may
+    leave ``notes`` for the user.
     """
 
     label: str
@@ -122,9 +127,9 @@ class SaveService:
             "external_change": (
                 "The file changed on disk after you opened it. The draft was not overwritten."
             ),
-            "source_missing": "The original add-in file could not be found.",
-            "source_unstable": "The original add-in file changed while it was being read.",
-            "access_denied": "Windows denied access to the original add-in file.",
+            "source_missing": "The original file could not be found.",
+            "source_unstable": "The original file changed while it was being read.",
+            "access_denied": "Windows denied access to the original file.",
         }
         return SaveResult.blocked(status, messages.get(status), stage=stage)
 
@@ -348,7 +353,7 @@ class SaveService:
             label = probe.label or wp.corresponding_host_label(original)
             return SaveResult.blocked(
                 "office_running",
-                f"Close {label} before saving this add-in.",
+                f"Close {label} before saving this file.",
                 stage=stage,
             )
         return None
@@ -475,7 +480,7 @@ class SaveService:
             if staged is not None:
                 staged.discard()
             return SaveResult.error(
-                f"The original add-in file could not be read: {exc!r}", reason="build"
+                f"The original file could not be read: {exc!r}", reason="build"
             )
         if reference is None:
             if staged is not None:
@@ -570,6 +575,8 @@ class SaveService:
             )
             prescan_thread.start()
 
+        if hasattr(swap, "auto_macros") and draft.baseline.host_kind == "word":
+            swap.auto_macros = _auto_macros(draft)  # type: ignore[attr-defined]
         self._report(f"Closing {original.name} in {swap.label}")
         t0 = time.perf_counter()
         try:
@@ -649,6 +656,8 @@ class SaveService:
             result.details["live_reloaded"] = reload_error is None
             if reload_error is not None:
                 result.details["live_reload_error"] = reload_error
+            if getattr(swap, "notes", None):
+                result.details["live_notes"] = list(swap.notes)  # type: ignore[attr-defined]
         timings["total"] = round((time.perf_counter() - t_total) * 1000.0, 1)
         if result.kind == "success":
             result.details["timings_ms"] = timings
@@ -780,7 +789,7 @@ class SaveService:
         except OSError as exc:
             _discard(candidate)
             return SaveResult.error(
-                f"The original add-in file could not be inspected: {exc!r}", reason="build"
+                f"The original file could not be inspected: {exc!r}", reason="build"
             )
         try:
             commit_method = self._commit(original, candidate, backup)
@@ -884,6 +893,57 @@ class SaveService:
         draft.removed_parts[:] = []  # gone from it
         draft.added_references[:] = []  # declared in the project now
         draft.signed_save_confirmed = False
+
+    # -- a file without macros ---------------------------------------------
+
+    def add_project(self, path: Path, *, host_checked: bool = False) -> SaveResult:
+        """Give the file at ``path``, which has no VBA project, an empty one with a Module1.
+
+        Office writes no project into a macro-enabled file until its first macro,
+        and an editor of macros has nothing to open then. The file is replaced as
+        by a save. On success ``details["written"]`` is (bytes, fingerprint), so the
+        file can be opened without reading it back.
+        """
+        path = Path(path).resolve()
+        blocked = self.host_block(path, wait=self.lock_wait_seconds, host_checked=host_checked)
+        if blocked is not None:
+            return blocked
+        try:
+            data, fingerprint = paths.read_stable(path)
+            if self.package_adapter.inspect_package_signature(data).opc_signature_present:
+                return SaveResult.blocked(
+                    "package_signed", f"{path.name} has a package digital signature; adding macros would break it."
+                )
+            built = with_new_project(path, data)
+            made = self.adapter.open_snapshot(path, fingerprint, data=built)  # it reads as a file of its kind
+            with open_package(data) as before, open_package(built) as after:
+                lost = sorted(set(before.namelist()) - set(after.namelist()))
+        except (AdapterError, PackageError) as exc:
+            return SaveResult.error(str(exc), reason="build")
+        except (OSError, zipfile.BadZipFile) as exc:
+            return SaveResult.error(f"{path.name} could not be read: {exc!r}", reason="build")
+        if lost or not made.modules:
+            return SaveResult.candidate_failed((f"Parts would be lost: {lost}",), None)
+        candidate = paths.candidate_path_for(path)
+        backup = paths.backup_path_for(path) if self.auto_backup else None
+        try:
+            wfo.write_verified(candidate, built)
+            if not paths.fingerprint_matches(path, fingerprint):
+                _discard(candidate)
+                return SaveResult.blocked("external_change", f"{path.name} changed while it was being read. Try again.")
+            identity, original_identity = paths.file_identity(candidate), paths.file_identity(path)
+            self._commit(path, candidate, backup)
+        except wfo.FileOpsError as exc:  # what is left is kept: it may be the only copy
+            return SaveResult.error(f"{path.name} could not be replaced: {exc}", reason="commit_failed")
+        except OSError as exc:
+            _discard(candidate)
+            return SaveResult.error(f"{path.name} could not be written: {exc}", reason="build")
+        problems = self._verify_commit(path, built, identity, backup, data, original_identity)
+        if problems:
+            return SaveResult.recovery_required(backup, problems)
+        result = SaveResult.success(backup, path)
+        result.details["written"] = (built, paths.written_fingerprint(built, path))
+        return result
 
     # -- Save a Copy (original plan 47; XML plan 12.14) -------------------
 
@@ -1117,6 +1177,14 @@ def _keep_failed(candidate: Path, data: bytes) -> Path | None:
     except OSError:
         return None
     return keep
+
+
+def _auto_macros(draft: DocumentDraft) -> tuple[AutoMacros, AutoMacros]:
+    """What a Word file runs by itself: as Word has it loaded, and as saved."""
+    return (
+        AutoMacros.of([(m.original_name, m.body, m.pyopenvba_kind == "standard") for m in draft.baseline.modules]),
+        AutoMacros.of([(m.current_name, m.body, m.pyopenvba_kind == "standard") for m in draft.final_module_state()]),
+    )
 
 
 def _discard(path: Path) -> None:

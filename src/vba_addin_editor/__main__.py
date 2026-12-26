@@ -109,9 +109,9 @@ def self_roundtrip(path: Path) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="VBAAddinEditor",
-        description="Edit VBA source inside Office VBA files (.xlam/.ppam/.pptm).",
+        description="Edit VBA source inside Office VBA files (Excel, Word and PowerPoint).",
     )
-    parser.add_argument("file", nargs="?", help="Office VBA file (.xlam/.ppam/.pptm) to open")
+    parser.add_argument("file", nargs="?", help="Office VBA file (.xlam .xlsm .ppam .pptm .dotm .docm) to open")
     parser.add_argument("--self-test", metavar="ADDIN", help="headless open+parse+validate")
     parser.add_argument("--self-roundtrip", metavar="ADDIN", help="headless edit-candidate round-trip on a copy")
     parser.add_argument("--version-json", action="store_true", help="print machine-readable build identity")

@@ -139,7 +139,7 @@ class FormDesigner(Ground):
             bar, text="Import…", style="EditorText.TButton", command=window.import_userform, takefocus=False
         )
         self.import_btn.pack(side="right", padx=px(0, 4))
-        Tooltip(self.import_btn, "Copy a UserForm, layout and code, from another add-in")
+        Tooltip(self.import_btn, "Copy a UserForm, layout and code, from another file")
 
         self.hint = ttk.Label(
             main,
@@ -215,7 +215,7 @@ class FormDesigner(Ground):
             "",
             actions=(
                 ("New UserForm…", window.new_userform, True),
-                ("Import from another add-in…", window.import_userform, False),
+                ("Import from another file…", window.import_userform, False),
             ),
         )
         self.apply_palette()
@@ -298,7 +298,7 @@ class FormDesigner(Ground):
             self.heading.config(text="This project has no UserForms. Use + or Import… to add one.")
             self.empty.note.config(
                 text=f"{draft.baseline.path.name} has no UserForms. Start a new one, or copy one "
-                "with its layout and code from another add-in."
+                "with its layout and code from another file."
             )
             self.empty.cover(self)
             self._show_inspector()

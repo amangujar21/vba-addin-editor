@@ -841,7 +841,7 @@ class RibbonButtonsDialog:
 
 
 class ImportControlDialog:
-    """Pick a ribbon control of another add-in, where it goes here, and preview the import.
+    """Pick a ribbon control of another file, where it goes here, and preview the import.
 
     ``plan`` is called as plan(control, target, suffix, group_label) -> PortPlan
     each time the choice changes; the dialog itself never edits anything.
@@ -868,7 +868,7 @@ class ImportControlDialog:
         self.plan: port_service.PortPlan | None = None
         self.result: port_service.PortPlan | None = None
         self._pending: str | None = None
-        win = self.win = theme.dialog(root, "Import Button from Another Add-in", (860, 640))
+        win = self.win = theme.dialog(root, "Import Button from Another File", (860, 640))
         frame = ttk.Frame(win, padding=px(20, 16, 20, 16))
         frame.columnconfigure(1, weight=1)
 
@@ -913,7 +913,7 @@ class ImportControlDialog:
         ttk.Entry(suffix_row, textvariable=self.suffix_var, width=24).pack(side="left")
         ttk.Label(
             suffix_row,
-            text="added to the button's macros, and to any name this add-in already uses",
+            text="added to the button's macros, and to any name this file already uses",
             style="Muted.TLabel",
         ).pack(side="left", padx=px(8))
         self.suffix_var.trace_add("write", lambda *_a: self._schedule())
@@ -973,7 +973,7 @@ class ImportControlDialog:
         elif target is None:
             self.plan = None
             text = (
-                f"This add-in's ribbon has no place a {control.element} can go "
+                f"This file's ribbon has no place a {control.element} can go "
                 "(it needs a custom group, menu or tab)."
             )
         else:

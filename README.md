@@ -1,14 +1,22 @@
 # VBA Add-in Editor
 
-Edit VBA source inside installed Excel `.xlam` and PowerPoint `.ppam` add-ins,
-and PowerPoint `.pptm` presentations — directly, in place, without the VBA
-IDE, and without reinstalling the add-in. For `.xlam`/`.ppam`/`.pptm`, existing XML
-package parts (`.xml`, `.rels`, `[Content_Types].xml`) can be edited too.
+Edit VBA source inside Excel, PowerPoint and Word files — directly, in place,
+without the VBA IDE, and without reinstalling an add-in. Existing XML package
+parts (`.xml`, `.rels`, `[Content_Types].xml`) can be edited too.
+
+| | Add-in | Document |
+|---|---|---|
+| Excel | `.xlam` | `.xlsm` |
+| PowerPoint | `.ppam` | `.pptm` |
+| Word | `.dotm` (a template loaded as an add-in) | `.docm` |
+
+"Add-in" below means any of these files unless a paragraph says otherwise;
+**Workbooks, presentations and Word files** has what is different about them.
 
 VBA Add-in Editor safely patches the VBA project inside the actual installed
 add-in file, verifies the edited add-in before replacing anything, keeps a
-backup (unless you turn that off), and keeps the same path. If Excel or
-PowerPoint has the add-in loaded, Save closes just that add-in there, replaces
+backup (unless you turn that off), and keeps the same path. If Excel,
+PowerPoint or Word has the add-in loaded, Save closes just that add-in there, replaces
 the file and loads it again, so new macros and buttons are usable straight
 away without restarting Office (see **Saving while Office is open** below).
 
@@ -18,9 +26,8 @@ away without restarting Office (see **Saving while Office is open** below).
    When Office has it loaded, Save reloads it there (below). When Office runs
    without it, Save goes ahead as long as no program holds the file. With
    **Settings → Save While Office Is Open** off, or when Office cannot be asked
-   (pywin32 missing, Office not responding), the old rule applies: close Excel
-   for `.xlam`, or PowerPoint for `.ppam`/`.pptm`; the unrelated host never
-   blocks saving. If the file is held (by Office, or still shutting down, or
+   (pywin32 missing, Office not responding), the old rule applies: close the
+   program the file belongs to; the others never block saving. If the file is held (by Office, or still shutting down, or
    by another program), the editor first gives a briefly held file
    (antivirus, cloud sync, indexing) a few seconds, and names the program
    holding it when Windows can tell. Otherwise it offers to wait: a bar shows
@@ -38,8 +45,8 @@ away without restarting Office (see **Saving while Office is open** below).
    locked for rename/delete. The switch at the top left picks one of four views
    (Ctrl+1–4): **Code** (modules and the procedures of the open module),
    **Ribbon** (the ribbon designer, below), **Forms** (the UserForm designer,
-   below) and **XML** (the existing package parts of a
-   `.xlam`/`.ppam`/`.pptm`, edited as text).
+   below) and **XML** (the existing package parts of the
+   file, edited as text).
 3. **Save** (Ctrl+S) reviews the current draft, verifies the original has not
    changed, builds a verified candidate, and atomically replaces the original,
    keeping the old file as a same-folder backup. The button itself says how
@@ -82,12 +89,12 @@ away without restarting Office (see **Saving while Office is open** below).
    Every command is in the menu at the top left (F10, or Alt with a menu's
    first letter) and in **Search** (Ctrl+K), which also finds modules and
    procedures by name.
-8. **File → New Add-in…** (Ctrl+N) makes a new, empty `.xlam`, `.ppam` or
-   `.pptm` (pick the type in the file dialog) and opens it. It starts from the
-   blank file Excel or PowerPoint itself writes (shipped inside pyOpenVBA):
+8. **File → New File…** (Ctrl+N) makes a new, empty file of any of
+   the six types (pick it in the file dialog) and opens it. It starts from the
+   blank file Office itself writes (shipped inside pyOpenVBA):
    `ThisWorkbook`, `Sheet1` and an empty `Module1` for Excel, an empty
-   `Module1` for PowerPoint. A `.ppam` is that PowerPoint presentation with its
-   main part typed as an add-in. The form that follows offers a ribbon tab with
+   `Module1` for PowerPoint, `ThisDocument` and `Module1` for Word. An add-in is
+   that same file with its main part typed as an add-in. The form that follows offers a ribbon tab with
    one group for your buttons (**No Ribbon** skips it); the ribbon is an
    unsaved edit until **Save File**. An existing file is never replaced.
 
@@ -153,15 +160,15 @@ that off); files that no longer exist are skipped.
 
 ## Copying between add-ins
 
-**File → Copy to Another Add-in…** copies from the add-in you are in into
+**File → Copy to Another File…** copies from the add-in you are in into
 another open tab, or into a file it then opens in a new tab. **File → Copy
-from Another Add-in…** does the reverse, from an open tab or from a file that
-is only read. The same dialog opens from **Export Macro to Another Add-in…**
+from Another File…** does the reverse, from an open tab or from a file that
+is only read. The same dialog opens from **Export Macro to Another File…**
 (right-click a procedure in the outline, or a button or menu in the Ribbon
-view), **Module → Copy Module to Another Add-in…** and the **Ribbon** menu,
+view), **Module → Copy Module to Another File…** and the **Ribbon** menu,
 with what you clicked already ticked; dragging a procedure, a module or a
 ribbon control onto another add-in's tab opens it too. **Export Everything to
-Another Add-in…** (File menu, Ribbon menu, or right-click empty space in the
+Another File…** (File menu, Ribbon menu, or right-click empty space in the
 Ribbon view) opens it with the whole add-in ticked.
 
 The dialog fits any screen, from a small laptop at 150 % up. On the left is
@@ -274,7 +281,7 @@ scale. On the right are the properties of the selected control (or the form).
 - **+** (or **Module → Add UserForm…**) adds an empty form.
 
 **Copy a UserForm from another add-in** (**Import…** in the view, or **Module
-→ Import UserForm from Another Add-in…**). Pick an `.xlam`, `.ppam` or `.pptm`
+→ Import UserForm from Another File…**). Pick a file
 and one of its forms. The form is copied without going through `.frm`/`.frx`
 files: its designer storage inside `vbaProject.bin` is copied byte for byte.
 Every control, property, font and picture arrives exactly as Office wrote it.
@@ -424,8 +431,8 @@ For files with ribbon XML (`customUI/customUI.xml` or `customUI14.xml`):
   relationship type); opening such a file offers to repair them, as does
   **Ribbon → Repair Custom Icons**. Mind the picture's licence when you share
   the add-in.
-- **Import Button from Another Add-in** — **Ribbon → Import Button from
-  Another Add-in…**, then pick another `.xlam`/`.ppam`/`.pptm`. It is only
+- **Import Button from Another File** — **Ribbon → Import Button from
+  Another File…**, then pick another file. It is only
   read (it may stay loaded in Office). Choose one of its buttons (or toggles,
   menus, whole groups…), and choose where it goes in this file: a group,
   menu or tab of yours, or a new group on one of your tabs. The preview lists
@@ -549,7 +556,7 @@ decompress modules that have not changed. The folder can be deleted at any time.
   storage would be orphaned); a form added in this session can be renamed
   until it is saved. A deleted form's name cannot be reused until the deletion
   is saved. Folder import never deletes a UserForm.
-- **Import Button** and **Copy to Another Add-in** follow calls lexically (no VBA compiler): a macro whose
+- **Import Button** and **Copy to Another File** follow calls lexically (no VBA compiler): a macro whose
   name is only built at run time (`Application.Run "Do" & n`) is not found,
   and library references are reported but not added. Sheets, names and other
   workbook content of the other add-in are never copied.
@@ -577,7 +584,7 @@ decompress modules that have not changed. The folder can be deleted at any time.
 
 Office keeps a loaded add-in's file locked, and builds an add-in's ribbon only
 when it loads it. So when you save an add-in that Excel or PowerPoint has
-loaded (**Settings → Save While Office Is Open (Reload the Add-in)**, on by
+loaded (**Settings → Save While Office Is Open (Reload the File)**, on by
 default), the editor:
 
 1. builds and verifies the edited file while the add-in stays loaded;
@@ -657,6 +664,43 @@ that much longer.
 - This uses COM through pywin32 (bundled in the release executable), and
   only on Save. Everything else in the editor stays offline and Office-free.
 
+## Workbooks, presentations and Word files
+
+- **A file without macros.** Office puts no VBA project into a `.xlsm`, `.docm`
+  and so on until its first macro. Opening one offers to add an empty `Module1`;
+  that changes the file at once (with a backup, unless that is off).
+- **What you have not saved in Office is kept.** When the open workbook,
+  presentation or document has unsaved changes, Save asks: **Yes** has Office
+  save them first and puts your edits on top, **No** discards them, **Cancel**
+  does nothing. What only Office changed (a new sheet, slide, module) needs no
+  decision; you are asked only where both sides changed the same thing.
+- **You stay where you were.** Office closes the file and opens it again: the
+  sheet, selection and scroll position, the slide or the place of the cursor
+  come back. The file's own Undo list in Office does not.
+- A presentation that is being shown as a slide show is not saved; end the show.
+- A file opened **from OneDrive or SharePoint** in Office is saved there, not on
+  your disk: close it in Office first.
+- **Excel**: a `.xlsm` is always closed and reopened; updating in place is for
+  `.xlam` only.
+- **Word add-ins** (`.dotm`): Save unticks the add-in under Templates and
+  Add-ins, replaces the file and ticks it again. Documents based on the template
+  are given Normal for that moment and stay open and unsaved as they are.
+  `Normal.dotm` itself cannot be saved while Word runs.
+- **Office Tab**: this third-party add-in sometimes crashes Word when a document
+  is closed and opened again by another program, which is what saving an open
+  `.docm` does. If it is running and other documents have unsaved changes, Save
+  names them and asks before it touches Word. The saved file is not affected.
+- **Word's Auto macros**: Word does not run `AutoOpen`, `AutoClose`, `AutoExec`
+  and `AutoExit` for another program, so the editor runs them. If another loaded
+  template has a macro of the same module and name, Word cannot tell them apart:
+  it is not run, and the editor says so.
+- **Copying between programs**: startup code goes along where both programs run
+  it by itself (`ThisDocument` events between Word files, `ThisWorkbook` events
+  between Excel files). Otherwise you are told that it will not run.
+- **Deleting code**: macros run by the document itself count as used: buttons
+  and shapes on a sheet, actions on a slide, Word's `MACROBUTTON` fields and
+  keyboard shortcuts, and Word macros that replace a command (`FileSave`).
+
 ## Development
 
 ```powershell
@@ -696,6 +740,10 @@ saves while the add-in stays loaded. It asks Office to run the new macro, and
 finds the new button on Office's ribbon by its label with UI Automation
 (`scripts/ribbon_click.ps1`) and clicks it, which runs its macro. A second
 round adds another macro and button the same way.
+
+`tests/integration/test_live_file_types.py` does the same for `.xlsm`, `.pptm`,
+`.docm` and `.dotm`, with unsaved work in Office, files Office saved without a
+macro, and new files of every type. Word needs no access to its VBA project.
 
 UserForms have their own live gate. `python scripts/make_office_fixtures.py`
 has Excel and PowerPoint author the fixtures (Excel needs "Trust access to the

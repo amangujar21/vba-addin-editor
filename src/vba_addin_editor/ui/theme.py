@@ -115,7 +115,10 @@ DARK = Palette(
     number="#dfb572",
     xml_tag="#86aef7",
     xml_attr="#86c9c0",
-    file_colors=((".xlam", "#6cc495"), (".ppam", "#e99a70"), (".pptm", "#e58c8c")),
+    file_colors=(
+        (".xlam", "#6cc495"), (".xlsm", "#a3c76d"), (".ppam", "#e99a70"), (".pptm", "#e58c8c"),
+        (".dotm", "#7fb0ef"), (".docm", "#a5a8f0"),
+    ),
 )
 
 LIGHT = Palette(
@@ -160,7 +163,10 @@ LIGHT = Palette(
     number="#96580a",
     xml_tag="#2459c7",
     xml_attr="#1d6f67",
-    file_colors=((".xlam", "#23764a"), (".ppam", "#a5481f"), (".pptm", "#a43a3a")),
+    file_colors=(
+        (".xlam", "#23764a"), (".xlsm", "#55701a"), (".ppam", "#a5481f"), (".pptm", "#a43a3a"),
+        (".dotm", "#2458a6"), (".docm", "#4d4fa8"),
+    ),
 )
 
 PALETTES = {"dark": DARK, "light": LIGHT}

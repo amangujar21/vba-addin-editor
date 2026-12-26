@@ -26,9 +26,10 @@ from vba_addin_editor.domain.document import (
     XmlPartDraft,
     XmlPartSnapshot,
 )
+from vba_addin_editor.domain.file_types import SUPPORTED_EXTENSIONS
 from vba_addin_editor.domain.results import CandidateVerificationResult
 
-XML_EDITABLE_EXTENSIONS = {".xlam", ".ppam", ".pptm"}
+XML_EDITABLE_EXTENSIONS = frozenset(SUPPORTED_EXTENSIONS)
 XML_PART_SUFFIXES = {".xml", ".rels"}
 CONTENT_TYPES_NAME = "[Content_Types].xml"
 

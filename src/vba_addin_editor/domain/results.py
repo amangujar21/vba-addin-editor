@@ -149,7 +149,7 @@ class SaveResult:
             reason="candidate_failed",
             problems=problems,
             candidate_path=candidate,
-            message="The edited copy failed verification. Your original add-in was not changed.",
+            message="The edited copy failed verification. Your original file was not changed.",
             stage="verify",
             retryable=False,
         )
@@ -161,7 +161,7 @@ class SaveResult:
             reason="recovery_required",
             backup_path=backup,
             problems=problems,
-            message="The add-in was replaced but final verification failed. Use Restore Backup.",
+            message="The file was replaced but final verification failed. Use Restore Backup.",
             stage="post_commit",
             retryable=False,
         )

@@ -48,12 +48,31 @@ function Wait-For([scriptblock]$probe) {
     return $null
 }
 
-$byPid = New-Object System.Windows.Automation.PropertyCondition($ae::ProcessIdProperty, $ProcessId)
+# Not through the desktop's own element: it asks every window there is, and one of a
+# program that has died never answers.
+Add-Type -Name Windows -Namespace Native -MemberDefinition @'
+public delegate bool Visit(IntPtr window, IntPtr extra);
+[DllImport("user32.dll")] static extern bool EnumWindows(Visit visit, IntPtr extra);
+[DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
+[DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+public static IntPtr[] Of(uint process) {
+    var found = new System.Collections.Generic.List<IntPtr>();
+    EnumWindows((window, extra) => {
+        uint owner; GetWindowThreadProcessId(window, out owner);
+        if (owner == process && IsWindowVisible(window)) found.Add(window);
+        return true;
+    }, IntPtr.Zero);
+    return found.ToArray();
+}
+'@
+function Get-OfficeWindows {
+    foreach ($h in [Native.Windows]::Of($ProcessId)) { try { $ae::FromHandle($h) } catch { } }
+}
 
 # Office can have several top-level windows (a dialog, a second document);
 # look in each for the tab.
 function Find-InWindows([string]$name, $controlType) {
-    foreach ($w in $ae::RootElement.FindAll($tree::Children, $byPid)) {
+    foreach ($w in Get-OfficeWindows) {
         $hit = Find-Named $w $name $controlType
         if ($hit) { return @($w, $hit) }
     }
@@ -61,7 +80,7 @@ function Find-InWindows([string]$name, $controlType) {
 }
 
 function Describe-Windows {
-    foreach ($w in $ae::RootElement.FindAll($tree::Children, $byPid)) {
+    foreach ($w in Get-OfficeWindows) {
         Write-Output ("  window [" + $w.Current.Name + "] class=" + $w.Current.ClassName)
         $isTab = New-Object System.Windows.Automation.PropertyCondition(
             $ae::ControlTypeProperty, [System.Windows.Automation.ControlType]::TabItem)
@@ -82,7 +101,7 @@ $found[1].GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pa
 function Find-Doing([string]$name, $pattern) {
     # An open menu is a window of its own, and Office gives its items various control types.
     $byName = New-Object System.Windows.Automation.PropertyCondition($ae::NameProperty, $name)
-    foreach ($w in $ae::RootElement.FindAll($tree::Children, $byPid)) {
+    foreach ($w in Get-OfficeWindows) {
         try {
             foreach ($e in $w.FindAll($tree::Descendants, $byName)) {
                 $can = $null

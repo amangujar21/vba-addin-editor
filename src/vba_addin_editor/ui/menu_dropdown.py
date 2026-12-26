@@ -587,7 +587,7 @@ class MenuDropdown:
         menu.add_command(label="Show in Designer", command=lambda: self._on_context("show"))
         menu.add_separator()
         menu.add_command(
-            label="Export Macro to Another Add-in…", command=lambda: self._on_context("export")
+            label="Export Macro to Another File…", command=lambda: self._on_context("export")
         )
         menu.add_separator()
         menu.add_command(label="Delete", command=lambda: self._on_context("delete"))

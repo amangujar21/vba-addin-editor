@@ -2,7 +2,7 @@
 
 A UserForm Excel made (``tests/fixtures/xlam/FormSource.xlam``: a frame,
 a MultiPage, pictures, code that calls another module) is copied into
-Office-authored add-ins (.xlam, .ppam, .pptm) and edited, then saved through
+Office-authored add-ins (every format) and edited, then saved through
 the real pipeline. Each test checks the result at the parser level. With
 ``VBAAE_LIVE_OFFICE=1`` it also loads the saved file in real Excel or
 PowerPoint (``scripts/office_check.py``) and checks what Office reports for
@@ -38,6 +38,9 @@ TARGETS = [
     pytest.param(FIXTURES / "xlam" / "RealAddin.xlam", id="xlam"),
     pytest.param(FIXTURES / "ppam" / "RealAddin.ppam", id="ppam"),
     pytest.param(FIXTURES / "pptm" / "RealPresentation.pptm", id="pptm"),
+    pytest.param(FIXTURES / "xlsm" / "RealWorkbook.xlsm", id="xlsm"),
+    pytest.param(FIXTURES / "docm" / "RealDocument.docm", id="docm"),
+    pytest.param(FIXTURES / "dotm" / "RealTemplate.dotm", id="dotm"),
 ]
 OFFICE = os.environ.get("VBAAE_LIVE_OFFICE") == "1"
 

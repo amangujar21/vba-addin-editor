@@ -2,6 +2,16 @@
 
 Detailed map of the code, moved out of `CLAUDE.md` to keep it short. `CLAUDE.md` keeps the commands, the invariants and a summary of each layer.
 
+## File types and documents
+
+`domain/file_types.py` is the one table of what the editor opens (extension, program, dialog name, main part's content type, add-in or document); everything else asks it. An add-in (`.xlam`, `.ppam`, `.dotm`) and a document (`.xlsm`, `.pptm`, `.docm`) differ in:
+
+- **Unsaved content.** `_holds_unsaved(document=True)` counts any change (`Saved`), because typing in a cell or adding a slide leaves `VBProject.Saved` True. `MainWindow._save_over_unsaved_document` asks; Yes = `office_live.save_in_office`, then the ordinary external-change route (`_adopt_external_changes`), so `ConflictService` must not ask about what only Office touched: parts and modules it added or removed are taken over, and `[Content_Types].xml` / `_rels/.rels`, which Office writes anew at every save and a first ribbon adds to, are merged by entry (`_merge_package_list`).
+- **The view.** `_View` keeps sheet, selection, scroll, slide, front workbook. A workbook is *not* reopened with `ScreenUpdating` off: Excel then builds its ribbon tabs only once the user has gone to another window and back.
+- **No project.** `open_snapshot` raises `NoProjectError`; `SaveService.add_project` writes `with_new_project`'s bytes through the ordinary commit.
+
+`platform/office_word.py` holds Word's side (`WordHold`): a file can be open, loaded as an add-in and be the template of open documents at once. Each is let go of and given back in steps struck off when done, because `_retry` runs the whole again when Word is busy. pywin32 reports a refusal during a name lookup as `AttributeError`; `office_live.is_busy` knows both. Word runs `Document_…` events through COM but never `Auto…` macros, hence `AutoMacros`; `Application.Run` cannot name a template, hence `_also_answers`. `AddIns.Add` leaves a permanent entry in the user's list: tests delete theirs. `services/document_macros.py` finds macros a document runs without code or ribbon, for `removal_service`.
+
 ## Layers
 
 Layers under `src/vba_addin_editor/`:

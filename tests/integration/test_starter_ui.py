@@ -1,4 +1,4 @@
-"""File → New Add-in and Ribbon → Create Ribbon in the GUI."""
+"""File → New File and Ribbon → Create Ribbon in the GUI."""
 
 from __future__ import annotations
 

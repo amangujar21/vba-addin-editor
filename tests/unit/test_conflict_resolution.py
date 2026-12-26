@@ -153,3 +153,100 @@ def test_commit_adopts_external_baseline(work_xlam: Path, tmp_path: Path):
     assert not session.conflicts_pending
     m1 = next(m for m in session.draft.modules if m.current_name == "Module1")
     assert "V2" in m1.body
+
+
+def _office_saved_too(tmp_path: Path):
+    """The first ribbon and a macro here; a slide, a module and a rewritten package there."""
+    import re
+    import zipfile
+
+    from test_file_types import _add, _new, _save
+
+    from vba_addin_editor.services import starter_service as ss
+
+    path = tmp_path / "Deck.pptm"
+    _new(path)
+    session = SessionService(session_root=tmp_path / "sessions").open(path)
+    ss.add_starter_ribbon(session.draft, ss.StarterRibbonSpec("Mine", "Tools"))
+    session.draft.find_current("Module1").body = "Sub Here()\nEnd Sub\n"
+    session.bump()
+
+    theirs = _new(tmp_path / "Theirs.pptm")
+    _add(theirs, "AddedThere", "Sub There()\nEnd Sub\n")
+    _save(theirs)
+    rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/custom-properties"
+    with zipfile.ZipFile(tmp_path / "Theirs.pptm") as old, zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as new:
+        for info in old.infolist():
+            text = old.read(info.filename)
+            if info.filename == "_rels/.rels":  # its own order, and an id the ribbon's entry has too
+                entries = re.findall(r"<Relationship\b[^>]*/>", text.decode())
+                mine = session.draft.xml_part_by_path("_rels/.rels").text
+                taken = re.search(r'Id="([^"]+)"[^>]*customUI|customUI[^>]*Id="([^"]+)"', mine)
+                own = taken.group(1) or taken.group(2)
+                entries.append(f'<Relationship Id="{own}" Type="{rel}" Target="docProps/custom.xml"/>')
+                body = "".join(reversed(entries))
+                ns = "http://schemas.openxmlformats.org/package/2006/relationships"
+                text = f'<?xml version="1.0"?>\n<Relationships xmlns="{ns}">{body}</Relationships>'.encode()
+            elif info.filename == "[Content_Types].xml":
+                text = text.replace(b"</Types>", b'<Override PartName="/docProps/custom.xml" ContentType="application/x"/></Types>')
+            new.writestr(info.filename, text)
+        new.writestr("docProps/custom.xml", "<Properties/>")
+        new.writestr("ppt/slides/slide77.xml", "<sld/>")
+    return path, session
+
+
+def test_what_only_office_added_needs_no_choice(tmp_path: Path):
+    path, session = _office_saved_too(tmp_path)
+    external, digest, err = ConflictService().snapshot_external(path)
+    assert external is not None and err is None
+    service = ConflictService()
+    proposal = service.compare(session, external)
+    assert [i.target_id for i in proposal.items if i.requires_choice] == []
+    merged = service.apply(session, proposal, external, live_external_hash=digest)
+    assert merged.find_current("AddedThere") is not None and "Here" in merged.find_current("Module1").body
+    assert "Mine" in merged.xml_part_by_path("customUI/customUI14.xml").text
+    assert merged.xml_part_by_path("ppt/slides/slide77.xml") is not None
+    rels = merged.xml_part_by_path("_rels/.rels").text
+    ids = [part.split('"', 1)[0] for part in rels.split(' Id="')[1:]]
+    assert "docProps/custom.xml" in rels and "customUI/customUI14.xml" in rels and len(ids) == len(set(ids))
+    assert "/docProps/custom.xml" in merged.xml_part_by_path("[Content_Types].xml").text
+
+    from helpers import make_service
+
+    from vba_addin_editor.services.document_service import DocumentService
+
+    assert make_service().save_addin(merged).kind == "success"
+    saved = DocumentService().open(path)
+    assert "Mine" in saved.xml_part_by_path("customUI/customUI14.xml").text
+    assert saved.find_current("AddedThere") is not None
+
+
+def test_the_same_new_name_on_both_sides_still_asks(tmp_path: Path):
+    from test_file_types import _add
+
+    path, session = _office_saved_too(tmp_path)
+    _add(session.draft, "AddedThere", "Sub Mine()\nEnd Sub\n")
+    session.bump()
+    external, _digest, _err = ConflictService().snapshot_external(path)
+    proposal = ConflictService().compare(session, external)
+    assert {i.structural for i in proposal.items if i.requires_choice} == {"external_add", "name_collision"}
+
+
+def test_a_part_office_removed_only_asks_when_it_was_edited_here(tmp_path: Path):
+    path, session = _office_saved_too(tmp_path)
+    gone = "docProps/app.xml"
+    if session.draft.xml_part_by_path(gone) is None:
+        gone = next(p.path for p in session.draft.xml_parts if "theme" in p.path.lower() and p.path.endswith(".xml"))
+    import zipfile
+
+    with zipfile.ZipFile(path) as old:
+        parts = {i.filename: old.read(i) for i in old.infolist() if i.filename != gone}
+    with zipfile.ZipFile(path, "w") as new:
+        for name, data in parts.items():
+            new.writestr(name, data)
+    external, _digest, _err = ConflictService().snapshot_external(path)
+    service = ConflictService()
+    assert not [i for i in service.compare(session, external).items if i.requires_choice]
+    session.draft.xml_part_by_path(gone).text += "<!-- mine -->"
+    session.bump()
+    assert [i.target_id for i in service.compare(session, external).items if i.requires_choice] == [gone]

@@ -147,8 +147,8 @@ def test_no_ribbon_in_target_gets_a_new_tab(window, tmp_path: Path):
     source = window.active_tab.draft
     dialog = _dialog(window, source, plain, preselect=[_key(source, "btnReport")])
     preview = _shown(dialog)
-    assert "A new group on a new tab of this add-in (on a new ribbon)" in preview
-    assert "A ribbon for this add-in" in preview
+    assert "A new group on a new tab of this file (on a new ribbon)" in preview
+    assert "A ribbon for this file" in preview
     assert dialog.plan is not None and dialog.plan.ok
     ribbon = dialog.plan.draft.xml_part_by_path(PART).text
     assert '<tab id="tabPlain" label="Plain">' in ribbon and 'onAction="RunReport_Ribbon"' in ribbon
@@ -267,9 +267,9 @@ def test_right_click_a_ribbon_button_exports_its_macro(window, monkeypatch):
     element = next(e for e in designer.elements if e.attr("id") == "btnReport")
     menu = designer.prepare_context_menu(f"e{element.index}")
     entries = _menu_entries(menu)
-    assert menu.entrycget(entries["Export Macro to Another Add-in…"], "state") == "normal"
-    assert menu.entrycget(entries["Export Everything to Another Add-in…"], "state") == "normal"
-    menu.invoke(entries["Export Macro to Another Add-in…"])
+    assert menu.entrycget(entries["Export Macro to Another File…"], "state") == "normal"
+    assert menu.entrycget(entries["Export Everything to Another File…"], "state") == "normal"
+    menu.invoke(entries["Export Macro to Another File…"])
 
     dialog = dialogs[-1]
     assert dialog.checked == [_key(source_tab.draft, "btnReport")]
@@ -289,7 +289,7 @@ def test_export_everything_from_the_ribbon_view_then_save(window, monkeypatch):
     monkeypatch.setattr(mw, "choose", lambda *_a, **_k: 0)
     window._show_view(1)
     menu = window.ribbon_designer.prepare_context_menu("")
-    menu.invoke(_menu_entries(menu)["Export Everything to Another Add-in…"])
+    menu.invoke(_menu_entries(menu)["Export Everything to Another File…"])
 
     dialog = dialogs[-1]
     source = source_tab.draft
@@ -328,7 +328,7 @@ def test_menu_entry_of_a_drop_down_exports_it(window, monkeypatch):
     assert designer.export_control(item)
     assert seen == [[f"c:{PART}@{item.start}"]]
     entries = _menu_entries(designer.dropdown.context_menu)
-    assert "Export Macro to Another Add-in…" in entries
+    assert "Export Macro to Another File…" in entries
 
 
 def test_startup_row_copies_workbook_events(window, tmp_path: Path):

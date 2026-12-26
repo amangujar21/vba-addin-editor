@@ -60,8 +60,8 @@ def test_create_never_replaces_an_existing_file(tmp_path: Path):
         ss.create_blank_file(path)
     assert path.read_bytes() == b"keep me"
     with pytest.raises(ss.StarterError, match="Only"):
-        ss.create_blank_file(tmp_path / "Book.xlsm")
-    assert not (tmp_path / "Book.xlsm").exists()
+        ss.create_blank_file(tmp_path / "Book.xlsx")
+    assert not (tmp_path / "Book.xlsx").exists()
 
 
 @pytest.mark.parametrize("extension", [".xlam", ".ppam", ".pptm"])

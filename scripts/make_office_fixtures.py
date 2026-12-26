@@ -1,7 +1,7 @@
-"""Have real Excel and PowerPoint author the live-gate fixtures (Windows, Office installed).
+"""Have real Excel, PowerPoint and Word author the live-gate fixtures (Windows, Office installed).
 
 Usage:
-    python scripts/make_office_fixtures.py [--excel] [--powerpoint]
+    python scripts/make_office_fixtures.py [--excel] [--powerpoint] [--word]
 
 Writes, under tests/fixtures/ (gitignored, never committed):
 
@@ -12,12 +12,15 @@ Writes, under tests/fixtures/ (gitignored, never committed):
                                  calls FormHelpers
     ppam/RealAddin.ppam          PowerPoint, the same three modules
     pptm/RealPresentation.pptm   PowerPoint, the same three modules
+    xlsm/RealWorkbook.xlsm       Excel, the same three modules, 41 in cell A1
+    docm/RealDocument.docm       Word, the same three modules and a line of text
+    dotm/RealTemplate.dotm       Word, the same
 
 Excel builds its files through the VBA project object model ("Trust access to
-the VBA project object model" must be on for Excel). PowerPoint needs no such
-access: pyOpenVBA writes a presentation with the modules, and PowerPoint opens
-it and saves it again as .ppam and .pptm, so PowerPoint authors both packages
-and their VBA projects. Office runs as a separate, hidden instance.
+the VBA project object model" must be on for Excel). PowerPoint and Word
+need no such access: pyOpenVBA writes a file with the modules, and the program
+opens it and saves it again in each format, so Office authors the packages and
+their VBA projects. Office runs as a separate, hidden instance.
 """
 
 from __future__ import annotations
@@ -119,6 +122,18 @@ def make_excel(scratch: Path) -> list[Path]:
         made.append(target)
 
         book = app.Workbooks.Add()
+        for name, code in MODULES.items():
+            module = book.VBProject.VBComponents.Add(1)
+            module.Name = name
+            module.CodeModule.AddFromString(code)
+        book.Worksheets(1).Range("A1").Value = 41
+        target = FIXTURES / "xlsm" / "RealWorkbook.xlsm"
+        _replace(target)
+        book.SaveAs(str(target), FileFormat=52)  # xlOpenXMLWorkbookMacroEnabled
+        book.Close(False)
+        made.append(target)
+
+        book = app.Workbooks.Add()
         project = book.VBProject
         helpers = project.VBComponents.Add(1)
         helpers.Name = "FormHelpers"
@@ -204,9 +219,42 @@ def make_powerpoint(scratch: Path) -> list[Path]:
     return made
 
 
+def make_word(scratch: Path) -> list[Path]:
+    import win32com.client as com
+    from pyopenvba import WordFile
+
+    seed = scratch / "Seed.docm"
+    with WordFile.create_new(seed) as host:
+        project = host.vba_project()
+        for name, code in MODULES.items():
+            project.add_module(name, _crlf(code))
+        host.save()
+
+    app = com.DispatchEx("Word.Application")
+    made: list[Path] = []
+    try:
+        app.DisplayAlerts = 0
+        app.AutomationSecurity = 1
+        doc = app.Documents.Open(str(seed), AddToRecentFiles=False, Visible=False)
+        doc.Content.Text = "A line of text."
+        for target, file_format in (
+            (FIXTURES / "docm" / "RealDocument.docm", 13),  # wdFormatXMLDocumentMacroEnabled
+            (FIXTURES / "dotm" / "RealTemplate.dotm", 15),  # wdFormatXMLTemplateMacroEnabled
+        ):
+            _replace(target)
+            doc.SaveAs2(str(target), FileFormat=file_format, AddToRecentFiles=False)
+            made.append(target)
+        doc.Close(0)
+    finally:
+        app.NormalTemplate.Saved = True  # never write the user's Normal.dotm
+        app.Quit(0)
+    return made
+
+
 def main(argv: list[str]) -> int:
     want_excel = "--excel" in argv or not argv
     want_powerpoint = "--powerpoint" in argv or not argv
+    want_word = "--word" in argv or not argv
     import pythoncom
 
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -216,6 +264,7 @@ def main(argv: list[str]) -> int:
         print("Close PowerPoint first: it runs one instance, which this script would quit.")
         return 1
     excel_before, ppt_before = live_pids("EXCEL.EXE"), live_pids("POWERPNT.EXE")
+    word_before = live_pids("WINWORD.EXE")
     pythoncom.CoInitialize()
     scratch = Path(tempfile.mkdtemp(prefix="vbaae-fixtures-"))
     try:
@@ -224,10 +273,13 @@ def main(argv: list[str]) -> int:
             made += make_excel(scratch)
         if want_powerpoint:
             made += make_powerpoint(scratch)
+        if want_word:
+            made += make_word(scratch)
     finally:
         pythoncom.CoUninitialize()
         stop_new("EXCEL.EXE", excel_before)
         stop_new("POWERPNT.EXE", ppt_before)
+        stop_new("WINWORD.EXE", word_before)
         shutil.rmtree(scratch, ignore_errors=True)
     for path in made:
         print(f"wrote {path.relative_to(ROOT)}  ({path.stat().st_size:,} bytes)")

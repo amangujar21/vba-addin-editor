@@ -110,7 +110,7 @@ class RibbonDrag:
         if not moving or source is None:
             return False
         designer = self.designer
-        if designer.app.tab_strip.tab_at(*at) is not None:  # another add-in: copy it there
+        if designer.app.tab_strip.tab_at(*at) is not None:  # another file: copy it there
             return bool(designer.app.drop_on_tab(*at, designer.export_keys([source])))
         if landing is None:
             designer._show_selection()  # the drawing may show another tab

@@ -45,7 +45,7 @@ def ttk_style_lookup(root, style: str, option: str) -> str:
 
 
 def test_status_bar_and_banner_are_packed_ahead_of_the_tabs(window):
-    window._set_banner("Close Excel before saving this add-in.")
+    window._set_banner("Close Excel before saving this file.")
     order = window.root.pack_slaves()
     tabs = order.index(window.editor_notebook)
     assert order.index(window.header) < order.index(window.banner) < tabs

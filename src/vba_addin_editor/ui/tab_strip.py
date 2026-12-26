@@ -153,7 +153,7 @@ class TabStrip(tk.Frame):
         self.new_btn.bind("<Button-1>", lambda _e: self.on_new())
         self.new_btn.bind("<Enter>", lambda _e: self.new_btn.configure(foreground=theme.palette().text), add=True)
         self.new_btn.bind("<Leave>", lambda _e: self.new_btn.configure(foreground=theme.palette().faint), add=True)
-        Tooltip(self.new_btn, "Open another add-in   Ctrl+O")
+        Tooltip(self.new_btn, "Open another file   Ctrl+O")
         self.bind("<Configure>", lambda _e: self._fit(), add=True)
         self.chips: dict[str, _Chip] = {}
         self.order: list[str] = []

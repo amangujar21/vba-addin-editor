@@ -676,7 +676,7 @@ class RibbonDesigner(Ground):
         add.add_command(label="Group", command=lambda: self.add_control("group"))
         add.add_command(label="Separator", command=lambda: self.add_control("separator"))
         add.add_separator()
-        add.add_command(label="Import from Another Add-in…", command=app.import_ribbon_control)
+        add.add_command(label="Import from Another File…", command=app.import_ribbon_control)
         group_add = self.group_add_menu = tk.Menu(self, tearoff=0)
         group_add.add_command(label="Button for a Macro…", command=lambda: self._group_add("macro"))
         group_add.add_command(label="Menu", command=lambda: self._group_add("menu"))
@@ -696,9 +696,9 @@ class RibbonDesigner(Ground):
         menu.add_command(label="Paste Icon from Clipboard", command=self.set_icon_from_clipboard)
         menu.add_command(label="Icon from File…", command=self.set_icon_from_file)
         menu.add_separator()
-        menu.add_command(label="Export Macro to Another Add-in…", command=app.export_ribbon_selection)
+        menu.add_command(label="Export Macro to Another File…", command=app.export_ribbon_selection)
         menu.add_command(
-            label="Export Everything to Another Add-in…", command=lambda: app.export_everything()
+            label="Export Everything to Another File…", command=lambda: app.export_everything()
         )
         menu.add_command(label="Edit XML", command=self.show_xml)
         menu.add_command(label="Delete", accelerator="Del", command=self.delete_selected)
@@ -1970,7 +1970,7 @@ class RibbonDesigner(Ground):
         return keys
 
     def export_control(self, element: rs.RibbonElement) -> bool:
-        """Copy ``element`` and the macros behind it into another add-in."""
+        """Copy ``element`` and the macros behind it into another file."""
         return self.app.export_to(preselect=self.export_keys([element]))
 
     # -- right-click ------------------------------------------------------------------------
@@ -1993,7 +1993,7 @@ class RibbonDesigner(Ground):
             "Icon from File…": single is not None and rs.local_name(single.name) in rs.IMAGE_ELEMENTS,
             "Delete": bool(chosen),
             "Delete with Its Code…": bool(chosen),
-            "Export Macro to Another Add-in…": bool(chosen),
+            "Export Macro to Another File…": bool(chosen),
         }
         menu = self.context_menu
         for index in range((menu.index("end") or 0) + 1):
@@ -2079,7 +2079,7 @@ class RibbonDesigner(Ground):
             self.tree.configure(cursor="fleur")
         x_root, y_root = getattr(event, "x_root", None), getattr(event, "y_root", None)
         if x_root is not None and self.app.drag_over_tabs(x_root, y_root):
-            self._show_drop(None)  # over another add-in's tab: dropping copies it there
+            self._show_drop(None)  # over another file's tab: dropping copies it there
             return
         if x_root is not None and y_root is not None and event.x >= self.tree.winfo_width():
             element = self._element_of(drag["iid"])  # out of the list, to the drawing

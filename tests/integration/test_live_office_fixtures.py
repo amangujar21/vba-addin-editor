@@ -11,6 +11,7 @@ test here skips, so `pytest tests` stays green on machines without fixtures:
 
     tests/fixtures/xlam/RealAddin.xlam
     tests/fixtures/ppam/RealAddin.ppam
+    ... and one for each other format: see scripts/make_office_fixtures.py
 
 Fixture content contract (plan §4.1):
     ModuleKeep   - standard module, must survive untouched
@@ -45,6 +46,10 @@ LIVE_PARAMS = [
     pytest.param(
         FIXTURES / "ppam" / "RealAddin.ppam", "powerpoint", id="ppam-live"
     ),
+    pytest.param(FIXTURES / "xlsm" / "RealWorkbook.xlsm", "excel", id="xlsm-live"),
+    pytest.param(FIXTURES / "pptm" / "RealPresentation.pptm", "powerpoint", id="pptm-live"),
+    pytest.param(FIXTURES / "docm" / "RealDocument.docm", "word", id="docm-live"),
+    pytest.param(FIXTURES / "dotm" / "RealTemplate.dotm", "word", id="dotm-live"),
 ]
 
 

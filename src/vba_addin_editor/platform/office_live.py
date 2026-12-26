@@ -1,4 +1,4 @@
-"""Live reload: save an add-in while Excel or PowerPoint has it loaded.
+"""Live reload: save a file while Excel, PowerPoint or Word has it open or loaded.
 
 Office keeps a loaded add-in open with a sharing lock, so the file cannot be
 replaced while it is loaded. Office also builds an add-in's ribbon only when
@@ -21,6 +21,11 @@ saves behave as before: close Office first).
   ``AddIn.Loaded = False`` until it is removed from ``AddIns``, so unload =
   unload + remove and reload = add + load, restoring ``Registered`` and
   ``AutoLoad``. A ``.pptm`` is closed and opened again with a window.
+- Word: see ``platform.office_word``.
+
+A workbook, document or presentation (``file_types.is_document``) is the user's
+own work, not only code: anything unsaved in it counts (``_holds_unsaved``), it is
+never primed, and it comes back at the place where the user was.
 
 COM objects belong to the thread that made them: create, use and drop a
 ``HostSwap`` on one thread (the save worker); ``locate`` is self-contained.
@@ -50,10 +55,13 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import unquote
 from xml.sax.saxutils import quoteattr, unescape
 
+from vba_addin_editor.domain.file_types import HOST_LABELS, file_type, is_document
 from vba_addin_editor.platform import paths
 from vba_addin_editor.platform import windows_file_ops as wfo
+from vba_addin_editor.platform.office_word import AutoMacros, WordHold, hold_of
 
 if TYPE_CHECKING:
     from vba_addin_editor.domain.document import LibraryReference
@@ -62,9 +70,9 @@ if TYPE_CHECKING:
 
 EXCEL = "excel"
 POWERPOINT = "powerpoint"
+WORD = "word"
 
-_HOST_OF = {".xlam": EXCEL, ".ppam": POWERPOINT, ".pptm": POWERPOINT}
-_LABEL = {EXCEL: "Excel", POWERPOINT: "PowerPoint"}
+_LABEL = HOST_LABELS
 
 # Office refuses calls while a cell is being edited or a modal dialog is up.
 _RPC_E_CALL_REJECTED = -2147418111
@@ -102,7 +110,8 @@ def available() -> bool:
 
 
 def host_of(path: Path) -> str | None:
-    return _HOST_OF.get(path.suffix.lower())
+    found = file_type(path)
+    return found.host if found is not None else None
 
 
 @dataclass(frozen=True)
@@ -113,6 +122,7 @@ class LiveState:
     loaded: bool
     unsaved: bool = False  # Office holds changes to it that were never saved
     error: str | None = None  # COM failed: nothing can be said about the file
+    at_risk: tuple[str, ...] = ()  # other documents a crash of Word would take along (``WordHold.at_risk``)
 
     @property
     def label(self) -> str:
@@ -133,6 +143,17 @@ def _com_error_code(exc: BaseException) -> int | None:
     return code if isinstance(code, int) else None
 
 
+def is_busy(exc: BaseException) -> bool:
+    """Did Office only ask to be called again later?
+
+    pywin32 looks names up in Office too, and makes "no such name" of a refusal
+    then: ``AttributeError: Word.Application.ActiveWindow``.
+    """
+    if isinstance(exc, AttributeError):
+        return "object has no attribute" not in str(exc)  # that one is Python's own
+    return _com_error_code(exc) in _BUSY
+
+
 def _retry(call: Callable[[], Any], *, what: str, label: str, wait: float = BUSY_WAIT_SECONDS) -> Any:
     """Run one COM call, retrying while Office says it is busy."""
     import pywintypes
@@ -141,11 +162,14 @@ def _retry(call: Callable[[], Any], *, what: str, label: str, wait: float = BUSY
     while True:
         try:
             return call()
-        except pywintypes.com_error as exc:
-            if _com_error_code(exc) in _BUSY and time.monotonic() < deadline:
+        except (pywintypes.com_error, AttributeError) as exc:
+            busy = is_busy(exc)
+            if busy and time.monotonic() < deadline:
                 time.sleep(0.25)
                 continue
-            if _com_error_code(exc) in _BUSY:
+            if busy and isinstance(exc, AttributeError):  # refused, or gone: pywin32 does not say which
+                raise LiveHostError(f"{label} did not answer, so it could not {what}.") from exc
+            if busy:
                 raise LiveHostError(
                     f"{label} is busy (a cell is being edited or a dialog is open), "
                     f"so it could not {what}."
@@ -241,9 +265,16 @@ def user_in_excel() -> bool:
 
 
 def _excel_workbook(path: Path, pause: _Pause | None = None) -> Any | None:
-    """The open Excel workbook for ``path`` from the ROT, or None. Never opens anything.
+    """The open Excel workbook for ``path``; with ``pause``, its Excel is held (see ``_Pause``) first."""
+    return _registered(path, "Microsoft Excel", pause)
 
-    With ``pause``, its Excel is held (see ``_Pause``) before anything else is asked of it.
+
+def _registered(path: Path, program: str, pause: _Pause | None = None) -> Any | None:
+    """What ``program`` has registered under ``path`` in the ROT, or None. Never opens anything.
+
+    A file opened from OneDrive or SharePoint is registered by its web address,
+    and saves go there: replacing the local copy underneath would be undone by
+    the next sync, so that is an error to be told about.
     """
     import pythoncom
     import win32com.client.dynamic as dyn
@@ -256,6 +287,8 @@ def _excel_workbook(path: Path, pause: _Pause | None = None) -> Any | None:
             name = moniker.GetDisplayName(ctx, None)
         except pythoncom.com_error:
             continue
+        if name and _is_cloud_copy(name, path):
+            raise LiveHostError(f"{path.name} is open from OneDrive or SharePoint. Close it there first.")
         if not name or name.startswith("!") or not _same(name, path):
             continue
         try:
@@ -263,17 +296,27 @@ def _excel_workbook(path: Path, pause: _Pause | None = None) -> Any | None:
             if pause is not None:
                 pause.begin(raw)
             book = dyn.Dispatch(raw)
-            # Only an Excel workbook has these; anything else registered under
+            # Only an Office file has these; anything else registered under
             # the path (another program) is not ours to close.
-            if str(book.Application.Name).startswith("Microsoft Excel") and _same(book.FullName, path):
+            if str(book.Application.Name).startswith(program) and _same(book.FullName, path):
                 return book
-        except Exception:  # noqa: BLE001, S112 - not an Excel workbook
+        except Exception:  # noqa: BLE001, S112 - not a file of that program
             continue
     return None
 
 
-def _holds_unsaved(book: Any) -> bool:
+def _is_cloud_copy(name: str, path: Path) -> bool:
+    return name.lower().startswith(("http://", "https://")) and (
+        unquote(name).rsplit("/", 1)[-1].casefold() == path.name.casefold()
+    )
+
+
+def _holds_unsaved(book: Any, *, document: bool = False) -> bool:
     """Does Office hold changes to ``book`` (a workbook or presentation) that a reload would lose?
+
+    ``document``: it is the user's own workbook or presentation. Then any change
+    counts: a typed cell or a new slide leaves the VBA project's flag alone.
+    For an add-in only its code does:
 
     ``Saved`` goes False for much more than VBA edits: Excel
     recompiling a project whose compiled cache the editor invalidated, an
@@ -284,6 +327,8 @@ def _holds_unsaved(book: Any) -> bool:
     """
     if bool(book.Saved):
         return False
+    if document:
+        return True
     try:
         project_saved = bool(book.VBProject.Saved)
     except Exception:  # noqa: BLE001 - access to the VBA project not trusted
@@ -313,11 +358,60 @@ def _powerpoint_item(app: Any, path: Path) -> Any | None:
     items = app.AddIns if path.suffix.lower() == ".ppam" else app.Presentations
     for i in range(1, int(items.Count) + 1):
         item = items.Item(i)
+        if _is_cloud_copy(str(item.FullName), path):
+            raise LiveHostError(f"{path.name} is open from OneDrive or SharePoint. Close it there first.")
         if _same(str(item.FullName), path):
             if path.suffix.lower() == ".ppam" and not int(item.Loaded):
                 return None  # listed, not loaded: it does not hold the file
             return item
     return None
+
+
+def _word_hold(path: Path) -> WordHold | None:
+    """How a running Word holds ``path``, or None. Raises for the template Word cannot let go of."""
+    item = _registered(path, "Microsoft Word")
+    if item is None:
+        return None
+    app = item.Application
+    if _same(str(app.NormalTemplate.FullName), path):
+        raise LiveHostError(f"Word keeps {path.name}, its own template, open for as long as it runs.")
+    return hold_of(app, path)
+
+
+def save_in_office(path: Path) -> None:
+    """Have Office save what it holds unsaved of ``path``. Raises LiveHostError when it cannot.
+
+    The file then has changed under the draft, which is rebased onto it.
+    """
+    import pythoncom
+
+    host = host_of(path)
+    label = _LABEL.get(host or "", "Office")
+
+    def find() -> Any | None:
+        if host == EXCEL:
+            return _excel_workbook(path)
+        if host == WORD:
+            return _word_hold(path)
+        app = _powerpoint_app()
+        return _powerpoint_item(app, path) if app is not None else None
+
+    def save(item: Any) -> None:
+        if host == WORD:
+            item.save()
+            return
+        with _setting(item.Application, "DisplayAlerts", False) if host == EXCEL else contextlib.nullcontext():
+            item.Save()
+
+    pythoncom.CoInitialize()
+    try:
+        item = _retry(find, what=f"find {path.name}", label=label)
+        if item is None:
+            raise LiveHostError(f"{path.name} is no longer open in {label}.")
+        _retry(lambda: save(item), what=f"save {path.name}", label=label)
+        item = None
+    finally:
+        pythoncom.CoUninitialize()
 
 
 def _with_com(work: Callable[[], LiveState], host: str) -> LiveState:
@@ -354,20 +448,95 @@ def locate(path: Path) -> LiveState:
                 book = _excel_workbook(path, pause)
                 if book is None:
                     return LiveState(host, loaded=False)
-                unsaved = _retry(lambda: _holds_unsaved(book), what="report on the add-in", label="Excel")
+                unsaved = _retry(
+                    lambda: _holds_unsaved(book, document=is_document(path)), what="report on the file", label="Excel"
+                )
                 return LiveState(host, loaded=True, unsaved=unsaved)
             finally:
                 pause.end()
+        if host == WORD:
+            hold = _retry(lambda: _word_hold(path), what="list its files", label="Word")
+            if hold is None:
+                return LiveState(host, loaded=False)
+            unsaved = _retry(hold.unsaved, what="report on the file", label="Word")
+            at_risk = _retry(hold.at_risk, what="list its documents", label="Word")
+            return LiveState(host, loaded=True, unsaved=unsaved, at_risk=at_risk)
         app = _powerpoint_app()
         if app is None:
             return LiveState(host, loaded=False)
         item = _retry(lambda: _powerpoint_item(app, path), what="list its add-ins", label="PowerPoint")
         if item is None:
             return LiveState(host, loaded=False)
-        unsaved = path.suffix.lower() == ".pptm" and _holds_unsaved(item)
+        unsaved = is_document(path) and _holds_unsaved(item, document=True)
         return LiveState(host, loaded=True, unsaved=unsaved)
 
     return _with_com(work, host)
+
+
+@dataclass
+class _View:
+    """Where the user was in a workbook or presentation, to open it there again."""
+
+    read_only: bool = False
+    visible: bool = True
+    sheet: str = ""
+    cells: str = ""
+    row: int = 1
+    column: int = 1
+    front: str = ""  # the workbook in front, when it is another one
+    place: int = 0  # PowerPoint: the slide shown
+
+    def show_excel(self, app: Any, book: Any) -> None:
+        def show() -> None:
+            if not self.visible:
+                book.Windows(1).Visible = False
+            elif self.sheet:
+                book.Activate()
+                book.Sheets(self.sheet).Activate()
+                if self.cells:
+                    book.Sheets(self.sheet).Range(self.cells).Select()
+                app.ActiveWindow.ScrollRow, app.ActiveWindow.ScrollColumn = self.row, self.column
+            if self.front:
+                app.Workbooks(self.front).Activate()
+
+        _nicety(show)  # without it the workbook just starts where it was saved
+
+
+def _nicety(work: Callable[[], None]) -> None:
+    """Do it when Office lets us, however busy it is just now; go on without it otherwise."""
+    with contextlib.suppress(Exception):
+        _retry(work, what="show the file as it was", label="Office")
+
+
+def _excel_view(app: Any, book: Any) -> _View:
+    view = _View()
+
+    def look() -> None:
+        view.read_only = bool(book.ReadOnly)
+        active = app.ActiveWorkbook
+        if active is not None and str(active.Name) != str(book.Name):
+            view.front = str(active.Name)
+        window = book.Windows(1)
+        view.visible = bool(window.Visible)
+        view.sheet = str(book.ActiveSheet.Name)
+        view.row, view.column = int(window.ScrollRow), int(window.ScrollColumn)
+        view.cells = str(window.RangeSelection.Address)
+
+    _nicety(look)
+    return view
+
+
+def _powerpoint_view(presentation: Any) -> _View:
+    view = _View()
+
+    def look() -> None:
+        view.read_only = bool(int(presentation.ReadOnly))
+        view.visible = int(presentation.Windows.Count) > 0
+        if view.visible:
+            view.place = int(presentation.Windows(1).View.Slide.SlideIndex)
+
+    _nicety(look)
+    return view
 
 
 def _marker(book: Any) -> str | None:
@@ -755,6 +924,12 @@ class HostSwap:
         self._book: Any = None  # the workbook can_patch found, for apply_patch
         self.can_prime = False  # Excel lets the editor change the add-in's code
         self.primed = False  # reload() left it ready for apply_patch
+        self.document = is_document(path)
+        self._view: _View | None = None  # where the user was in the document closed
+        self._word: WordHold | None = None
+        # Word only: the macros that run by themselves, in the file as it was and as saved.
+        self.auto_macros: tuple[AutoMacros, AutoMacros] = (AutoMacros(), AutoMacros())
+        self.notes: list[str] = []  # what the user should know, though the save stands
 
     # -- COM lifetime -----------------------------------------------------
 
@@ -784,6 +959,8 @@ class HostSwap:
             done = self._unload_excel()
         elif self.host == POWERPOINT:
             done = self._unload_powerpoint()
+        elif self.host == WORD:
+            done = self._unload_word()
         else:
             done = False
         if done:
@@ -807,7 +984,9 @@ class HostSwap:
             if self.host == EXCEL and token is not None and self.can_prime:
                 self._reload_excel_primed(token, package, overlay)
             elif self.host == EXCEL:
-                self._reload_excel()
+                self._reload_excel(read_only=self._view is not None and self._view.read_only)
+            elif self.host == WORD:
+                self._reload_word()
             else:
                 self._reload_powerpoint()
         finally:
@@ -867,18 +1046,27 @@ class HostSwap:
         if book is None:
             return False
         label = self.label
-        unsaved = _retry(lambda: _holds_unsaved(book), what="report on the add-in", label=label)
+        unsaved = _retry(
+            lambda: _holds_unsaved(book, document=self.document), what="report on the file", label=label
+        )
         if unsaved and not self.discard_unsaved:
             raise LiveHostError(
-                f"Excel holds unsaved changes to {self.path.name} (edits in the VBA "
-                "editor?). Save or discard them in Excel first."
+                f"Excel holds unsaved changes to {self.path.name}"
+                + (". " if self.document else " (edits in the VBA editor?). ")
+                + "Save or discard them in Excel first."
             )
         self._app = _retry(lambda: book.Application, what="report on the add-in", label=label)
         try:
             self.can_prime = int(book.VBProject.Protection) == 0
         except Exception:  # noqa: BLE001 - access to the VBA project not trusted
             self.can_prime = False
-        self._suspend_excel_ui(self._app)
+        if self.document:
+            self._view = _excel_view(self._app, book)
+        else:
+            # Not for a workbook the user sees: opened with ScreenUpdating off, its ribbon
+            # tabs stay away until the user goes to another window and back, and turning
+            # calculation on again after it was opened makes it count as changed.
+            self._suspend_excel_ui(self._app)
         try:
             token = _marker(book)
             if token is not None:
@@ -977,6 +1165,8 @@ class HostSwap:
                     self.primed = bool(book.ReadOnly)
                 except Exception:  # noqa: BLE001 - loaded; later saves reload it
                     self.primed = False
+            if self._view is not None:
+                self._view.show_excel(app, book)
             _mark_clean(book, True)
         finally:
             self._restore_excel_ui()
@@ -1145,10 +1335,13 @@ class HostSwap:
                     pass
                 raise
             return True
-        if _holds_unsaved(item) and not self.discard_unsaved:
+        if _holds_unsaved(item, document=True) and not self.discard_unsaved:
             raise LiveHostError(
                 f"PowerPoint holds unsaved changes to {self.path.name}. Save or discard them first."
             )
+        if any(_same(str(show.Presentation.FullName), self.path) for show in app.SlideShowWindows):
+            raise LiveHostError(f"{self.path.name} is being shown as a slide show. End the show first.")
+        self._view = _powerpoint_view(item)
         if not int(item.Saved):
             item.Saved = -1  # discard: Close would otherwise ask
         _retry(lambda: item.Close(), what=f"close {self.path.name}", label=label)
@@ -1169,8 +1362,46 @@ class HostSwap:
                     pass
             return
         presentation = _retry(
-            lambda: app.Presentations.Open(str(self.path), ReadOnly=0, Untitled=0, WithWindow=-1),
+            lambda: app.Presentations.Open(
+                str(self.path),
+                ReadOnly=-1 if self._view is not None and self._view.read_only else 0,
+                Untitled=0,
+                WithWindow=0 if self._view is not None and not self._view.visible else -1,
+            ),
             what=f"reopen {self.path.name}",
             label=label,
         )
+        if self._view is not None and self._view.place:
+            place = self._view.place
+            _nicety(lambda: presentation.Windows(1).View.GotoSlide(place))
         _mark_clean(presentation, -1)
+
+    # Word
+
+    def _unload_word(self) -> bool:
+        label = self.label
+        hold = _retry(lambda: _word_hold(self.path), what="list its files", label=label)
+        if hold is None:
+            return False
+        if _retry(hold.unsaved, what="report on the file", label=label) and not self.discard_unsaved:
+            raise LiveHostError(f"Word holds unsaved changes to {self.path.name}. Save or discard them in Word first.")
+        self._app, self._word = hold.app, hold
+        before, _after = self.auto_macros
+        try:
+            with _setting(hold.app, "ScreenUpdating", False):
+                _retry(lambda: hold.let_go(before), what=f"close {self.path.name}", label=label)
+            if _registered(self.path, "Microsoft Word") is not None:
+                raise LiveHostError(f"Word kept {self.path.name} open.")
+        except LiveHostError:
+            with contextlib.suppress(Exception):  # the save stops here: give the user the file back
+                hold.take_back(before)
+            raise
+        return True
+
+    def _reload_word(self) -> None:
+        hold = self._word
+        if hold is None:
+            raise LiveHostError("Word is no longer running.")
+        with _setting(hold.app, "ScreenUpdating", False):
+            _retry(lambda: hold.take_back(self.auto_macros[1]), what=f"reopen {self.path.name}", label=self.label)
+        self.notes += hold.notes

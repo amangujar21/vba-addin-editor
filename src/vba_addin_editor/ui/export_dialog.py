@@ -54,7 +54,7 @@ class ExportDialog:
         suffix: str,
         show_part: bool = False,
         preselect: tuple[str, ...] | list[str] = (),
-        title: str = "Copy to Another Add-in",
+        title: str = "Copy to Another File",
         everything: bool = False,
         earlier: Callable[[], ps.PortPlan | None] | None = None,
         hold: tuple[Callable[[], None], Callable[[], None]] | None = None,
@@ -285,7 +285,7 @@ class ExportDialog:
                 shown += " …" if len(self.names) > 4 else ""
                 tree.insert("sec:sheets", "end", iid=NAMES, text=f"Defined names ({len(self.names)}: {shown})")
         if self.startup:
-            section("sec:startup", "When the add-in opens and closes", opened=False)
+            section("sec:startup", "When the file opens and closes", opened=False)
             tree.insert("sec:startup", "end", iid=STARTUP, text=f"Startup and shutdown code   ({self.startup})")
         # The whole list: rows the Find box hides are not among the tree's children.
         self._children: dict[str, tuple[str, ...]] = {}
@@ -497,7 +497,7 @@ class ExportDialog:
                 index = self.where.get(iid, AUTO)
                 if not targets or not (index == AUTO or 0 <= index < len(targets)):
                     return (
-                        f"This add-in's ribbon has no place a {control.element} can go. Create a "
+                        f"This file's ribbon has no place a {control.element} can go. Create a "
                         "ribbon in it first (Ribbon → Create Ribbon), or untick "
                         f"“{control.label or control.control_id}”."
                     )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -63,6 +64,57 @@ def _stream_key(module) -> str:
     if getattr(module, "is_new", False):
         return "new:" + getattr(module, "id", current)
     return "n:" + current.casefold()
+
+
+# The two lists of what a package holds. Office writes them anew with every save,
+# and a first ribbon or image adds to them here: they are merged entry by entry.
+_PACKAGE_LISTS = frozenset({"[content_types].xml", "_rels/.rels"})
+_ENTRY_RE = re.compile(r"<(Relationship|Default|Override)\b([^>]*?)/>|<(Relationship|Default|Override)\b([^>]*)>\s*</\3>")
+_ATTR_RE = re.compile(r"""([\w:]+)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
+
+
+def _entries(text: str) -> dict[tuple[str, ...], tuple[str, dict[str, str]]]:
+    """What each entry is about -> (its markup, its attributes)."""
+    found: dict[tuple[str, ...], tuple[str, dict[str, str]]] = {}
+    for match in _ENTRY_RE.finditer(text):
+        attrs = {name: a or b for name, a, b in _ATTR_RE.findall(match.group(2) or match.group(4) or "")}
+        if (match.group(1) or match.group(3)) == "Relationship":
+            key = ("rel", attrs.get("Type", ""), attrs.get("Target", "").lstrip("/").casefold())
+        else:
+            key = ("type", attrs.get("Extension", "").casefold(), attrs.get("PartName", "").casefold())
+        found[key] = (match.group(0), attrs)
+    return found
+
+
+def _merge_package_list(baseline: str, draft: str, external: str) -> str | None:
+    """``external`` with the entries the draft added and without those it removed; None when they overlap."""
+    base, mine, theirs = _entries(baseline), _entries(draft), _entries(external)
+    if any(base[k][1].get("ContentType") != mine[k][1].get("ContentType") for k in base.keys() & mine.keys()):
+        return None
+    merged = external
+    for key in base.keys() - mine.keys():
+        if key in theirs:
+            merged = merged.replace(theirs[key][0], "", 1)
+    ids = {attrs.get("Id", "") for _markup, attrs in theirs.values()}
+    added = ""
+    for key, (markup, attrs) in mine.items():
+        if key in base:
+            continue
+        if key in theirs:
+            if theirs[key][1].get("ContentType") != attrs.get("ContentType"):
+                return None
+            continue
+        own = attrs.get("Id", "")
+        if own and own in ids:  # nothing refers to the ids of _rels/.rels
+            fresh = next(f"rIdVbaae{n}" for n in range(1, len(ids) + 2) if f"rIdVbaae{n}" not in ids)
+            markup = re.sub(r"""(\bId\s*=\s*)(?:"[^"]*"|'[^']*')""", rf'\g<1>"{fresh}"', markup, count=1)
+            own = fresh
+        ids.add(own)
+        added += markup
+    if not added:
+        return merged
+    end = re.search(r"</(?:Relationships|Types)\s*>\s*$", merged)
+    return merged[: end.start()] + added + merged[end.start() :] if end is not None else None
 
 
 class ConflictService:
@@ -129,6 +181,12 @@ class ConflictService:
                     stream_key=_stream_key(added),
                 )
             )
+
+        # A module only the other program added overlaps nothing, unless one here has its name.
+        ours = {m.current_name.casefold() for m in draft.modules if not m.is_deleted}
+        for item in items:
+            if item.structural == "external_add" and (item.external or "").casefold() not in ours:
+                item.resolution, item.requires_choice = "keep_disk", False
 
         items.extend(self._xml_conflicts(baseline, draft, external))
         return ConflictProposal(
@@ -292,12 +350,14 @@ class ConflictService:
                         baseline=None,
                         draft=None,
                         external=etxt,
-                        requires_choice=True,
+                        resolution="keep_disk",  # a new slide or sheet: nothing here is about it
+                        requires_choice=False,
                         structural="external_add",
                     )
                 )
                 continue
             if base_part is not None and epart is None:
+                touched = dtxt != btxt
                 items.append(
                     ConflictItem(
                         target_id=path,
@@ -306,12 +366,18 @@ class ConflictService:
                         baseline=btxt,
                         draft=dtxt,
                         external=None,
-                        requires_choice=True,
+                        resolution=None if touched else "keep_disk",
+                        requires_choice=touched,
                         structural="external_delete",
                     )
                 )
                 continue
-            items.append(self._property_conflict(path, "XML", "text", btxt, dtxt, etxt, path))
+            item = self._property_conflict(path, "XML", "text", btxt, dtxt, etxt, path)
+            if item.requires_choice and path.lower() in _PACKAGE_LISTS and btxt and dtxt and etxt:
+                merged = _merge_package_list(btxt, dtxt, etxt)
+                if merged is not None:
+                    item.resolution, item.merged_text, item.requires_choice = "merged", merged, False
+            items.append(item)
         return items
 
     def _property_conflict(

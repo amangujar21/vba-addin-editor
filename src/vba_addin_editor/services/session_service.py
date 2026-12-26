@@ -89,7 +89,7 @@ class SessionService:
             except paths.UnstableSourceError as exc:
                 last_error = exc
         raise AdapterError(
-            "The add-in file changed while it was being opened. Try again when it is idle.",
+            "The file changed while it was being opened. Try again when it is idle.",
             {"reason": "source_unstable", "exception": repr(last_error)},
         )
 
@@ -202,7 +202,7 @@ class SessionService:
         committed = Path(source_path)
         captured = session.captured_path
         fail_msg = (
-            "The add-in file was written, but the editor could not publish a new "
+            "The file was written, but the editor could not publish a new "
             "session baseline. The committed file is the current source of truth. "
             "Do not treat the original as unchanged. Use the committed path and "
             "session recovery artifacts below."

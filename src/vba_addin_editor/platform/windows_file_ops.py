@@ -241,9 +241,9 @@ def in_use_message(path: Path) -> str:
     if holders:
         who = ", ".join(holders)
         verb = "is" if len(holders) == 1 else "are"
-        return f"{who} {verb} using this add-in file. Close it and try again."
+        return f"{who} {verb} using this file. Close it and try again."
     return (
-        "Another program is using this add-in file. Close it and try again. "
+        "Another program is using this file. Close it and try again. "
         "On a PC with OneDrive, antivirus or Explorer's preview pane, wait a few "
         "seconds, or close the Explorer window showing the file."
     )
@@ -255,21 +255,21 @@ def _classify_createfile_error(path: Path, err: int) -> tuple[str, str]:
     if err in {ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND}:
         return (
             "source_missing",
-            "The add-in file could not be found.",
+            "The file could not be found.",
         )
     if err in {ERROR_ACCESS_DENIED, ERROR_WRITE_PROTECT} or _is_readonly(path):
         if _is_readonly(path) or err == ERROR_WRITE_PROTECT:
             return (
                 "read_only",
-                "The add-in file is read-only, so it cannot be replaced.",
+                "The file is read-only, so it cannot be replaced.",
             )
         return (
             "access_denied",
-            "Windows denied write access to this add-in file.",
+            "Windows denied write access to this file.",
         )
     return (
         "unknown",
-        f"The add-in file could not be opened for exclusive write access ({describe_win32_error(err)}).",
+        f"The file could not be opened for exclusive write access ({describe_win32_error(err)}).",
     )
 
 
@@ -306,7 +306,7 @@ def replace_file(
         "backup_exists": backup.exists() if backup is not None else None,
     }
     raise FileOpsError(
-        "Windows could not safely replace the add-in file.", win32_error=err, details=state
+        "Windows could not safely replace the file.", win32_error=err, details=state
     )
 
 
@@ -404,14 +404,14 @@ def _rename_commit(replaced: Path, replacement: Path, backup: Path | None) -> No
             str(replacement), str(replaced), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
         ):
             raise FileOpsError(
-                "Windows could not safely replace the add-in file.",
+                "Windows could not safely replace the file.",
                 win32_error=ctypes.get_last_error(),
                 details=state(),
             )
         return
     if not _MOVEFILEEXW(str(replaced), str(backup), 0):
         raise FileOpsError(
-            "Windows could not move the add-in file to its backup name.",
+            "Windows could not move the file to its backup name.",
             win32_error=ctypes.get_last_error(),
             details=state(),
         )

@@ -18,6 +18,7 @@ from vba_addin_editor.adapters.pyopenvba_adapter import (
     PyOpenVBAAdapter,
 )
 from vba_addin_editor.domain.document import DocumentDraft, DocumentSnapshot, draft_from_snapshot
+from vba_addin_editor.domain.file_types import UNSUPPORTED_MESSAGE
 from vba_addin_editor.platform import paths
 from vba_addin_editor.platform import windows_processes as wp
 
@@ -34,9 +35,9 @@ class DocumentService:
     def open(self, path: Path) -> DocumentDraft:
         path = Path(path).resolve()
         if not path.is_file():
-            raise AdapterError("The selected add-in file could not be found.")
+            raise AdapterError("The selected file could not be found.")
         if path.suffix.lower() not in SUPPORTED_EXTENSIONS:
-            raise AdapterError("Only .xlam, .ppam, and .pptm files are supported.")
+            raise AdapterError(UNSUPPORTED_MESSAGE)
         data, fp = paths.read_stable(path)
         host_probe = wp.probe_host_process(path)
         snapshot = self.adapter.open_snapshot(

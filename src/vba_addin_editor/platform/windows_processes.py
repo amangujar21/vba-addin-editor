@@ -9,6 +9,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from vba_addin_editor.domain.file_types import file_type
+
 _TH32CS_SNAPPROCESS = 0x00000002
 _INVALID_HANDLE_VALUE = wt.HANDLE(-1).value
 
@@ -190,19 +192,6 @@ def _processes() -> list[tuple[int, str]]:
     return found
 
 
-_HOST_PROCESS = {
-    ".xlam": "EXCEL.EXE",
-    ".ppam": "POWERPNT.EXE",
-    ".pptm": "POWERPNT.EXE",
-}
-
-_HOST_LABEL = {
-    ".xlam": "Excel",
-    ".ppam": "PowerPoint",
-    ".pptm": "PowerPoint",
-}
-
-
 @dataclass(frozen=True)
 class HostProcessProbe:
     corresponding_host_running: bool
@@ -213,11 +202,13 @@ class HostProcessProbe:
 
 
 def corresponding_host_label(path: Path) -> str:
-    return _HOST_LABEL.get(path.suffix.lower(), "Office")
+    found = file_type(path)
+    return found.label if found is not None else "Office"
 
 
 def corresponding_host_exe(path: Path) -> str | None:
-    return _HOST_PROCESS.get(path.suffix.lower())
+    found = file_type(path)
+    return found.exe if found is not None else None
 
 
 def probe_host_process(path: Path) -> HostProcessProbe:

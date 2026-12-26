@@ -1,4 +1,4 @@
-"""Load an add-in in real Excel or PowerPoint and report on its UserForms.
+"""Load a file in real Excel, PowerPoint or Word and report on its UserForms.
 
 Usage:
     python scripts/office_check.py PATH FORM [FORM ...]
@@ -10,8 +10,10 @@ report loads the form (``UserForms.Add``, which compiles its code and runs
 its Initialize), then lists each control with its type, position, size,
 caption, tip, font, whether it shows a picture and its value.
 
-Excel opens the .xlam read only. PowerPoint opens a .pptm read only, and
-loads a .ppam as an add-in for the run (``AddIns.Add``), removing it after.
+Excel opens the .xlam or .xlsm read only. PowerPoint opens a .pptm read only,
+and loads a .ppam as an add-in for the run (``AddIns.Add``), removing it after.
+Word does the same with a .docm and a .dotm; ``Delete`` takes the .dotm out of
+the user's list of add-ins, where Word would keep it.
 Office is started as a separate, hidden instance and quit at the end. Prints
 the report and ``OFFICE CHECK OK``; exits 1 when Office refuses the file or a
 form, 2 for a usage error. Run it with a timeout: a VBA error dialog would
@@ -107,6 +109,27 @@ def _powerpoint(path: Path, forms: list[str]) -> list[str]:
         app.Quit()
 
 
+def _word(path: Path, forms: list[str]) -> list[str]:
+    import win32com.client as com
+
+    app = com.DispatchEx("Word.Application")
+    addin = None
+    try:
+        app.DisplayAlerts = 0
+        app.AutomationSecurity = 1
+        if path.suffix.lower() == ".dotm":
+            addin = app.AddIns.Add(str(path), True)
+        else:
+            app.Documents.Open(str(path), ReadOnly=True, AddToRecentFiles=False)
+        return [app.Run(f"{REPORT_MODULE}.VbaaeFormReport", name) for name in forms]
+    finally:
+        if addin is not None:
+            addin.Installed = False
+            addin.Delete()
+        app.NormalTemplate.Saved = True
+        app.Quit(0)
+
+
 def main(argv: list[str]) -> int:
     if len(argv) < 2:
         print(__doc__)
@@ -118,16 +141,17 @@ def main(argv: list[str]) -> int:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from _office_procs import live_pids, stop_new
 
-    excel = path.suffix.lower() == ".xlam"
-    image = "EXCEL.EXE" if excel else "POWERPNT.EXE"
+    image, check = {
+        "x": ("EXCEL.EXE", _excel), "p": ("POWERPNT.EXE", _powerpoint), "d": ("WINWORD.EXE", _word),
+    }[path.suffix.lower()[1:2]]
     before = live_pids(image)
-    if before and not excel:
+    if before and check is _powerpoint:
         # PowerPoint runs one instance: the check would use, and then quit, yours.
         print("OFFICE CHECK FAILED: close PowerPoint first.")
         return 1
     pythoncom.CoInitialize()
     try:
-        reports = (_excel if excel else _powerpoint)(path, forms)
+        reports = check(path, forms)
     except Exception as exc:  # noqa: BLE001 - reported to the caller
         print(f"OFFICE CHECK FAILED: {type(exc).__name__}: {exc}")
         return 1

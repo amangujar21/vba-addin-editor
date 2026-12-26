@@ -1,4 +1,4 @@
-"""Import Button from Another Add-in in the GUI: dialog, apply, undo, save."""
+"""Import Button from Another File in the GUI: dialog, apply, undo, save."""
 
 from __future__ import annotations
 
